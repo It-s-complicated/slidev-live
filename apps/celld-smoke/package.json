@@ -1,0 +1,9 @@
+{
+  "name": "@slidev-live/celld-smoke",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node ../../scripts/bootstrap-celld.mjs --dry-run",
+    "verify": "node ../../scripts/bootstrap-celld.mjs --verify"
+  }
+}

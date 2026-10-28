@@ -1,0 +1,4 @@
+[tools]
+"github:denoland/celld" = "0.6.3"
+node = "26"
+"npm:esbuild" = "0.28.2"

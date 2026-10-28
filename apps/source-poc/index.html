@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Slidev Live — source PoC</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/editor.js"></script>
+</head>
+<body>
+  <header>
+    <div><h1>Slidev Live</h1><p>Single-deck source → cell → Slidev</p></div>
+    <span class="badge">LOCAL POC · TRUSTED SOURCE ONLY</span>
+  </header>
+  <main>
+    <section aria-label="Source editor">
+      <div class="toolbar">
+        <label for="source">slides.md</label>
+        <div><button id="reload" disabled>Reload saved source</button><button id="save" disabled>Save</button></div>
+      </div>
+      <textarea id="source" spellcheck="false" disabled></textarea>
+      <p id="status" role="status" aria-live="polite">Loading saved source…</p>
+    </section>
+    <section aria-label="Slidev preview">
+      <div class="toolbar"><h2>Preview</h2><a href="http://127.0.0.1:3031" target="_blank" rel="noreferrer">Open preview ↗</a></div>
+      <iframe title="Slidev preview" sandbox="allow-scripts allow-same-origin allow-popups"></iframe>
+      <p id="preview-status" role="status">Starting the preview…</p>
+    </section>
+  </main>
+</body>
+</html>

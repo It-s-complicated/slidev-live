@@ -1,0 +1,6 @@
+.env
+.env.*
+!.env.example
+.celld/
+node_modules/
+.dev.vars

@@ -1,0 +1,21 @@
+{
+  "name": "slidev-live-source-poc",
+  "main": "worker.js",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SOURCE",
+        "class_name": "SourceDocument"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "SourceDocument"
+      ]
+    }
+  ]
+}
