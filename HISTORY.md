@@ -169,6 +169,12 @@ The experiment uses real **local `celld dev`**, not the homelab fleet or RustFS.
 
 This is not CRDT/OT collaboration, a final runner/isolation choice, hosted proxy verification, or RustFS crash recovery. No live Worker was published and no Coolify/network/storage settings were changed. The resolved Twoslash/FloatingVue stack logs a caught upstream patch error while the tested preview renders and updates; it remains documented in the PoC guide. Next is the useful source/preview integration on Coolify, then a second editor and collaborative semantics.
 
+## 2026-10-28 — pnpm workspace organization
+
+The user requested a pnpm monorepo. `pnpm-workspace.yaml` now includes `apps/*`, with private ESM packages `@slidev-live/source-poc` and `@slidev-live/celld-smoke`. Slidev dependencies moved out of the root manifest into the source PoC; the root keeps dev/test orchestration, operational helpers remain under `scripts/`, and all packages share one lockfile. No additional task runner, shared-package placeholder, or dependency-version change was needed.
+
+The generated Slidev project now lives at `apps/source-poc/.celld/workspace/` so dependency lookup uses its owning app package. The cell's existing persistent local state/token remain under root `.celld/source-poc/`; starting with the workspace command reconstructed the same saved source/version without changing the draft. Frozen-lockfile installation, all 16 tests, and the smoke package's local dry-run bundle passed. No live deployment was changed.
+
 ## Reconstruction sources
 
 The project notes above are living documents and were revised as the plan changed. The following local Codex sessions supply the chronology and distinguish initial suggestions from later corrections. Records were read from `~/.codex/sessions/2026/10/`; credentials, endpoint values, and smoke tokens are omitted here.

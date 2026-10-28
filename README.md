@@ -70,7 +70,7 @@ Open **http://127.0.0.1:3030**, edit `slides.md`, and save. This starts real loc
 The existing HTTP/cell smoke check can be repeated from the homelab/VPN network:
 
 ```sh
-mise exec -- node scripts/bootstrap-celld.mjs --verify
+mise exec -- pnpm --filter @slidev-live/celld-smoke verify
 ```
 
 This resets only the diagnostic counter. Use `--verify` for the existing deployment; `--deploy` is an empty-fleet bootstrap and refuses an existing deployment. A container restart and publishing Worker code are separate operations. See the [smoke and restart procedures](apps/celld-smoke/README.md).

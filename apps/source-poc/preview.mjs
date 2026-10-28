@@ -22,7 +22,12 @@ function start() {
       server: {
         host: '127.0.0.1', port, strictPort: true, cors: false,
         fs: {
-          strict: true, allow: [dirname(entry), resolve(import.meta.dirname, 'node_modules'), resolve(projectRoot, 'node_modules')],
+          strict: true,
+          allow: [
+            dirname(entry),
+            resolve(import.meta.dirname, 'node_modules'),
+            resolve(projectRoot, 'node_modules'),
+          ],
           deny: ['**/.env*', '**/.dev.vars', '**/*.token', '**/authority/**'],
         },
       },
