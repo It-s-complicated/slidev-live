@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -84,7 +84,7 @@ test('Malformed, invalid-version, and oversized saves cannot change accepted sou
   assert.equal(document.current().version, 0);
 });
 
-test('Session reconstructs a deleted working file from accepted cell source', async function (t) {
+test('Session skips unchanged writes and reconstructs a deleted working file from accepted cell source', async function (t) {
   const { document } = fixture(t);
   const directory = await mkdtemp(join(tmpdir(), 'slidev-source-test-'));
   t.after(function () { return rm(directory, { recursive: true, force: true }); });
@@ -95,10 +95,15 @@ test('Session reconstructs a deleted working file from accepted cell source', as
   const saved = await session.save({ version: 0, content: '# Accepted source\n' });
   assert.equal(saved.body.materialized, true);
   assert.equal(await readFile(entry, 'utf8'), '# Accepted source\n');
+  const original = await stat(entry);
+  await session.load();
+  assert.equal((await stat(entry)).ino, original.ino);
   await rm(entry);
   session = createSession('http://cell', 'test-token', entry, { fetchCell });
   assert.equal((await session.load()).body.version, 1);
   assert.equal(await readFile(entry, 'utf8'), '# Accepted source\n');
+  await rm(entry);
+  await session.load();
   assert.equal((await session.save({ version: 0, content: '# Wrong' })).status, 409);
   assert.equal(await readFile(entry, 'utf8'), '# Accepted source\n');
 });

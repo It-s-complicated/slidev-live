@@ -6,45 +6,70 @@ let version;
 let savedContent;
 let busy = false;
 let uncertain = false;
+let saveTimer;
+
+function hasChanges() {
+  return version !== undefined && source.value !== savedContent;
+}
+
+function canSave() {
+  return !busy && !uncertain && hasChanges();
+}
+
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  if (canSave()) saveTimer = setTimeout(saveSource, 750);
+}
 
 function controls() {
-  save.disabled = busy || version === undefined || uncertain || source.value === savedContent;
+  save.disabled = !canSave();
   reload.disabled = busy;
 }
 
 function report(snapshot) {
   status.textContent = snapshot.materialized
     ? `Saved v${version} · materialized for Slidev. Preview updates through HMR.`
-    : `Saved v${version}, but materialization failed. Reload saved source to retry the preview update.`;
+    : `Saved v${version}, but materialization failed. Automatic refresh will retry the preview update.`;
 }
 
-async function load() {
-  if (version !== undefined && source.value !== savedContent && !confirm('Discard your unsaved changes and load the saved source?')) return;
+async function load(automatic = false) {
+  if (busy || (automatic && (uncertain || hasChanges()))) return;
+  if (hasChanges() && !confirm('Discard your unsaved changes and load the saved source?')) return;
+  clearTimeout(saveTimer);
+  const content = source.value;
   busy = true;
   controls();
   try {
     const response = await fetch('/api/source');
     const snapshot = await response.json();
     if (!response.ok) throw new Error(snapshot.error);
-    source.value = savedContent = snapshot.content;
+    // A refresh must not replace edits typed while its request was in flight.
+    if (source.value !== content) return;
+    if (source.value !== snapshot.content) source.value = snapshot.content;
+    savedContent = snapshot.content;
     version = snapshot.version;
     uncertain = false;
     source.disabled = false;
     report(snapshot);
   } catch (error) {
-    status.textContent = error.message;
+    if (source.value === content) status.textContent = error.message;
   } finally {
     busy = false;
     controls();
+    scheduleSave();
   }
 }
 
 source.addEventListener('input', function () {
-  status.textContent = `Unsaved changes · based on v${version}`;
+  if (!uncertain) status.textContent = `Unsaved changes · autosaving after typing stops · based on v${version}`;
   controls();
+  scheduleSave();
 });
-reload.addEventListener('click', load);
-save.addEventListener('click', async function () {
+reload.addEventListener('click', function () { load(); });
+save.addEventListener('click', saveSource);
+async function saveSource() {
+  clearTimeout(saveTimer);
+  if (!canSave()) return;
   const content = source.value;
   busy = true;
   status.textContent = 'Saving through the cell…';
@@ -62,14 +87,15 @@ save.addEventListener('click', async function () {
     if (source.value !== content) status.textContent += ' Newer local edits are still unsaved.';
   } catch (error) {
     uncertain = true;
-    status.textContent = error.message + ' Your text has been kept. Copy it before reloading.';
+    status.textContent = error.message + ' Automatic syncing is paused. Your text has been kept. Copy it before reloading.';
   } finally {
     busy = false;
     controls();
+    scheduleSave();
   }
-});
+}
 window.addEventListener('beforeunload', function (event) {
-  if (version !== undefined && source.value !== savedContent) {
+  if (hasChanges()) {
     event.preventDefault();
     event.returnValue = '';
   }
@@ -92,4 +118,5 @@ async function waitForPreview() {
   setTimeout(waitForPreview, 1000);
 }
 load();
+setInterval(function () { load(true); }, 2000);
 waitForPreview();

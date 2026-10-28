@@ -1,8 +1,14 @@
-import { rename, writeFile } from 'node:fs/promises';
+import { readFile, rename, writeFile } from 'node:fs/promises';
 
 export function createSession(cellUrl, token, entry, { fetchCell = fetch, writeSource } = {}) {
   let pending = Promise.resolve();
   const materialize = writeSource ?? async function (content) {
+    try {
+      // Polling unchanged source should not trigger Slidev's file watcher.
+      if (await readFile(entry, 'utf8') === content) return;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
     await writeFile(entry + '.tmp', content, { mode: 0o600 });
     await rename(entry + '.tmp', entry);
   };
