@@ -2,6 +2,61 @@
 
 A local integration baseline, not a deployed application or a collaboration engine.
 
+## Which parts of celld are used?
+
+**celld runs the source authority: a Worker HTTP handler, one Durable Object (cell), and that cell's SQLite storage.** The PoC exercises these through `celld dev` with persistent local state.
+
+| celld capability used | Concrete use in this PoC |
+| --- | --- |
+| **Worker runtime** | Runs the HTTP handler in [`worker.js`](./worker.js), including `/health` and bearer-authenticated `/source` requests. |
+| **Durable Objects (cells)** | The `SOURCE` binding in [`wrangler.json`](./wrangler.json) selects one `SourceDocument` instance via `env.SOURCE.get(env.SOURCE.idFromName('single-deck'))`. |
+| **Cell SQLite storage** | `state.storage.sql` stores one document's `content` and `version`. Application code uses a conditional SQL update to reject stale saves with **409**. |
+| **Local development mode** | `celld dev` runs the Worker and cell on port **9876**, persisting state under `.celld/source-poc/authority/.celld/dev/` at the repository root. |
+
+The bearer-token check and version-checking protocol are application code in `worker.js`, executed inside celld's Worker runtime and cell.
+
+**Outside celld:** Node serves the editor, supervises processes, writes the working `slides.md`, and runs Slidev/Vite. Preview HTTP and HMR WebSockets connect the browser directly to that Node/Slidev server.
+
+**celld features not exercised:** Containers, Dynamic Workers, cell WebSockets, and alarms. The hosted celld fleet and RustFS storage are outside this local path.
+
+## Components
+
+All components run locally. The cell owns the saved source; the filesystem copy feeds the Slidev preview and can be reconstructed from the cell.
+
+```mermaid
+flowchart TB
+    browser["Browser<br/>Source editor + preview iframe"]
+    gateway["Node gateway + supervisor :3030<br/>server.mjs + session.mjs"]
+
+    subgraph celld["celld features used - local dev :9876"]
+        worker["Worker runtime<br/>worker.js HTTP handler"]
+        cell["Durable Object / cell<br/>SourceDocument: single-deck"]
+        sqlite[("Cell SQLite storage<br/>content + version")]
+        worker -->|SOURCE binding| cell
+        cell <-->|state.storage.sql| sqlite
+    end
+
+    subgraph preview["Preview outside celld - workspace and Node child"]
+        slides["Working slides.md<br/>Reconstructible copy"]
+        slidev["Slidev + Vite :3031<br/>preview.mjs"]
+        slides -->|File watching| slidev
+    end
+
+    browser <-->|Editor HTTP + /api/source| gateway
+    gateway <-->|Bearer-authenticated /source| worker
+    gateway -->|Atomic materialization of accepted source| slides
+    slidev <-->|Preview HTTP + HMR WebSocket| browser
+    gateway -.->|Fork and supervise| slidev
+```
+
+`server.mjs` starts and stops both `celld dev` and the Slidev Node child. `session.mjs` serializes cell reads/saves and writes accepted snapshots to the working file. Saving, writing that file, and rendering it are separate steps.
+
+## App screenshot
+
+![Source PoC with the slides.md editor, saved-version status, and rendered Slidev preview side by side.](./assets/source-poc.png)
+
+The editor on the left saves source through celld; the Slidev preview on the right renders the working filesystem copy.
+
 ## Run
 
 From the project root, with the tools in `mise.toml` installed:
