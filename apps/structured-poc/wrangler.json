@@ -1,0 +1,21 @@
+{
+  "name": "slidev-live-structured-poc",
+  "main": "worker.js",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DRAFT",
+        "class_name": "StructuredDocument"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "StructuredDocument"
+      ]
+    }
+  ]
+}

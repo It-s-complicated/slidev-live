@@ -1,2 +1,14 @@
 packages:
   - 'apps/*'
+allowBuilds:
+  esbuild: true
+  vue-demi: true
+minimumReleaseAgeExclude:
+  - '@tanstack/db-ivm@1.0.0-rc.1'
+  - '@tanstack/db@1.0.0-rc.1'
+  - '@tanstack/vue-db@1.0.0-rc.1'
+permissions:
+  '@slidev/cli':
+    skills: true
+  '@tanstack/vue-db':
+    skills: true
