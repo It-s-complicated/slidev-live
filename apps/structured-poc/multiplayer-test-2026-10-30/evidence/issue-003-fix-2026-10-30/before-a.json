@@ -1,0 +1,85 @@
+{
+  "lifecycle": {
+    "effectiveLaunch": {
+      "browserLaunched": true,
+      "engine": "chrome",
+      "launchHash": 11685198097475960000
+    },
+    "launched": false,
+    "relaunchedBrowser": false,
+    "restartedBackground": false,
+    "restoreStatus": "not_configured",
+    "reused": true,
+    "saveStatus": "not_attempted"
+  },
+  "origin": "http://127.0.0.1:3040/",
+  "result": {
+    "elapsedSinceRestartMs": 70457,
+    "status": "Live · Editor 239e87\nAccepted r1 · generated r1 · preview server ready",
+    "trace": [
+      {
+        "at": 1793388620214,
+        "kind": "response",
+        "path": "/api/session"
+      },
+      {
+        "at": 1793388620221,
+        "kind": "sse",
+        "preview": "ready",
+        "revision": 0,
+        "sequence": 0
+      },
+      {
+        "at": 1793388639419,
+        "kind": "sse",
+        "preview": "ready",
+        "revision": 1,
+        "sequence": 1
+      },
+      {
+        "at": 1793388639419,
+        "kind": "sse",
+        "preview": "ready",
+        "revision": 1,
+        "sequence": 1
+      },
+      {
+        "at": 1793388639419,
+        "kind": "sse",
+        "preview": "starting",
+        "revision": 1,
+        "sequence": 1
+      },
+      {
+        "at": 1793388639433,
+        "kind": "iframe-removed",
+        "src": "http://127.0.0.1:3041/1"
+      },
+      {
+        "at": 1793388639435,
+        "kind": "response",
+        "path": "/api/command",
+        "preview": "ready",
+        "revision": 1,
+        "sequence": 1
+      },
+      {
+        "at": 1793388639442,
+        "kind": "iframe-added",
+        "src": "http://127.0.0.1:3041/1"
+      },
+      {
+        "at": 1793388639466,
+        "kind": "sse",
+        "preview": "ready",
+        "revision": 1,
+        "sequence": 1
+      },
+      {
+        "at": 1793388639472,
+        "kind": "iframe-load",
+        "src": "http://127.0.0.1:3041/1"
+      }
+    ]
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "content": "{\"frontmatter\":{\"layout\":\"two-cols\",\"background\":\"none\"},\"content\":\"# Concurrent B 1\\n\\nFirst paired write.\\n\\n<LinkCard v-bind=\\\"{&quot;title&quot;:&quot;Full report&quot;,&quot;href&quot;:&quot;https://example.com/report&quot;,&quot;description&quot;:&quot;&quot;}\\\" />\\n\\n::right::\\n\\n<BarChart v-bind=\\\"{&quot;title&quot;:&quot;Revenue by product&quot;,&quot;items&quot;:[{&quot;label&quot;:&quot;Product A&quot;,&quot;value&quot;:42},{&quot;label&quot;:&quot;Product B&quot;,&quot;value&quot;:27}]}\\\" />\",\"revision\":\"p7v80b\",\"frontmatterRaw\":\"layout: two-cols\\nbackground: none\\n\",\"title\":\"Concurrent B 1\",\"level\":1,\"index\":1,\"source\":{\"raw\":\"---\\nlayout: two-cols\\nbackground: none\\n---\\n\\n# Concurrent B 1\\n\\nFirst paired write.\\n\\n<LinkCard v-bind=\\\"{&quot;title&quot;:&quot;Full report&quot;,&quot;href&quot;:&quot;https://example.com/report&quot;,&quot;description&quot;:&quot;&quot;}\\\" />\\n\\n::right::\\n\\n<BarChart v-bind=\\\"{&quot;title&quot;:&quot;Revenue by product&quot;,&quot;items&quot;:[{&quot;label&quot;:&quot;Product A&quot;,&quot;value&quot;:42},{&quot;label&quot;:&quot;Product B&quot;,&quot;value&quot;:27}]}\\\" />\\n\",\"title\":\"Concurrent B 1\",\"level\":1,\"revision\":\"p7v80b\",\"content\":\"# Concurrent B 1\\n\\nFirst paired write.\\n\\n<LinkCard v-bind=\\\"{&quot;title&quot;:&quot;Full report&quot;,&quot;href&quot;:&quot;https://example.com/report&quot;,&quot;description&quot;:&quot;&quot;}\\\" />\\n\\n::right::\\n\\n<BarChart v-bind=\\\"{&quot;title&quot;:&quot;Revenue by product&quot;,&quot;items&quot;:[{&quot;label&quot;:&quot;Product A&quot;,&quot;value&quot;:42},{&quot;label&quot;:&quot;Product B&quot;,&quot;value&quot;:27}]}\\\" />\",\"contentRaw\":\"# Concurrent B 1\\n\\nFirst paired write.\\n\\n<LinkCard v-bind=\\\"{&quot;title&quot;:&quot;Full report&quot;,&quot;href&quot;:&quot;https://example.com/report&quot;,&quot;description&quot;:&quot;&quot;}\\\" />\\n\\n::right::\\n\\n<BarChart v-bind=\\\"{&quot;title&quot;:&quot;Revenue by product&quot;,&quot;items&quot;:[{&quot;label&quot;:&quot;Product A&quot;,&quot;value&quot;:42},{&quot;label&quot;:&quot;Product B&quot;,&quot;value&quot;:27}]}\\\" />\",\"frontmatter\":{\"layout\":\"two-cols\",\"background\":\"none\"},\"frontmatterStyle\":\"frontmatter\",\"frontmatterDoc\":{\"layout\":\"two-cols\",\"background\":\"none\"},\"frontmatterRaw\":\"layout: two-cols\\nbackground: none\\n\",\"images\":[],\"filepath\":\"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md\",\"index\":1,\"start\":15,\"contentStart\":19,\"end\":30},\"noteHTML\":\"\"}",
+  "contentType": "",
+  "finalUrl": "http://127.0.0.1:3041/__slidev/slides/2.json",
+  "lifecycle": {
+    "effectiveLaunch": {
+      "browserLaunched": true,
+      "engine": "chrome",
+      "launchHash": 11388433896449165000
+    },
+    "launched": false,
+    "relaunchedBrowser": false,
+    "restartedBackground": false,
+    "restoreStatus": "not_configured",
+    "reused": false,
+    "saveStatus": "not_attempted"
+  },
+  "source": "raw",
+  "status": 200,
+  "truncated": false,
+  "url": "http://127.0.0.1:3041/__slidev/slides/2.json"
+}

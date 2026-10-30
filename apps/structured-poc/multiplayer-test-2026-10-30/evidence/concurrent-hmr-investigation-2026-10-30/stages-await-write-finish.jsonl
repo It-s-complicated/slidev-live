@@ -1,0 +1,120 @@
+{"at":1793389962411,"kind":"projection-start","revision":4}
+{"at":1793389962414,"kind":"projection-end","revision":4}
+{"at":1793390023771,"kind":"projection-start","revision":5}
+{"at":1793390023772,"kind":"projection-end","revision":5}
+{"at":1793390023774,"kind":"projection-start","revision":6}
+{"at":1793390023775,"kind":"projection-end","revision":6}
+{"at":1793390023824,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390023824,"kind":"slidev-hook-start","id":1,"timestamp":1793390023824}
+{"at":1793390023825,"kind":"parse-start","id":"90459154-68a9-4c1a-9a1d-d6aead4476de"}
+{"at":1793390023828,"kind":"parse-end","id":"90459154-68a9-4c1a-9a1d-d6aead4476de","headings":["# Probe 01 A","# Probe 01 B",null],"source":"5a925248775c"}
+{"at":1793390023829,"kind":"slidev-hook-end","id":1,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390024950,"kind":"projection-start","revision":7}
+{"at":1793390024950,"kind":"projection-end","revision":7}
+{"at":1793390024968,"kind":"projection-start","revision":8}
+{"at":1793390024968,"kind":"projection-end","revision":8}
+{"at":1793390025022,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390025022,"kind":"slidev-hook-start","id":2,"timestamp":1793390025022}
+{"at":1793390025022,"kind":"parse-start","id":"dbdcd5fc-c210-40df-99a0-7f242a1ea63d"}
+{"at":1793390025024,"kind":"parse-end","id":"dbdcd5fc-c210-40df-99a0-7f242a1ea63d","headings":["# Probe 02 A","# Probe 02 B",null],"source":"b4858ea44af1"}
+{"at":1793390025025,"kind":"slidev-hook-end","id":2,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390026143,"kind":"projection-start","revision":9}
+{"at":1793390026144,"kind":"projection-end","revision":9}
+{"at":1793390026165,"kind":"projection-start","revision":10}
+{"at":1793390026166,"kind":"projection-end","revision":10}
+{"at":1793390026225,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390026225,"kind":"slidev-hook-start","id":3,"timestamp":1793390026225}
+{"at":1793390026225,"kind":"parse-start","id":"a54d9eca-efc5-4866-ae7f-9fd6d737f90d"}
+{"at":1793390026227,"kind":"parse-end","id":"a54d9eca-efc5-4866-ae7f-9fd6d737f90d","headings":["# Probe 03 A","# Probe 03 B",null],"source":"60d4cc23ef74"}
+{"at":1793390026227,"kind":"slidev-hook-end","id":3,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390027369,"kind":"projection-start","revision":11}
+{"at":1793390027369,"kind":"projection-end","revision":11}
+{"at":1793390027399,"kind":"projection-start","revision":12}
+{"at":1793390027400,"kind":"projection-end","revision":12}
+{"at":1793390027450,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390027450,"kind":"slidev-hook-start","id":4,"timestamp":1793390027450}
+{"at":1793390027450,"kind":"parse-start","id":"d5a0b3b7-73d9-420b-892d-e7844def9b02"}
+{"at":1793390027452,"kind":"parse-end","id":"d5a0b3b7-73d9-420b-892d-e7844def9b02","headings":["# Probe 04 A","# Probe 04 B",null],"source":"37280e18e1ad"}
+{"at":1793390027453,"kind":"slidev-hook-end","id":4,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390028597,"kind":"projection-start","revision":13}
+{"at":1793390028598,"kind":"projection-end","revision":13}
+{"at":1793390028643,"kind":"projection-start","revision":14}
+{"at":1793390028644,"kind":"projection-end","revision":14}
+{"at":1793390028700,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390028700,"kind":"slidev-hook-start","id":5,"timestamp":1793390028700}
+{"at":1793390028700,"kind":"parse-start","id":"2357694d-a685-4334-8979-aac2a4a7f527"}
+{"at":1793390028702,"kind":"parse-end","id":"2357694d-a685-4334-8979-aac2a4a7f527","headings":["# Probe 05 A","# Probe 05 B",null],"source":"cfb12bfaf7ea"}
+{"at":1793390028703,"kind":"slidev-hook-end","id":5,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390029898,"kind":"projection-start","revision":15}
+{"at":1793390029899,"kind":"projection-end","revision":15}
+{"at":1793390029950,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390029950,"kind":"slidev-hook-start","id":6,"timestamp":1793390029950}
+{"at":1793390029950,"kind":"parse-start","id":"c6faacc3-b6d1-4dc5-a958-346d2559aaa4"}
+{"at":1793390029952,"kind":"parse-end","id":"c6faacc3-b6d1-4dc5-a958-346d2559aaa4","headings":["# Probe 06 A","# Probe 05 B",null],"source":"76c0688c22b6"}
+{"at":1793390029953,"kind":"slidev-hook-end","id":6,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter"]}
+{"at":1793390029978,"kind":"projection-start","revision":16}
+{"at":1793390029979,"kind":"projection-end","revision":16}
+{"at":1793390030049,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390030050,"kind":"slidev-hook-start","id":7,"timestamp":1793390030050}
+{"at":1793390030050,"kind":"parse-start","id":"d040a6ac-a545-4391-b44f-7a89963c4d82"}
+{"at":1793390030052,"kind":"parse-end","id":"d040a6ac-a545-4391-b44f-7a89963c4d82","headings":["# Probe 06 A","# Probe 06 B",null],"source":"32aec861c27a"}
+{"at":1793390030052,"kind":"slidev-hook-end","id":7,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390031269,"kind":"projection-start","revision":17}
+{"at":1793390031269,"kind":"projection-end","revision":17}
+{"at":1793390031271,"kind":"projection-start","revision":18}
+{"at":1793390031272,"kind":"projection-end","revision":18}
+{"at":1793390031321,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390031321,"kind":"slidev-hook-start","id":8,"timestamp":1793390031321}
+{"at":1793390031321,"kind":"parse-start","id":"f85b29df-5908-4840-8c8b-a0c8e21e8c0a"}
+{"at":1793390031323,"kind":"parse-end","id":"f85b29df-5908-4840-8c8b-a0c8e21e8c0a","headings":["# Probe 07 A","# Probe 07 B",null],"source":"9237e9a1d245"}
+{"at":1793390031323,"kind":"slidev-hook-end","id":8,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390032517,"kind":"projection-start","revision":19}
+{"at":1793390032518,"kind":"projection-end","revision":19}
+{"at":1793390032533,"kind":"projection-start","revision":20}
+{"at":1793390032533,"kind":"projection-end","revision":20}
+{"at":1793390032588,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390032589,"kind":"slidev-hook-start","id":9,"timestamp":1793390032589}
+{"at":1793390032589,"kind":"parse-start","id":"43ff10de-9acc-4626-a754-5f8936972417"}
+{"at":1793390032591,"kind":"parse-end","id":"43ff10de-9acc-4626-a754-5f8936972417","headings":["# Probe 08 A","# Probe 08 B",null],"source":"c27b7c7075fa"}
+{"at":1793390032591,"kind":"slidev-hook-end","id":9,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390033763,"kind":"projection-start","revision":21}
+{"at":1793390033764,"kind":"projection-end","revision":21}
+{"at":1793390033780,"kind":"projection-start","revision":22}
+{"at":1793390033781,"kind":"projection-end","revision":22}
+{"at":1793390033835,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390033835,"kind":"slidev-hook-start","id":10,"timestamp":1793390033835}
+{"at":1793390033835,"kind":"parse-start","id":"0ebbf3e1-5c27-41b8-a264-69f865bbe428"}
+{"at":1793390033837,"kind":"parse-end","id":"0ebbf3e1-5c27-41b8-a264-69f865bbe428","headings":["# Probe 09 A","# Probe 09 B",null],"source":"cffb4d003b08"}
+{"at":1793390033837,"kind":"slidev-hook-end","id":10,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390034966,"kind":"projection-start","revision":23}
+{"at":1793390034967,"kind":"projection-end","revision":23}
+{"at":1793390034996,"kind":"projection-start","revision":24}
+{"at":1793390034996,"kind":"projection-end","revision":24}
+{"at":1793390035047,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390035048,"kind":"slidev-hook-start","id":11,"timestamp":1793390035048}
+{"at":1793390035048,"kind":"parse-start","id":"7eaf17af-e681-4b96-b29a-4640437bc1e3"}
+{"at":1793390035049,"kind":"parse-end","id":"7eaf17af-e681-4b96-b29a-4640437bc1e3","headings":["# Probe 10 A","# Probe 10 B",null],"source":"732f14dbc715"}
+{"at":1793390035050,"kind":"slidev-hook-end","id":11,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390036207,"kind":"projection-start","revision":25}
+{"at":1793390036208,"kind":"projection-end","revision":25}
+{"at":1793390036252,"kind":"projection-start","revision":26}
+{"at":1793390036253,"kind":"projection-end","revision":26}
+{"at":1793390036310,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390036310,"kind":"slidev-hook-start","id":12,"timestamp":1793390036310}
+{"at":1793390036310,"kind":"parse-start","id":"411c71f5-c03c-43ef-8ae5-0044c42a1a7a"}
+{"at":1793390036312,"kind":"parse-end","id":"411c71f5-c03c-43ef-8ae5-0044c42a1a7a","headings":["# Probe 11 A","# Probe 11 B",null],"source":"e4518b8da1b8"}
+{"at":1793390036312,"kind":"slidev-hook-end","id":12,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390037470,"kind":"projection-start","revision":27}
+{"at":1793390037471,"kind":"projection-end","revision":27}
+{"at":1793390037522,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390037522,"kind":"slidev-hook-start","id":13,"timestamp":1793390037522}
+{"at":1793390037522,"kind":"parse-start","id":"a2d2af68-d7a6-4207-a4e2-91e8c7bf1ce0"}
+{"at":1793390037523,"kind":"parse-end","id":"a2d2af68-d7a6-4207-a4e2-91e8c7bf1ce0","headings":["# Probe 11 A","# Probe 12 B",null],"source":"de5987469810"}
+{"at":1793390037524,"kind":"slidev-hook-end","id":13,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390037550,"kind":"projection-start","revision":28}
+{"at":1793390037551,"kind":"projection-end","revision":28}
+{"at":1793390037617,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390037617,"kind":"slidev-hook-start","id":14,"timestamp":1793390037617}
+{"at":1793390037617,"kind":"parse-start","id":"bbf60769-885b-488b-ae16-a5cd1c60c2cb"}
+{"at":1793390037618,"kind":"parse-end","id":"bbf60769-885b-488b-ae16-a5cd1c60c2cb","headings":["# Probe 12 A","# Probe 12 B",null],"source":"56e3ddc247b6"}
+{"at":1793390037619,"kind":"slidev-hook-end","id":14,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter"]}

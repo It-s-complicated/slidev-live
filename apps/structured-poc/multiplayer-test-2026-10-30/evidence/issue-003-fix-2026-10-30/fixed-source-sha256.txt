@@ -1,0 +1,5 @@
+be3391f864f0c9af10ee2c94f88a49b4b1f31e6a743fb052918c51b148564529  apps/structured-poc/session.mjs
+47b8e7bf8e34e0638794a19c975b3e3c8839902cbfd188bab6d83d63e2b148aa  apps/structured-poc/app/composables/useAuthoring.js
+ccfefd5d3e715608b933119f7901e85de93dff427b84841d1e40f8f473531bdf  apps/structured-poc/app/app.vue
+41c7795bc00eabd30780c54383e6fdf3897cf5e1e8e8359f9c283c60b3ffebbf  apps/structured-poc/preview.test.mjs
+a439b3f84e1d6899cf8056cc128d482e0cc4b89c8dcc74d37e371f154fd2bb9a  apps/structured-poc/session.test.mjs

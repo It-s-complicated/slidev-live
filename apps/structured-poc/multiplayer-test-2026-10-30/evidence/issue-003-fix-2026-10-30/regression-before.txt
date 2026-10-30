@@ -1,0 +1,51 @@
+✖ preview ignores delayed readiness, remounts coalesced restarts, and leaves edits/slide selection alone (40.102881ms)
+✔ serialized acceptance survives projection failure and reconstructs deterministic files without unchanged rewrites (26.203938ms)
+✖ preview transitions have independent versions in responses, notifications and reconnect snapshots (4.650928ms)
+✔ gateway authenticates isolated tab sessions and broadcasts bootstrap/accepted/lease snapshots to both editors (17.85368ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 2
+ℹ fail 2
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 241.740067
+
+✖ failing tests:
+
+test at apps/structured-poc/preview.test.mjs:31:1
+✖ preview ignores delayed readiness, remounts coalesced restarts, and leaves edits/slide selection alone (40.102881ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'ready'
+  - 'starting'
+  
+      at TestContext.<anonymous> (file:///tmp/slidev-issue003-LmXtCOvW/apps/structured-poc/preview.test.mjs:76:10)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'ready',
+    expected: 'starting',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at apps/structured-poc/session.test.mjs:53:1
+✖ preview transitions have independent versions in responses, notifications and reconnect snapshots (4.650928ms)
+  AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+  
+    assert.ok(starting.previewVersion > captured.previewVersion)
+  
+      at TestContext.<anonymous> (file:///tmp/slidev-issue003-LmXtCOvW/apps/structured-poc/session.test.mjs:61:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }

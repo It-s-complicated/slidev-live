@@ -1,0 +1,87 @@
+$ pnpm run test:tools && pnpm -r --if-present run test
+$ node --test --test-isolation=none scripts/*.test.mjs
+Checking celld; endpoint and credentials are hidden.
+Checking celld; endpoint and credentials are hidden.
+Checking celld; endpoint and credentials are hidden.
+PASS Fleet has no existing deployment (HTTP 404)
+✔ Readiness failure identifies a proxy 502 without exposing the endpoint (11.790643ms)
+✔ Readiness distinguishes an HTML response from a DNS failure without printing private errors (1.457434ms)
+✔ Worker rejects unauthorized access before activating a cell (1.71567ms)
+✔ Cell increments, resets, and restores its value using real SQLite (2.472737ms)
+✔ Preflight fails closed on existing, inaccessible, or unreachable deployment state (1.312897ms)
+✔ Prepare persists a nonzero expectation without resetting the saved value (0.596389ms)
+✔ A lost value fails before cleanup and preserves failure evidence (0.364323ms)
+✔ A retained value is compared before cleanup, then the result is saved (0.292784ms)
+✔ Missing or wrong-target records cannot modify the counter (0.299654ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 34.85546
+Scope: 3 of 4 workspace projects
+apps/source-poc test$ node --test --test-isolation=none *.test.mjs
+apps/structured-poc test$ node --test --test-isolation=none *.test.mjs
+apps/source-poc test: ✔ Editor autosave waits for 750ms of idle typing and saves only the latest text (4.303565ms)
+apps/source-poc test: ✔ Editor refreshes clean source every two seconds without resetting unchanged text (1.11402ms)
+apps/source-poc test: ✔ Editor skips automatic refresh while local edits await autosave (0.885435ms)
+apps/source-poc test: ✔ An in-flight refresh cannot overwrite new local edits (1.436995ms)
+apps/source-poc test: ✔ Edits during a slow save are saved afterwards with the acknowledged version (0.958443ms)
+apps/source-poc test: ✔ Editor pauses automatic writes and reads after a conflict save failure until manual reload (1.049881ms)
+apps/source-poc test: ✔ Editor pauses automatic writes and reads after a network save failure until manual reload (0.820336ms)
+apps/source-poc test: ✔ Manual Save flushes the debounce without a duplicate save (0.758407ms)
+apps/source-poc test: ✔ Cancelling a manual reload keeps the pending autosave (0.783007ms)
+apps/source-poc test: ✔ Automatic refresh retries failed startup reads and materialization (0.794116ms)
+apps/source-poc test: ✔ Preview disables direct HTTP and Monaco source writes without blocking read requests (0.207157ms)
+apps/source-poc test: ✔ Source route authenticates reads and writes before activating a cell (1.401596ms)
+apps/source-poc test: ✔ Cell persists exact Unicode source and rejects stale concurrent replacements (1.402196ms)
+apps/source-poc test: ✔ Malformed, invalid-version, and oversized saves cannot change accepted source (1.491114ms)
+apps/source-poc test: ✔ Session skips unchanged writes and reconstructs a deleted working file from accepted cell source (3.410791ms)
+apps/source-poc test: ✔ A saved snapshot survives projection failure, and later materialization stays ordered (10.965598ms)
+apps/source-poc test: ✔ Editor gateway rejects cross-origin writes and unexpected hosts without calling the cell (7.938351ms)
+apps/source-poc test: ℹ tests 17
+apps/source-poc test: ℹ suites 0
+apps/source-poc test: ℹ pass 17
+apps/source-poc test: ℹ fail 0
+apps/source-poc test: ℹ cancelled 0
+apps/source-poc test: ℹ skipped 0
+apps/source-poc test: ℹ todo 0
+apps/source-poc test: ℹ duration_ms 67.616207
+apps/source-poc test: Done
+apps/structured-poc test: ✔ leases enforce session ownership, hide tokens, renew/release, and do not advance draft revisions (4.285804ms)
+apps/structured-poc test: ✔ independent target writes succeed despite unrelated revisions; same-target stale versions do not (1.300567ms)
+apps/structured-poc test: ✔ presenter notes use their own session lease and scoped version, including deleted-target rejection (1.11367ms)
+apps/structured-poc test: ✔ expiry/restart invalidate tokens and acquisition returns current content/version for comparison (0.915084ms)
+apps/structured-poc test: ✔ deletion cannot bypass another session lease, and placements can be removed without deleting content (0.992102ms)
+apps/structured-poc test: ✔ revision checks reject reorder/delete conflicts; undo is conservative, single-step, and versions never rewind (1.220279ms)
+apps/structured-poc test: ✔ failed durability never publishes accepted state or consumes a revision (1.065641ms)
+apps/structured-poc test: ✔ worker persists accepted snapshots with SQLite CAS, rejects unauthorized/malformed/oversized requests, and restarts lease-free (5.650071ms)
+apps/structured-poc test: ✔ accepted snapshots atomically publish content/references, reject stale snapshots and refresh on restart (11.834063ms)
+apps/structured-poc test: ✔ edit buffer saves are scoped, preserve typing during an in-flight save, and work with Vue proxies (1.280267ms)
+apps/structured-poc test: ✔ validation rejection retains input, and uncertain/stale writes pause rather than retry (0.900724ms)
+apps/structured-poc test: ✔ lease loss/restart and recovered local input require explicit comparison after reacquisition (0.633069ms)
+apps/structured-poc test: ✔ portable components render accessible text, inert strings, links and independent chart states (90.860909ms)
+apps/structured-poc test: ✔ deterministic projection resolves explicit first layout and shared instances, omitting unplaced entries (4.129178ms)
+apps/structured-poc test: ✔ layout/default/theme changes retain complete entries, report removed placements, and support restoration (0.658498ms)
+apps/structured-poc test: ✔ duplicate is independent; reuse is shared; content lifetime is not placement lifetime (0.630049ms)
+apps/structured-poc test: ✔ structural commands use stable targets/anchors and validate the whole resulting state (0.686728ms)
+apps/structured-poc test: ✔ Markdown boundary/security fixtures reject unsupported source with actionable field errors (2.506836ms)
+apps/structured-poc test: ✔ fenced literals cannot become slide structure, executable code, comments, or Vue (2.27018ms)
+apps/structured-poc test: ✔ property strings and notes serialize as inert values, with no added slides or tags (0.775287ms)
+apps/structured-poc test: ✔ component schemas enforce exact properties, bounded data, and safe links (0.304485ms)
+apps/structured-poc test: ✔ both pinned themes satisfy registered slot contracts; portable fixtures need no Nuxt (1.270918ms)
+apps/structured-poc test: ✔ preview ignores delayed readiness, remounts coalesced restarts, and leaves edits/slide selection alone (20.402992ms)
+apps/structured-poc test: ✔ serialized acceptance survives projection failure and reconstructs deterministic files without unchanged rewrites (19.876042ms)
+apps/structured-poc test: ✔ preview transitions have independent versions in responses, notifications and reconnect snapshots (2.938688ms)
+apps/structured-poc test: ✔ gateway authenticates isolated tab sessions and broadcasts bootstrap/accepted/lease snapshots to both editors (18.516276ms)
+apps/structured-poc test: ℹ tests 26
+apps/structured-poc test: ℹ suites 0
+apps/structured-poc test: ℹ pass 26
+apps/structured-poc test: ℹ fail 0
+apps/structured-poc test: ℹ cancelled 0
+apps/structured-poc test: ℹ skipped 0
+apps/structured-poc test: ℹ todo 0
+apps/structured-poc test: ℹ duration_ms 410.126529
+apps/structured-poc test: Done

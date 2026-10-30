@@ -1,0 +1,146 @@
+{
+  "lifecycle": {
+    "effectiveLaunch": {
+      "browserLaunched": true,
+      "engine": "chrome",
+      "launchHash": 11388433896449165000
+    },
+    "launched": false,
+    "relaunchedBrowser": false,
+    "restartedBackground": false,
+    "restoreStatus": "not_configured",
+    "reused": true,
+    "saveStatus": "not_attempted"
+  },
+  "origin": "http://127.0.0.1:3040/",
+  "result": {
+    "preview": "ready",
+    "previewVersion": 1,
+    "projection": {
+      "error": null,
+      "revision": 30
+    },
+    "snapshot": {
+      "document": {
+        "defaultLayout": "default",
+        "entries": {
+          "entry-chart": {
+            "component": "bar-chart@1",
+            "props": {
+              "items": [
+                {
+                  "label": "Product A",
+                  "value": 42
+                },
+                {
+                  "label": "Product B",
+                  "value": 27
+                }
+              ],
+              "title": "Revenue by product"
+            },
+            "type": "component"
+          },
+          "entry-intro": {
+            "text": "# Control A\n\nRestored default watcher.",
+            "type": "markdown"
+          },
+          "entry-report": {
+            "component": "link-card@1",
+            "props": {
+              "description": "",
+              "href": "https://example.com/report",
+              "title": "Full report"
+            },
+            "type": "component"
+          },
+          "entry-summary": {
+            "text": "# Control B\n\nRestored default watcher.",
+            "type": "markdown"
+          }
+        },
+        "schemaVersion": 1,
+        "slides": [
+          {
+            "id": "slide-intro",
+            "notes": "Introduce the review.",
+            "slots": {
+              "default": [
+                {
+                  "entryId": "entry-intro",
+                  "id": "placement-intro"
+                }
+              ]
+            }
+          },
+          {
+            "id": "slide-results",
+            "layout": "two-cols",
+            "notes": "",
+            "slots": {
+              "default": [
+                {
+                  "entryId": "entry-summary",
+                  "id": "placement-summary"
+                },
+                {
+                  "entryId": "entry-report",
+                  "id": "placement-report"
+                }
+              ],
+              "right": [
+                {
+                  "entryId": "entry-chart",
+                  "id": "placement-chart-results"
+                }
+              ]
+            }
+          },
+          {
+            "id": "slide-detail",
+            "notes": "",
+            "slots": {
+              "default": [
+                {
+                  "entryId": "entry-chart",
+                  "id": "placement-chart-detail"
+                }
+              ]
+            }
+          }
+        ],
+        "theme": "default",
+        "title": "Quarterly review"
+      },
+      "epoch": "e8c31d0a-6bf0-4a5e-8cc9-656ba1729bba",
+      "leases": {
+        "entry:entry-intro": {
+          "expiresAt": 1793390195922,
+          "owner": {
+            "id": "5be6026ab92dc9f0d47b263ceb3f60e92189345a86d223128bb1a06cc5fd67b5",
+            "name": "Editor 5be602"
+          }
+        },
+        "entry:entry-summary": {
+          "expiresAt": 1793390195924,
+          "owner": {
+            "id": "ca1f0f288d3e6dcca1ce99dfc1f85ee4e99b092851c3d6809a424527fafdd42c",
+            "name": "Editor ca1f0f"
+          }
+        }
+      },
+      "revision": 30,
+      "sequence": 36,
+      "serverTime": 1793390182095,
+      "versions": {
+        "entry:entry-chart": 0,
+        "entry:entry-intro": 15,
+        "entry:entry-report": 0,
+        "entry:entry-summary": 15,
+        "notes:slide-detail": 0,
+        "notes:slide-intro": 0,
+        "notes:slide-results": 0
+      }
+    }
+  }
+}

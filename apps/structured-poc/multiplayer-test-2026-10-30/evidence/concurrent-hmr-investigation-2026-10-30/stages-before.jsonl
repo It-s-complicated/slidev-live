@@ -1,0 +1,20 @@
+{"at":1793389662223,"kind":"projection-start","revision":0}
+{"at":1793389662226,"kind":"projection-end","revision":0}
+{"at":1793389678863,"kind":"projection-start","revision":1}
+{"at":1793389678864,"kind":"projection-end","revision":1}
+{"at":1793389678866,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793389678867,"kind":"slidev-hook-start","id":1,"timestamp":1793389678867}
+{"at":1793389678867,"kind":"parse-start","id":"0173a686-0e3b-4372-a9e5-4fd88d2ebdef"}
+{"at":1793389678868,"kind":"projection-start","revision":2}
+{"at":1793389678868,"kind":"projection-end","revision":2}
+{"at":1793389678871,"kind":"parse-end","id":"0173a686-0e3b-4372-a9e5-4fd88d2ebdef","headings":["# Concurrent A 1","# Concurrent B 1",null],"source":"d44dbe853fbe"}
+{"at":1793389678872,"kind":"slidev-hook-end","id":1,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793389768143,"kind":"projection-start","revision":3}
+{"at":1793389768144,"kind":"projection-end","revision":3}
+{"at":1793389768145,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793389768145,"kind":"slidev-hook-start","id":2,"timestamp":1793389768145}
+{"at":1793389768145,"kind":"parse-start","id":"adfdc754-705f-4898-916b-5a2b5c5c93f1"}
+{"at":1793389768148,"kind":"parse-end","id":"adfdc754-705f-4898-916b-5a2b5c5c93f1","headings":["# Gap10 A","# Concurrent B 1",null],"source":"ee063ccabf9e"}
+{"at":1793389768149,"kind":"slidev-hook-end","id":2,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_1.frontmatter"]}
+{"at":1793389768162,"kind":"projection-start","revision":4}
+{"at":1793389768164,"kind":"projection-end","revision":4}

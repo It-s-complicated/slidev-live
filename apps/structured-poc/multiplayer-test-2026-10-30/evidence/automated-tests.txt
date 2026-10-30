@@ -1,0 +1,55 @@
+$ node --test --test-isolation=none *.test.mjs
+✔ leases enforce session ownership, hide tokens, renew/release, and do not advance draft revisions (3.725364ms)
+✔ independent target writes succeed despite unrelated revisions; same-target stale versions do not (1.108541ms)
+✔ presenter notes use their own session lease and scoped version, including deleted-target rejection (0.831353ms)
+✔ expiry/restart invalidate tokens and acquisition returns current content/version for comparison (0.938706ms)
+✔ deletion cannot bypass another session lease, and placements can be removed without deleting content (0.835383ms)
+✔ revision checks reject reorder/delete conflicts; undo is conservative, single-step, and versions never rewind (1.028229ms)
+✔ failed durability never publishes accepted state or consumes a revision (0.797042ms)
+✔ worker persists accepted snapshots with SQLite CAS, rejects unauthorized/malformed/oversized requests, and restarts lease-free (5.070531ms)
+✔ accepted snapshots atomically publish content/references, reject stale snapshots and refresh on restart (10.943306ms)
+✔ edit buffer saves are scoped, preserve typing during an in-flight save, and work with Vue proxies (1.187313ms)
+✔ validation rejection retains input, and uncertain/stale writes pause rather than retry (0.892635ms)
+✔ lease loss/restart and recovered local input require explicit comparison after reacquisition (0.633687ms)
+✖ portable components render accessible text, inert strings, links and independent chart states (19.839263ms)
+✔ deterministic projection resolves explicit first layout and shared instances, omitting unplaced entries (4.551227ms)
+✔ layout/default/theme changes retain complete entries, report removed placements, and support restoration (0.7024ms)
+✔ duplicate is independent; reuse is shared; content lifetime is not placement lifetime (0.72149ms)
+✔ structural commands use stable targets/anchors and validate the whole resulting state (0.944477ms)
+✔ Markdown boundary/security fixtures reject unsupported source with actionable field errors (2.699925ms)
+✔ fenced literals cannot become slide structure, executable code, comments, or Vue (2.84179ms)
+✔ property strings and notes serialize as inert values, with no added slides or tags (0.829053ms)
+✔ component schemas enforce exact properties, bounded data, and safe links (0.327739ms)
+✔ both pinned themes satisfy registered slot contracts; portable fixtures need no Nuxt (1.634365ms)
+✔ serialized acceptance survives projection failure and reconstructs deterministic files without unchanged rewrites (20.659206ms)
+✔ gateway authenticates isolated tab sessions and broadcasts bootstrap/accepted/lease snapshots to both editors (14.773692ms)
+ℹ tests 24
+ℹ suites 0
+ℹ pass 23
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 250.067933
+
+✖ failing tests:
+
+test at components.test.mjs:19:1
+✖ portable components render accessible text, inert strings, links and independent chart states (19.839263ms)
+  SyntaxError: Unexpected token ':'
+      at compileSourceTextModule (node:internal/modules/esm/utils:355:16)
+      at ModuleLoader.moduleStrategy (node:internal/modules/esm/translators:94:18)
+      at #translate (node:internal/modules/esm/loader:441:20)
+      at afterLoad (node:internal/modules/esm/loader:509:29)
+      at ModuleLoader.loadAndTranslate (node:internal/modules/esm/loader:514:12)
+      at #getOrCreateModuleJobAfterResolve (node:internal/modules/esm/loader:567:36)
+      at afterResolve (node:internal/modules/esm/loader:614:52)
+      at ModuleLoader.getOrCreateModuleJob (node:internal/modules/esm/loader:620:12)
+      at node:internal/modules/esm/loader:639:32
+      at TracingChannel.tracePromise (node:diagnostics_channel:582:22)
+[ELIFECYCLE] Test failed. See above for more details.
+Error: ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL
+
+  × "pnpm recursive run" failed in /home/fhuhn/projects/slidev-live/apps/
+  │ structured-poc
+

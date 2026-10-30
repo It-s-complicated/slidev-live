@@ -1,0 +1,674 @@
+[
+  {
+    "index": 1,
+    "first": "a",
+    "gap": 0,
+    "saves": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "projection": 6,
+          "revision": 6,
+          "sentAt": 1793390023766,
+          "status": 200
+        },
+        "error": null
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "projection": 5,
+          "revision": 5,
+          "sentAt": 1793390023766,
+          "status": 200
+        },
+        "error": null
+      }
+    ],
+    "frames": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "expected": "Probe 01 A",
+          "headings": [
+            "  - heading \"Probe 01 A\" [level=1, ref=e72]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor 9463d0\nAccepted r6 · generated r6 · preview server ready"
+        }
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "expected": "Probe 01 B",
+          "headings": [
+            "  - heading \"Probe 01 B\" [level=1, ref=e84]",
+            "    - heading \"Revenue by product\" [level=3, ref=e89]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor d17641\nAccepted r6 · generated r6 · preview server ready"
+        }
+      }
+    ]
+  },
+  {
+    "index": 2,
+    "first": "a",
+    "gap": 5,
+    "saves": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "projection": 7,
+          "revision": 7,
+          "sentAt": 1793390024946,
+          "status": 200
+        },
+        "error": null
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "projection": 8,
+          "revision": 8,
+          "sentAt": 1793390024964,
+          "status": 200
+        },
+        "error": null
+      }
+    ],
+    "frames": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "expected": "Probe 02 A",
+          "headings": [
+            "  - heading \"Probe 02 A\" [level=1, ref=e72]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor 9463d0\nAccepted r8 · generated r8 · preview server ready"
+        }
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "expected": "Probe 02 B",
+          "headings": [
+            "  - heading \"Probe 02 B\" [level=1, ref=e84]",
+            "    - heading \"Revenue by product\" [level=3, ref=e89]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor d17641\nAccepted r8 · generated r8 · preview server ready"
+        }
+      }
+    ]
+  },
+  {
+    "index": 3,
+    "first": "a",
+    "gap": 15,
+    "saves": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "projection": 9,
+          "revision": 9,
+          "sentAt": 1793390026139,
+          "status": 200
+        },
+        "error": null
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "projection": 10,
+          "revision": 10,
+          "sentAt": 1793390026160,
+          "status": 200
+        },
+        "error": null
+      }
+    ],
+    "frames": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "expected": "Probe 03 A",
+          "headings": [
+            "  - heading \"Probe 03 A\" [level=1, ref=e72]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor 9463d0\nAccepted r10 · generated r10 · preview server ready"
+        }
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "expected": "Probe 03 B",
+          "headings": [
+            "  - heading \"Probe 03 B\" [level=1, ref=e84]",
+            "    - heading \"Revenue by product\" [level=3, ref=e89]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor d17641\nAccepted r10 · generated r10 · preview server ready"
+        }
+      }
+    ]
+  },
+  {
+    "index": 4,
+    "first": "a",
+    "gap": 30,
+    "saves": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "projection": 11,
+          "revision": 11,
+          "sentAt": 1793390027365,
+          "status": 200
+        },
+        "error": null
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "projection": 12,
+          "revision": 12,
+          "sentAt": 1793390027395,
+          "status": 200
+        },
+        "error": null
+      }
+    ],
+    "frames": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "expected": "Probe 04 A",
+          "headings": [
+            "  - heading \"Probe 04 A\" [level=1, ref=e72]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor 9463d0\nAccepted r12 · generated r12 · preview server ready"
+        }
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "expected": "Probe 04 B",
+          "headings": [
+            "  - heading \"Probe 04 B\" [level=1, ref=e84]",
+            "    - heading \"Revenue by product\" [level=3, ref=e89]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor d17641\nAccepted r12 · generated r12 · preview server ready"
+        }
+      }
+    ]
+  },
+  {
+    "index": 5,
+    "first": "a",
+    "gap": 45,
+    "saves": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "projection": 13,
+          "revision": 13,
+          "sentAt": 1793390028594,
+          "status": 200
+        },
+        "error": null
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "projection": 14,
+          "revision": 14,
+          "sentAt": 1793390028639,
+          "status": 200
+        },
+        "error": null
+      }
+    ],
+    "frames": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "expected": "Probe 05 A",
+          "headings": [
+            "  - heading \"Probe 05 A\" [level=1, ref=e72]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor 9463d0\nAccepted r14 · generated r14 · preview server ready"
+        }
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "expected": "Probe 05 B",
+          "headings": [
+            "  - heading \"Probe 05 B\" [level=1, ref=e84]",
+            "    - heading \"Revenue by product\" [level=3, ref=e89]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor d17641\nAccepted r14 · generated r14 · preview server ready"
+        }
+      }
+    ]
+  },
+  {
+    "index": 6,
+    "first": "a",
+    "gap": 80,
+    "saves": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "projection": 15,
+          "revision": 15,
+          "sentAt": 1793390029894,
+          "status": 200
+        },
+        "error": null
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "projection": 16,
+          "revision": 16,
+          "sentAt": 1793390029974,
+          "status": 200
+        },
+        "error": null
+      }
+    ],
+    "frames": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "expected": "Probe 06 A",
+          "headings": [
+            "  - heading \"Probe 06 A\" [level=1, ref=e72]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor 9463d0\nAccepted r16 · generated r16 · preview server ready"
+        }
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "expected": "Probe 06 B",
+          "headings": [
+            "  - heading \"Probe 06 B\" [level=1, ref=e84]",
+            "    - heading \"Revenue by product\" [level=3, ref=e89]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor d17641\nAccepted r16 · generated r16 · preview server ready"
+        }
+      }
+    ]
+  },
+  {
+    "index": 7,
+    "first": "b",
+    "gap": 0,
+    "saves": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "projection": 18,
+          "revision": 18,
+          "sentAt": 1793390031265,
+          "status": 200
+        },
+        "error": null
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "projection": 17,
+          "revision": 17,
+          "sentAt": 1793390031265,
+          "status": 200
+        },
+        "error": null
+      }
+    ],
+    "frames": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "expected": "Probe 07 A",
+          "headings": [
+            "  - heading \"Probe 07 A\" [level=1, ref=e72]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor 9463d0\nAccepted r18 · generated r18 · preview server ready"
+        }
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "expected": "Probe 07 B",
+          "headings": [
+            "  - heading \"Probe 07 B\" [level=1, ref=e84]",
+            "    - heading \"Revenue by product\" [level=3, ref=e89]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor d17641\nAccepted r18 · generated r18 · preview server ready"
+        }
+      }
+    ]
+  },
+  {
+    "index": 8,
+    "first": "b",
+    "gap": 5,
+    "saves": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "projection": 20,
+          "revision": 20,
+          "sentAt": 1793390032530,
+          "status": 200
+        },
+        "error": null
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "projection": 19,
+          "revision": 19,
+          "sentAt": 1793390032514,
+          "status": 200
+        },
+        "error": null
+      }
+    ],
+    "frames": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "expected": "Probe 08 A",
+          "headings": [
+            "  - heading \"Probe 08 A\" [level=1, ref=e72]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor 9463d0\nAccepted r20 · generated r20 · preview server ready"
+        }
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "expected": "Probe 08 B",
+          "headings": [
+            "  - heading \"Probe 08 B\" [level=1, ref=e84]",
+            "    - heading \"Revenue by product\" [level=3, ref=e89]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor d17641\nAccepted r20 · generated r20 · preview server ready"
+        }
+      }
+    ]
+  },
+  {
+    "index": 9,
+    "first": "b",
+    "gap": 15,
+    "saves": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "projection": 22,
+          "revision": 22,
+          "sentAt": 1793390033777,
+          "status": 200
+        },
+        "error": null
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "projection": 21,
+          "revision": 21,
+          "sentAt": 1793390033760,
+          "status": 200
+        },
+        "error": null
+      }
+    ],
+    "frames": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "expected": "Probe 09 A",
+          "headings": [
+            "  - heading \"Probe 09 A\" [level=1, ref=e72]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor 9463d0\nAccepted r22 · generated r22 · preview server ready"
+        }
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "expected": "Probe 09 B",
+          "headings": [
+            "  - heading \"Probe 09 B\" [level=1, ref=e84]",
+            "    - heading \"Revenue by product\" [level=3, ref=e89]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor d17641\nAccepted r22 · generated r22 · preview server ready"
+        }
+      }
+    ]
+  },
+  {
+    "index": 10,
+    "first": "b",
+    "gap": 30,
+    "saves": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "projection": 24,
+          "revision": 24,
+          "sentAt": 1793390034992,
+          "status": 200
+        },
+        "error": null
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "projection": 23,
+          "revision": 23,
+          "sentAt": 1793390034962,
+          "status": 200
+        },
+        "error": null
+      }
+    ],
+    "frames": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "expected": "Probe 10 A",
+          "headings": [
+            "  - heading \"Probe 10 A\" [level=1, ref=e72]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor 9463d0\nAccepted r24 · generated r24 · preview server ready"
+        }
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "expected": "Probe 10 B",
+          "headings": [
+            "  - heading \"Probe 10 B\" [level=1, ref=e84]",
+            "    - heading \"Revenue by product\" [level=3, ref=e89]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor d17641\nAccepted r24 · generated r24 · preview server ready"
+        }
+      }
+    ]
+  },
+  {
+    "index": 11,
+    "first": "b",
+    "gap": 45,
+    "saves": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "projection": 26,
+          "revision": 26,
+          "sentAt": 1793390036249,
+          "status": 200
+        },
+        "error": null
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "projection": 25,
+          "revision": 25,
+          "sentAt": 1793390036204,
+          "status": 200
+        },
+        "error": null
+      }
+    ],
+    "frames": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "expected": "Probe 11 A",
+          "headings": [
+            "  - heading \"Probe 11 A\" [level=1, ref=e72]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor 9463d0\nAccepted r26 · generated r26 · preview server ready"
+        }
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "expected": "Probe 11 B",
+          "headings": [
+            "  - heading \"Probe 11 B\" [level=1, ref=e84]",
+            "    - heading \"Revenue by product\" [level=3, ref=e89]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor d17641\nAccepted r26 · generated r26 · preview server ready"
+        }
+      }
+    ]
+  },
+  {
+    "index": 12,
+    "first": "b",
+    "gap": 80,
+    "saves": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "projection": 28,
+          "revision": 28,
+          "sentAt": 1793390037546,
+          "status": 200
+        },
+        "error": null
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "projection": 27,
+          "revision": 27,
+          "sentAt": 1793390037466,
+          "status": 200
+        },
+        "error": null
+      }
+    ],
+    "frames": [
+      {
+        "editor": "a",
+        "success": true,
+        "result": {
+          "expected": "Probe 12 A",
+          "headings": [
+            "  - heading \"Probe 12 A\" [level=1, ref=e72]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor 9463d0\nAccepted r28 · generated r28 · preview server ready"
+        }
+      },
+      {
+        "editor": "b",
+        "success": true,
+        "result": {
+          "expected": "Probe 12 B",
+          "headings": [
+            "  - heading \"Probe 12 B\" [level=1, ref=e84]",
+            "    - heading \"Revenue by product\" [level=3, ref=e89]"
+          ],
+          "sameIframe": true,
+          "status": "Live · Editor d17641\nAccepted r28 · generated r28 · preview server ready"
+        }
+      }
+    ]
+  }
+]

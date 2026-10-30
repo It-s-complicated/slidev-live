@@ -1,0 +1,96 @@
+{
+  "lifecycle": {
+    "effectiveLaunch": {
+      "browserLaunched": true,
+      "engine": "chrome",
+      "launchHash": 11388433896449165000
+    },
+    "launched": false,
+    "relaunchedBrowser": false,
+    "restartedBackground": false,
+    "restoreStatus": "not_configured",
+    "reused": true,
+    "saveStatus": "not_attempted"
+  },
+  "origin": "http://127.0.0.1:3040/",
+  "result": {
+    "acceptedLibrary": [
+      "BarChart: Revenue by product",
+      "# Gap10 A\n\nControlled paired save.",
+      "LinkCard: Full report",
+      "# Gap10 B\n\nControlled paired save."
+    ],
+    "capturedAt": 1793389919717,
+    "events": [
+      {
+        "at": 1793389678882,
+        "kind": "command-response",
+        "revision": 1
+      },
+      {
+        "at": 1793389678882,
+        "event": "slidev:update-slide",
+        "heading": "# Concurrent A 1",
+        "kind": "ws-received",
+        "slide": 1
+      },
+      {
+        "at": 1793389678882,
+        "event": "slidev:update-slide",
+        "heading": "# Concurrent B 1",
+        "kind": "ws-received",
+        "slide": 2
+      },
+      {
+        "at": 1793389678882,
+        "kind": "ws-received",
+        "updates": [
+          {
+            "path": "/slides.md__slidev_1.md",
+            "timestamp": 1793389678867
+          },
+          {
+            "path": "/slides.md__slidev_2.md",
+            "timestamp": 1793389678867
+          },
+          {
+            "path": "/slides.md__slidev_1.frontmatter",
+            "timestamp": 1793389678867
+          },
+          {
+            "path": "/slides.md__slidev_2.frontmatter",
+            "timestamp": 1793389678867
+          }
+        ]
+      },
+      {
+        "at": 1793389768157,
+        "kind": "command-response",
+        "revision": 3
+      },
+      {
+        "at": 1793389768157,
+        "event": "slidev:update-slide",
+        "heading": "# Gap10 A",
+        "kind": "ws-received",
+        "slide": 1
+      },
+      {
+        "at": 1793389768157,
+        "kind": "ws-received",
+        "updates": [
+          {
+            "path": "/slides.md__slidev_1.md",
+            "timestamp": 1793389768145
+          },
+          {
+            "path": "/slides.md__slidev_1.frontmatter",
+            "timestamp": 1793389768145
+          }
+        ]
+      }
+    ],
+    "src": "http://127.0.0.1:3041/1",
+    "status": "Live · Editor 708006\nAccepted r4 · generated r4 · preview server ready"
+  }
+}

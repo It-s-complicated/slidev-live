@@ -1,0 +1,74 @@
+[
+  {
+    "mode": "visible",
+    "iteration": 1,
+    "pass": true,
+    "expected_a": "Probe Alpha visible 1",
+    "expected_b": "Probe Beta visible 1",
+    "preview_a": " [ref=e18]\n  - heading \"Probe Alpha visible 1\" [level=1, ref=e75]\n  - button \"Enter fullscreen\" [ref=e67]\n  - button \"Go to previous slide\" [ref=e68]\n  - button \"Go to next slide\" [ref=e69]\n  - button \"Show slide overview\" [ref=e70]\n  - button \"Switch to dark mode theme\" [ref=e71]\n  - button \"Show drawing toolbar\" [ref=e72]\n  - button \"Presenter Mode\" [ref=e73]\n  - link \"Browser Exporter\" [ref=e74]\n  - button \"Change sync settings\" [ref=e76]\n    - button \"Change sync settings\" [ref=e78]\n  - button \"More Options\" [ref=e77]\n    - button \"More Options\" [ref=e79]\n  - textbox \"Goto...\" [disabled, ref=e66]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n",
+    "preview_b": " [ref=e18]\n  - heading \"Probe Beta visible 1\" [level=1, ref=e87]\n  - link \"Full report\" [ref=e88]\n  - region \"Shared multiplayer chart\" [ref=e89]\n    - heading \"Shared multiplayer chart\" [level=3, ref=e92]\n  - button \"Enter fullscreen\" [ref=e79]\n  - button \"Go to previous slide\" [ref=e80]\n  - button \"Go to next slide\" [ref=e81]\n  - button \"Show slide overview\" [ref=e82]\n  - button \"Switch to dark mode theme\" [ref=e83]\n  - button \"Show drawing toolbar\" [ref=e84]\n  - button \"Presenter Mode\" [ref=e85]\n  - link \"Browser Exporter\" [ref=e86]\n  - button \"Change sync settings\" [ref=e90]\n    - button \"Change sync settings\" [ref=e93]\n  - button \"More Options\" [ref=e91]\n    - button \"More Options\" [ref=e94]\n  - textbox \"Goto...\" [disabled, ref=e78]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n"
+  },
+  {
+    "mode": "visible",
+    "iteration": 2,
+    "pass": true,
+    "expected_a": "Probe Alpha visible 2",
+    "expected_b": "Probe Beta visible 2",
+    "preview_a": " [ref=e18]\n  - heading \"Probe Alpha visible 2\" [level=1, ref=e75]\n  - button \"Enter fullscreen\" [ref=e67]\n  - button \"Go to previous slide\" [ref=e68]\n  - button \"Go to next slide\" [ref=e69]\n  - button \"Show slide overview\" [ref=e70]\n  - button \"Switch to dark mode theme\" [ref=e71]\n  - button \"Show drawing toolbar\" [ref=e72]\n  - button \"Presenter Mode\" [ref=e73]\n  - link \"Browser Exporter\" [ref=e74]\n  - button \"Change sync settings\" [ref=e76]\n    - button \"Change sync settings\" [ref=e78]\n  - button \"More Options\" [ref=e77]\n    - button \"More Options\" [ref=e79]\n  - textbox \"Goto...\" [disabled, ref=e66]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n",
+    "preview_b": " [ref=e18]\n  - heading \"Probe Beta visible 2\" [level=1, ref=e87]\n  - link \"Full report\" [ref=e88]\n  - region \"Shared multiplayer chart\" [ref=e89]\n    - heading \"Shared multiplayer chart\" [level=3, ref=e92]\n  - button \"Enter fullscreen\" [ref=e79]\n  - button \"Go to previous slide\" [ref=e80]\n  - button \"Go to next slide\" [ref=e81]\n  - button \"Show slide overview\" [ref=e82]\n  - button \"Switch to dark mode theme\" [ref=e83]\n  - button \"Show drawing toolbar\" [ref=e84]\n  - button \"Presenter Mode\" [ref=e85]\n  - link \"Browser Exporter\" [ref=e86]\n  - button \"Change sync settings\" [ref=e90]\n    - button \"Change sync settings\" [ref=e93]\n  - button \"More Options\" [ref=e91]\n    - button \"More Options\" [ref=e94]\n  - textbox \"Goto...\" [disabled, ref=e78]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n"
+  },
+  {
+    "mode": "visible",
+    "iteration": 3,
+    "pass": true,
+    "expected_a": "Probe Alpha visible 3",
+    "expected_b": "Probe Beta visible 3",
+    "preview_a": " [ref=e18]\n  - heading \"Probe Alpha visible 3\" [level=1, ref=e75]\n  - button \"Enter fullscreen\" [ref=e67]\n  - button \"Go to previous slide\" [ref=e68]\n  - button \"Go to next slide\" [ref=e69]\n  - button \"Show slide overview\" [ref=e70]\n  - button \"Switch to dark mode theme\" [ref=e71]\n  - button \"Show drawing toolbar\" [ref=e72]\n  - button \"Presenter Mode\" [ref=e73]\n  - link \"Browser Exporter\" [ref=e74]\n  - button \"Change sync settings\" [ref=e76]\n    - button \"Change sync settings\" [ref=e78]\n  - button \"More Options\" [ref=e77]\n    - button \"More Options\" [ref=e79]\n  - textbox \"Goto...\" [disabled, ref=e66]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n",
+    "preview_b": " [ref=e18]\n  - heading \"Probe Beta visible 3\" [level=1, ref=e87]\n  - link \"Full report\" [ref=e88]\n  - region \"Shared multiplayer chart\" [ref=e89]\n    - heading \"Shared multiplayer chart\" [level=3, ref=e92]\n  - button \"Enter fullscreen\" [ref=e79]\n  - button \"Go to previous slide\" [ref=e80]\n  - button \"Go to next slide\" [ref=e81]\n  - button \"Show slide overview\" [ref=e82]\n  - button \"Switch to dark mode theme\" [ref=e83]\n  - button \"Show drawing toolbar\" [ref=e84]\n  - button \"Presenter Mode\" [ref=e85]\n  - link \"Browser Exporter\" [ref=e86]\n  - button \"Change sync settings\" [ref=e90]\n    - button \"Change sync settings\" [ref=e93]\n  - button \"More Options\" [ref=e91]\n    - button \"More Options\" [ref=e94]\n  - textbox \"Goto...\" [disabled, ref=e78]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n"
+  },
+  {
+    "mode": "visible",
+    "iteration": 4,
+    "pass": true,
+    "expected_a": "Probe Alpha visible 4",
+    "expected_b": "Probe Beta visible 4",
+    "preview_a": " [ref=e18]\n  - heading \"Probe Alpha visible 4\" [level=1, ref=e75]\n  - button \"Enter fullscreen\" [ref=e67]\n  - button \"Go to previous slide\" [ref=e68]\n  - button \"Go to next slide\" [ref=e69]\n  - button \"Show slide overview\" [ref=e70]\n  - button \"Switch to dark mode theme\" [ref=e71]\n  - button \"Show drawing toolbar\" [ref=e72]\n  - button \"Presenter Mode\" [ref=e73]\n  - link \"Browser Exporter\" [ref=e74]\n  - button \"Change sync settings\" [ref=e76]\n    - button \"Change sync settings\" [ref=e78]\n  - button \"More Options\" [ref=e77]\n    - button \"More Options\" [ref=e79]\n  - textbox \"Goto...\" [disabled, ref=e66]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n",
+    "preview_b": " [ref=e18]\n  - heading \"Probe Beta visible 4\" [level=1, ref=e87]\n  - link \"Full report\" [ref=e88]\n  - region \"Shared multiplayer chart\" [ref=e89]\n    - heading \"Shared multiplayer chart\" [level=3, ref=e92]\n  - button \"Enter fullscreen\" [ref=e79]\n  - button \"Go to previous slide\" [ref=e80]\n  - button \"Go to next slide\" [ref=e81]\n  - button \"Show slide overview\" [ref=e82]\n  - button \"Switch to dark mode theme\" [ref=e83]\n  - button \"Show drawing toolbar\" [ref=e84]\n  - button \"Presenter Mode\" [ref=e85]\n  - link \"Browser Exporter\" [ref=e86]\n  - button \"Change sync settings\" [ref=e90]\n    - button \"Change sync settings\" [ref=e93]\n  - button \"More Options\" [ref=e91]\n    - button \"More Options\" [ref=e94]\n  - textbox \"Goto...\" [disabled, ref=e78]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n"
+  },
+  {
+    "mode": "offscreen",
+    "iteration": 1,
+    "pass": true,
+    "expected_a": "Probe Alpha offscreen 1",
+    "expected_b": "Probe Beta offscreen 1",
+    "preview_a": " [ref=e18]\n  - heading \"Probe Alpha offscreen 1\" [level=1, ref=e75]\n  - button \"Enter fullscreen\" [ref=e67]\n  - button \"Go to previous slide\" [ref=e68]\n  - button \"Go to next slide\" [ref=e69]\n  - button \"Show slide overview\" [ref=e70]\n  - button \"Switch to dark mode theme\" [ref=e71]\n  - button \"Show drawing toolbar\" [ref=e72]\n  - button \"Presenter Mode\" [ref=e73]\n  - link \"Browser Exporter\" [ref=e74]\n  - button \"Change sync settings\" [ref=e76]\n    - button \"Change sync settings\" [ref=e78]\n  - button \"More Options\" [ref=e77]\n    - button \"More Options\" [ref=e79]\n  - textbox \"Goto...\" [disabled, ref=e66]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n",
+    "preview_b": " [ref=e18]\n  - heading \"Probe Beta offscreen 1\" [level=1, ref=e87]\n  - link \"Full report\" [ref=e88]\n  - region \"Shared multiplayer chart\" [ref=e89]\n    - heading \"Shared multiplayer chart\" [level=3, ref=e92]\n  - button \"Enter fullscreen\" [ref=e79]\n  - button \"Go to previous slide\" [ref=e80]\n  - button \"Go to next slide\" [ref=e81]\n  - button \"Show slide overview\" [ref=e82]\n  - button \"Switch to dark mode theme\" [ref=e83]\n  - button \"Show drawing toolbar\" [ref=e84]\n  - button \"Presenter Mode\" [ref=e85]\n  - link \"Browser Exporter\" [ref=e86]\n  - button \"Change sync settings\" [ref=e90]\n    - button \"Change sync settings\" [ref=e93]\n  - button \"More Options\" [ref=e91]\n    - button \"More Options\" [ref=e94]\n  - textbox \"Goto...\" [disabled, ref=e78]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n"
+  },
+  {
+    "mode": "offscreen",
+    "iteration": 2,
+    "pass": true,
+    "expected_a": "Probe Alpha offscreen 2",
+    "expected_b": "Probe Beta offscreen 2",
+    "preview_a": " [ref=e18]\n  - heading \"Probe Alpha offscreen 2\" [level=1, ref=e75]\n  - button \"Enter fullscreen\" [ref=e67]\n  - button \"Go to previous slide\" [ref=e68]\n  - button \"Go to next slide\" [ref=e69]\n  - button \"Show slide overview\" [ref=e70]\n  - button \"Switch to dark mode theme\" [ref=e71]\n  - button \"Show drawing toolbar\" [ref=e72]\n  - button \"Presenter Mode\" [ref=e73]\n  - link \"Browser Exporter\" [ref=e74]\n  - button \"Change sync settings\" [ref=e76]\n    - button \"Change sync settings\" [ref=e78]\n  - button \"More Options\" [ref=e77]\n    - button \"More Options\" [ref=e79]\n  - textbox \"Goto...\" [disabled, ref=e66]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n",
+    "preview_b": " [ref=e18]\n  - heading \"Probe Beta offscreen 2\" [level=1, ref=e87]\n  - link \"Full report\" [ref=e88]\n  - region \"Shared multiplayer chart\" [ref=e89]\n    - heading \"Shared multiplayer chart\" [level=3, ref=e92]\n  - button \"Enter fullscreen\" [ref=e79]\n  - button \"Go to previous slide\" [ref=e80]\n  - button \"Go to next slide\" [ref=e81]\n  - button \"Show slide overview\" [ref=e82]\n  - button \"Switch to dark mode theme\" [ref=e83]\n  - button \"Show drawing toolbar\" [ref=e84]\n  - button \"Presenter Mode\" [ref=e85]\n  - link \"Browser Exporter\" [ref=e86]\n  - button \"Change sync settings\" [ref=e90]\n    - button \"Change sync settings\" [ref=e93]\n  - button \"More Options\" [ref=e91]\n    - button \"More Options\" [ref=e94]\n  - textbox \"Goto...\" [disabled, ref=e78]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n"
+  },
+  {
+    "mode": "offscreen",
+    "iteration": 3,
+    "pass": true,
+    "expected_a": "Probe Alpha offscreen 3",
+    "expected_b": "Probe Beta offscreen 3",
+    "preview_a": " [ref=e18]\n  - heading \"Probe Alpha offscreen 3\" [level=1, ref=e75]\n  - button \"Enter fullscreen\" [ref=e67]\n  - button \"Go to previous slide\" [ref=e68]\n  - button \"Go to next slide\" [ref=e69]\n  - button \"Show slide overview\" [ref=e70]\n  - button \"Switch to dark mode theme\" [ref=e71]\n  - button \"Show drawing toolbar\" [ref=e72]\n  - button \"Presenter Mode\" [ref=e73]\n  - link \"Browser Exporter\" [ref=e74]\n  - button \"Change sync settings\" [ref=e76]\n    - button \"Change sync settings\" [ref=e78]\n  - button \"More Options\" [ref=e77]\n    - button \"More Options\" [ref=e79]\n  - textbox \"Goto...\" [disabled, ref=e66]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n",
+    "preview_b": " [ref=e18]\n  - heading \"Probe Beta offscreen 3\" [level=1, ref=e87]\n  - link \"Full report\" [ref=e88]\n  - region \"Shared multiplayer chart\" [ref=e89]\n    - heading \"Shared multiplayer chart\" [level=3, ref=e92]\n  - button \"Enter fullscreen\" [ref=e79]\n  - button \"Go to previous slide\" [ref=e80]\n  - button \"Go to next slide\" [ref=e81]\n  - button \"Show slide overview\" [ref=e82]\n  - button \"Switch to dark mode theme\" [ref=e83]\n  - button \"Show drawing toolbar\" [ref=e84]\n  - button \"Presenter Mode\" [ref=e85]\n  - link \"Browser Exporter\" [ref=e86]\n  - button \"Change sync settings\" [ref=e90]\n    - button \"Change sync settings\" [ref=e93]\n  - button \"More Options\" [ref=e91]\n    - button \"More Options\" [ref=e94]\n  - textbox \"Goto...\" [disabled, ref=e78]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n"
+  },
+  {
+    "mode": "offscreen",
+    "iteration": 4,
+    "pass": true,
+    "expected_a": "Probe Alpha offscreen 4",
+    "expected_b": "Probe Beta offscreen 4",
+    "preview_a": " [ref=e18]\n  - heading \"Probe Alpha offscreen 4\" [level=1, ref=e75]\n  - button \"Enter fullscreen\" [ref=e67]\n  - button \"Go to previous slide\" [ref=e68]\n  - button \"Go to next slide\" [ref=e69]\n  - button \"Show slide overview\" [ref=e70]\n  - button \"Switch to dark mode theme\" [ref=e71]\n  - button \"Show drawing toolbar\" [ref=e72]\n  - button \"Presenter Mode\" [ref=e73]\n  - link \"Browser Exporter\" [ref=e74]\n  - button \"Change sync settings\" [ref=e76]\n    - button \"Change sync settings\" [ref=e78]\n  - button \"More Options\" [ref=e77]\n    - button \"More Options\" [ref=e79]\n  - textbox \"Goto...\" [disabled, ref=e66]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n",
+    "preview_b": " [ref=e18]\n  - heading \"Probe Beta offscreen 4\" [level=1, ref=e87]\n  - link \"Full report\" [ref=e88]\n  - region \"Shared multiplayer chart\" [ref=e89]\n    - heading \"Shared multiplayer chart\" [level=3, ref=e92]\n  - button \"Enter fullscreen\" [ref=e79]\n  - button \"Go to previous slide\" [ref=e80]\n  - button \"Go to next slide\" [ref=e81]\n  - button \"Show slide overview\" [ref=e82]\n  - button \"Switch to dark mode theme\" [ref=e83]\n  - button \"Show drawing toolbar\" [ref=e84]\n  - button \"Presenter Mode\" [ref=e85]\n  - link \"Browser Exporter\" [ref=e86]\n  - button \"Change sync settings\" [ref=e90]\n    - button \"Change sync settings\" [ref=e93]\n  - button \"More Options\" [ref=e91]\n    - button \"More Options\" [ref=e94]\n  - textbox \"Goto...\" [disabled, ref=e78]\n- link \"Open preview in a new tab \u2197\" [ref=e19]\n- region \"Notifications (F8)\" [ref=e1]\n"
+  }
+]

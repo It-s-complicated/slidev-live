@@ -1,0 +1,47 @@
+{
+  "saves": [
+    {
+      "editor": "a",
+      "success": true,
+      "result": {
+        "projection": 30,
+        "revision": 30,
+        "sentAt": 1793390097628,
+        "status": 200
+      },
+      "error": null
+    },
+    {
+      "editor": "b",
+      "success": true,
+      "result": {
+        "projection": 29,
+        "revision": 29,
+        "sentAt": 1793390097608,
+        "status": 200
+      },
+      "error": null
+    }
+  ],
+  "frames": [
+    {
+      "editor": "a",
+      "success": true,
+      "result": {
+        "frame": [
+          "  - heading \"Probe 12 A\" [level=1, ref=e72]"
+        ]
+      }
+    },
+    {
+      "editor": "b",
+      "success": true,
+      "result": {
+        "frame": [
+          "  - heading \"Control B\" [level=1, ref=e84]",
+          "    - heading \"Revenue by product\" [level=3, ref=e89]"
+        ]
+      }
+    }
+  ]
+}

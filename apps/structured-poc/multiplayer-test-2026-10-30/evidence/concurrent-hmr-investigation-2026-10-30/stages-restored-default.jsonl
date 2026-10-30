@@ -1,0 +1,11 @@
+{"at":1793390085703,"kind":"projection-start","revision":28}
+{"at":1793390085706,"kind":"projection-end","revision":28}
+{"at":1793390097613,"kind":"projection-start","revision":29}
+{"at":1793390097614,"kind":"projection-end","revision":29}
+{"at":1793390097616,"kind":"watcher","event":"change","path":"/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md"}
+{"at":1793390097617,"kind":"slidev-hook-start","id":1,"timestamp":1793390097617}
+{"at":1793390097617,"kind":"parse-start","id":"863ac5cb-fdc2-4e93-8399-a40304282b09"}
+{"at":1793390097620,"kind":"parse-end","id":"863ac5cb-fdc2-4e93-8399-a40304282b09","headings":["# Probe 12 A","# Control B",null],"source":"dbd9be83d170"}
+{"at":1793390097621,"kind":"slidev-hook-end","id":1,"modules":["/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.md","/@slidev/title-renderer.md","/tmp/slidev-hmr-investigation-BVNZJoe8/apps/structured-poc/.celld/workspace/slides.md__slidev_2.frontmatter"]}
+{"at":1793390097633,"kind":"projection-start","revision":30}
+{"at":1793390097634,"kind":"projection-end","revision":30}

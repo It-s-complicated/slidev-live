@@ -1,0 +1,132 @@
+{
+  "lifecycle": {
+    "effectiveLaunch": {
+      "browserLaunched": true,
+      "engine": "chrome",
+      "launchHash": 11685198097475960000
+    },
+    "launched": false,
+    "relaunchedBrowser": false,
+    "restartedBackground": false,
+    "restoreStatus": "not_configured",
+    "reused": true,
+    "saveStatus": "not_attempted"
+  },
+  "origin": "http://127.0.0.1:3040/",
+  "result": {
+    "status": "Live · Editor 3273cf\nAccepted r2 · generated r2 · preview server ready",
+    "trace": [
+      {
+        "at": 1793388620213,
+        "kind": "response",
+        "path": "/api/session"
+      },
+      {
+        "at": 1793388620220,
+        "kind": "sse",
+        "preview": "ready",
+        "revision": 0,
+        "sequence": 0
+      },
+      {
+        "at": 1793388624810,
+        "kind": "iframe-attribute",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388639408,
+        "kind": "sse",
+        "preview": "ready",
+        "revision": 1,
+        "sequence": 1
+      },
+      {
+        "at": 1793388639421,
+        "kind": "sse",
+        "preview": "ready",
+        "revision": 1,
+        "sequence": 1
+      },
+      {
+        "at": 1793388639421,
+        "kind": "sse",
+        "preview": "starting",
+        "revision": 1,
+        "sequence": 1
+      },
+      {
+        "at": 1793388639430,
+        "kind": "iframe-removed",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388639458,
+        "kind": "sse",
+        "preview": "ready",
+        "revision": 1,
+        "sequence": 1
+      },
+      {
+        "at": 1793388639466,
+        "kind": "iframe-added",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388639923,
+        "kind": "iframe-load",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388724844,
+        "kind": "sse",
+        "preview": "ready",
+        "revision": 2,
+        "sequence": 2
+      },
+      {
+        "at": 1793388724844,
+        "kind": "sse",
+        "preview": "ready",
+        "revision": 2,
+        "sequence": 2
+      },
+      {
+        "at": 1793388724844,
+        "kind": "sse",
+        "preview": "starting",
+        "revision": 2,
+        "sequence": 2
+      },
+      {
+        "at": 1793388724855,
+        "kind": "iframe-removed",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388724857,
+        "kind": "response",
+        "path": "/api/command",
+        "preview": "ready",
+        "revision": 2,
+        "sequence": 2
+      },
+      {
+        "at": 1793388724865,
+        "kind": "iframe-added",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388724881,
+        "kind": "sse",
+        "preview": "ready",
+        "revision": 2,
+        "sequence": 2
+      },
+      {
+        "at": 1793388724896,
+        "kind": "iframe-load",
+        "src": "http://127.0.0.1:3041/2"
+      }
+    ]
+  }
+}

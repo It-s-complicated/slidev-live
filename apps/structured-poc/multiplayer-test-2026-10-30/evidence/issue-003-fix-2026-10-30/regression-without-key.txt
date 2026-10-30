@@ -1,0 +1,25 @@
+✖ preview ignores delayed readiness, remounts coalesced restarts, and leaves edits/slide selection alone (57.105043ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 221.328887
+
+✖ failing tests:
+
+test at apps/structured-poc/preview.test.mjs:31:1
+✖ preview ignores delayed readiness, remounts coalesced restarts, and leaves edits/slide selection alone (57.105043ms)
+  AssertionError [ERR_ASSERTION]: ready → ready still needs a fresh iframe
+      at TestContext.<anonymous> (file:///tmp/slidev-issue003-LmXtCOvW/apps/structured-poc/preview.test.mjs:83:38)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: { type: 'iframe', props: { src: 'http://127.0.0.1:3041/2', title: 'Live Slidev preview' }, children: [], parent: null },
+    expected: { type: 'iframe', props: { src: 'http://127.0.0.1:3041/2', title: 'Live Slidev preview' }, children: [], parent: null },
+    operator: 'notStrictEqual',
+    diff: 'simple'
+  }

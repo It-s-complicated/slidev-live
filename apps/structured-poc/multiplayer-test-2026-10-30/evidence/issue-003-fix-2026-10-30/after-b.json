@@ -1,0 +1,1017 @@
+{
+  "lifecycle": {
+    "effectiveLaunch": {
+      "browserLaunched": true,
+      "engine": "chrome",
+      "launchHash": 11685198097475960000
+    },
+    "launched": false,
+    "relaunchedBrowser": false,
+    "restartedBackground": false,
+    "restoreStatus": "not_configured",
+    "reused": true,
+    "saveStatus": "not_attempted"
+  },
+  "origin": "http://127.0.0.1:3040/",
+  "result": {
+    "recovery": "{\"entry:entry-summary\":{\"value\":{\"type\":\"markdown\",\"text\":\"{{Retain B during restart}}\"},\"base\":{\"type\":\"markdown\",\"text\":\"# HMR B sequential\\n\\nNormal Markdown.\"},\"version\":2}}",
+    "src": "http://127.0.0.1:3041/2",
+    "status": "Live · Editor 4f06b5\nAccepted r14 · generated r14 · preview server ready",
+    "title": "Pending b title",
+    "trace": [
+      {
+        "at": 1793388900288,
+        "kind": "response",
+        "path": "/api/session"
+      },
+      {
+        "at": 1793388900293,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 1,
+        "revision": 2,
+        "sequence": 0
+      },
+      {
+        "at": 1793388926782,
+        "kind": "iframe-attribute",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388968033,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 1,
+        "revision": 3,
+        "sequence": 1
+      },
+      {
+        "at": 1793388968047,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 1,
+        "revision": 3,
+        "sequence": 1
+      },
+      {
+        "at": 1793388968047,
+        "kind": "sse",
+        "preview": "starting",
+        "previewVersion": 2,
+        "revision": 3,
+        "sequence": 1
+      },
+      {
+        "at": 1793388968056,
+        "kind": "iframe-removed",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388968101,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 3,
+        "revision": 3,
+        "sequence": 1
+      },
+      {
+        "at": 1793388968110,
+        "kind": "iframe-added",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388968406,
+        "kind": "iframe-load",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388970041,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 3,
+        "revision": 4,
+        "sequence": 2
+      },
+      {
+        "at": 1793388970053,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 3,
+        "revision": 4,
+        "sequence": 2
+      },
+      {
+        "at": 1793388970053,
+        "kind": "sse",
+        "preview": "starting",
+        "previewVersion": 4,
+        "revision": 4,
+        "sequence": 2
+      },
+      {
+        "at": 1793388970062,
+        "kind": "iframe-removed",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388970078,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 5,
+        "revision": 4,
+        "sequence": 2
+      },
+      {
+        "at": 1793388970085,
+        "kind": "iframe-added",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388970312,
+        "kind": "iframe-load",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388971879,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 5,
+        "revision": 5,
+        "sequence": 3
+      },
+      {
+        "at": 1793388971879,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 5,
+        "revision": 5,
+        "sequence": 3
+      },
+      {
+        "at": 1793388971879,
+        "kind": "sse",
+        "preview": "starting",
+        "previewVersion": 6,
+        "revision": 5,
+        "sequence": 3
+      },
+      {
+        "at": 1793388971892,
+        "kind": "iframe-removed",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388971894,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 7,
+        "revision": 5,
+        "sequence": 3
+      },
+      {
+        "at": 1793388971904,
+        "kind": "iframe-added",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388971905,
+        "kind": "response",
+        "path": "/api/command",
+        "preview": "ready",
+        "previewVersion": 5,
+        "revision": 5,
+        "sequence": 3
+      },
+      {
+        "at": 1793388972133,
+        "kind": "iframe-load",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388973713,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 7,
+        "revision": 6,
+        "sequence": 4
+      },
+      {
+        "at": 1793388973713,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 7,
+        "revision": 6,
+        "sequence": 4
+      },
+      {
+        "at": 1793388973713,
+        "kind": "sse",
+        "preview": "starting",
+        "previewVersion": 8,
+        "revision": 6,
+        "sequence": 4
+      },
+      {
+        "at": 1793388973726,
+        "kind": "iframe-removed",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388973730,
+        "kind": "response",
+        "path": "/api/command",
+        "preview": "ready",
+        "previewVersion": 7,
+        "revision": 6,
+        "sequence": 4
+      },
+      {
+        "at": 1793388973754,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 9,
+        "revision": 6,
+        "sequence": 4
+      },
+      {
+        "at": 1793388973762,
+        "kind": "iframe-added",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388973973,
+        "kind": "iframe-load",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388975333,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 9,
+        "revision": 7,
+        "sequence": 5
+      },
+      {
+        "at": 1793388975344,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 9,
+        "revision": 7,
+        "sequence": 5
+      },
+      {
+        "at": 1793388975344,
+        "kind": "sse",
+        "preview": "starting",
+        "previewVersion": 10,
+        "revision": 7,
+        "sequence": 5
+      },
+      {
+        "at": 1793388975351,
+        "kind": "iframe-removed",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388975370,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 11,
+        "revision": 7,
+        "sequence": 5
+      },
+      {
+        "at": 1793388975379,
+        "kind": "iframe-added",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388975599,
+        "kind": "iframe-load",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388977160,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 11,
+        "revision": 8,
+        "sequence": 6
+      },
+      {
+        "at": 1793388977170,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 11,
+        "revision": 8,
+        "sequence": 6
+      },
+      {
+        "at": 1793388977170,
+        "kind": "sse",
+        "preview": "starting",
+        "previewVersion": 12,
+        "revision": 8,
+        "sequence": 6
+      },
+      {
+        "at": 1793388977177,
+        "kind": "iframe-removed",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388977197,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 13,
+        "revision": 8,
+        "sequence": 6
+      },
+      {
+        "at": 1793388977206,
+        "kind": "iframe-added",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388977424,
+        "kind": "iframe-load",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388978979,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 13,
+        "revision": 9,
+        "sequence": 7
+      },
+      {
+        "at": 1793388978979,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 13,
+        "revision": 9,
+        "sequence": 7
+      },
+      {
+        "at": 1793388978979,
+        "kind": "sse",
+        "preview": "starting",
+        "previewVersion": 14,
+        "revision": 9,
+        "sequence": 7
+      },
+      {
+        "at": 1793388978990,
+        "kind": "iframe-removed",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388978994,
+        "kind": "response",
+        "path": "/api/command",
+        "preview": "ready",
+        "previewVersion": 13,
+        "revision": 9,
+        "sequence": 7
+      },
+      {
+        "at": 1793388979013,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 15,
+        "revision": 9,
+        "sequence": 7
+      },
+      {
+        "at": 1793388979021,
+        "kind": "iframe-added",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388979234,
+        "kind": "iframe-load",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388980565,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 15,
+        "revision": 10,
+        "sequence": 8
+      },
+      {
+        "at": 1793388980565,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 15,
+        "revision": 10,
+        "sequence": 8
+      },
+      {
+        "at": 1793388980565,
+        "kind": "sse",
+        "preview": "starting",
+        "previewVersion": 16,
+        "revision": 10,
+        "sequence": 8
+      },
+      {
+        "at": 1793388980575,
+        "kind": "iframe-removed",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388980579,
+        "kind": "response",
+        "path": "/api/command",
+        "preview": "ready",
+        "previewVersion": 15,
+        "revision": 10,
+        "sequence": 8
+      },
+      {
+        "at": 1793388980596,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 10,
+        "sequence": 8
+      },
+      {
+        "at": 1793388980606,
+        "kind": "iframe-added",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793388980792,
+        "kind": "iframe-load",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793389055090,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 10,
+        "sequence": 9
+      },
+      {
+        "at": 1793389055090,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 10,
+        "sequence": 10
+      },
+      {
+        "at": 1793389055100,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 10,
+        "sequence": 10
+      },
+      {
+        "at": 1793389060288,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 10,
+        "sequence": 11
+      },
+      {
+        "at": 1793389060297,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 10,
+        "sequence": 12
+      },
+      {
+        "at": 1793389060303,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 10,
+        "sequence": 11
+      },
+      {
+        "at": 1793389065537,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 10,
+        "sequence": 13
+      },
+      {
+        "at": 1793389065545,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 10,
+        "sequence": 13
+      },
+      {
+        "at": 1793389065545,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 10,
+        "sequence": 14
+      },
+      {
+        "at": 1793389067774,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 11,
+        "sequence": 15
+      },
+      {
+        "at": 1793389067774,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 11,
+        "sequence": 15
+      },
+      {
+        "at": 1793389067774,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 12,
+        "sequence": 16
+      },
+      {
+        "at": 1793389067774,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 12,
+        "sequence": 16
+      },
+      {
+        "at": 1793389067782,
+        "kind": "response",
+        "path": "/api/command",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 12,
+        "sequence": 16
+      },
+      {
+        "at": 1793389070788,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 12,
+        "sequence": 17
+      },
+      {
+        "at": 1793389070798,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 12,
+        "sequence": 17
+      },
+      {
+        "at": 1793389070798,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 12,
+        "sequence": 18
+      },
+      {
+        "at": 1793389076038,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 12,
+        "sequence": 19
+      },
+      {
+        "at": 1793389076046,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 12,
+        "sequence": 20
+      },
+      {
+        "at": 1793389076053,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 12,
+        "sequence": 19
+      },
+      {
+        "at": 1793389081287,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 12,
+        "sequence": 21
+      },
+      {
+        "at": 1793389081295,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 12,
+        "sequence": 22
+      },
+      {
+        "at": 1793389081301,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 12,
+        "sequence": 21
+      },
+      {
+        "at": 1793389086425,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 23
+      },
+      {
+        "at": 1793389086433,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 23
+      },
+      {
+        "at": 1793389086441,
+        "kind": "response",
+        "path": "/api/command",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 23
+      },
+      {
+        "at": 1793389086537,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 24
+      },
+      {
+        "at": 1793389086545,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 25
+      },
+      {
+        "at": 1793389086551,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 24
+      },
+      {
+        "at": 1793389091788,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 26
+      },
+      {
+        "at": 1793389091795,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 27
+      },
+      {
+        "at": 1793389091803,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 26
+      },
+      {
+        "at": 1793389097037,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 28
+      },
+      {
+        "at": 1793389097045,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 29
+      },
+      {
+        "at": 1793389097051,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 28
+      },
+      {
+        "at": 1793389100108,
+        "kind": "response",
+        "path": "/api/command"
+      },
+      {
+        "at": 1793389102287,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 30
+      },
+      {
+        "at": 1793389102295,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 31
+      },
+      {
+        "at": 1793389102300,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 30
+      },
+      {
+        "at": 1793389107538,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 32
+      },
+      {
+        "at": 1793389107545,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 33
+      },
+      {
+        "at": 1793389107552,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 32
+      },
+      {
+        "at": 1793389112787,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 34
+      },
+      {
+        "at": 1793389112795,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 35
+      },
+      {
+        "at": 1793389112801,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 34
+      },
+      {
+        "at": 1793389118037,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 36
+      },
+      {
+        "at": 1793389118045,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 37
+      },
+      {
+        "at": 1793389118051,
+        "kind": "response",
+        "path": "/api/lease",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 13,
+        "sequence": 36
+      },
+      {
+        "at": 1793389122048,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 14,
+        "sequence": 38
+      },
+      {
+        "at": 1793389122057,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 17,
+        "revision": 14,
+        "sequence": 38
+      },
+      {
+        "at": 1793389122057,
+        "kind": "sse",
+        "preview": "starting",
+        "previewVersion": 18,
+        "revision": 14,
+        "sequence": 38
+      },
+      {
+        "at": 1793389122086,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 38
+      },
+      {
+        "at": 1793389123060,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 38
+      },
+      {
+        "at": 1793389123070,
+        "kind": "iframe-removed",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793389123070,
+        "kind": "iframe-added",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793389123169,
+        "kind": "iframe-load",
+        "src": "http://127.0.0.1:3041/2"
+      },
+      {
+        "at": 1793389123290,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 39
+      },
+      {
+        "at": 1793389123291,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 39
+      },
+      {
+        "at": 1793389128539,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 40
+      },
+      {
+        "at": 1793389128539,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 40
+      },
+      {
+        "at": 1793389133537,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 41
+      },
+      {
+        "at": 1793389133537,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 41
+      },
+      {
+        "at": 1793389133789,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 42
+      },
+      {
+        "at": 1793389133789,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 42
+      },
+      {
+        "at": 1793389139039,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 43
+      },
+      {
+        "at": 1793389139040,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 43
+      },
+      {
+        "at": 1793389144289,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 44
+      },
+      {
+        "at": 1793389144289,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 44
+      },
+      {
+        "at": 1793389159789,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 45
+      },
+      {
+        "at": 1793389159789,
+        "kind": "sse",
+        "preview": "ready",
+        "previewVersion": 19,
+        "revision": 14,
+        "sequence": 45
+      }
+    ]
+  }
+}
