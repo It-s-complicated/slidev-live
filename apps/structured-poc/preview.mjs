@@ -1,0 +1,42 @@
+import { createServer, resolveOptions } from '@slidev/cli';
+import { readFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { readOnlySourcePreview, restrictPreview } from '../source-poc/preview-policy.mjs';
+
+const entry = process.argv[2];
+let server, pending = Promise.resolve(), stopping = false;
+function start() {
+  pending = pending.then(async () => {
+    if (stopping) return;
+    process.send?.({ type: 'starting' });
+    await server?.close(); server = undefined;
+    const source = await readFile(entry, 'utf8');
+    const options = restrictPreview(await resolveOptions({ entry }, 'dev'));
+    server = await createServer(options, {
+      server: {
+        host: '127.0.0.1', port: 3041, strictPort: true, cors: false,
+        fs: { strict: true, allow: [dirname(entry), resolve(import.meta.dirname, 'node_modules'), resolve(import.meta.dirname, '../../node_modules')], deny: ['**/.env*', '**/.dev.vars', '**/authority/**'] },
+      },
+      plugins: [readOnlySourcePreview()],
+    }, {
+      async loadData() {
+        const next = restrictPreview(await resolveOptions({ entry }, 'dev'));
+        if (JSON.stringify(next.data.config) !== JSON.stringify(options.data.config) || JSON.stringify(next.data.features) !== JSON.stringify(options.data.features)) {
+          setTimeout(start, 0); return false;
+        }
+        return next.data;
+      },
+    });
+    await server.listen();
+    if (await readFile(entry, 'utf8') !== source) server.watcher.emit('change', entry);
+    process.send?.({ type: 'ready' });
+  }).catch(async error => {
+    await server?.close().catch(() => {}); server = undefined;
+    process.send?.({ type: 'error' }); console.error('Structured preview failed:', error.message);
+  });
+  return pending;
+}
+process.on('message', message => { if (message === 'materialized' && !server) start(); });
+async function stop() { stopping = true; await pending; await server?.close(); process.exit(0); }
+process.on('SIGTERM', stop); process.on('SIGINT', stop); process.on('disconnect', stop);
+start();
