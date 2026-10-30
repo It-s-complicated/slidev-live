@@ -39,14 +39,16 @@ This is a pnpm monorepo with one shared `pnpm-lock.yaml`. `pnpm-workspace.yaml` 
 
 | Package | Directory | Purpose |
 | --- | --- | --- |
-| `@slidev-live/source-poc` | `apps/source-poc/` | Local editor, source cell, and Slidev preview; owns the Slidev dependencies. |
+| `@slidev-live/source-poc` | `apps/source-poc/` | Local source editor, source cell, and Slidev preview. |
+| `@slidev-live/structured-poc` | `apps/structured-poc/` | [Layout-aware Nuxt editor](apps/structured-poc/README.md), cell-enforced leases, live TanStack DB state, and its own shared Slidev preview. |
 | `@slidev-live/celld-smoke` | `apps/celld-smoke/` | Diagnostic Worker; package commands call the existing deployment helpers. |
 
-Shared operational helpers and their nine tests remain under `scripts/`. celld and esbuild are still pinned by `mise.toml` rather than added as app dependencies.
+Shared operational helpers and their nine tests remain under `scripts/`. celld remains pinned by `mise.toml`; the structured PoC also pins its own esbuild dependency to bundle its local Worker. The two PoCs have separate state, workspaces, and ports; root `dev` still starts the source PoC.
 
 ```sh
 mise exec -- pnpm install --frozen-lockfile             # install every workspace package
 mise exec -- pnpm dev                                 # source PoC
+mise exec -- pnpm --filter @slidev-live/structured-poc dev # structured PoC :3040
 mise exec -- pnpm test                                # tooling tests, then app tests
 mise exec -- pnpm --filter @slidev-live/source-poc test # only source PoC tests
 mise exec -- pnpm --filter @slidev-live/celld-smoke build # local bundle check; no publication
