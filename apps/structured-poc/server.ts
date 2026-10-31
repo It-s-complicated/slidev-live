@@ -1,4 +1,5 @@
 import { fork, spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -7,17 +8,21 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseEnv } from 'node:util';
 import { build } from 'esbuild';
-import { createGateway } from './gateway.mjs';
-import { materialize } from './projection.mjs';
-import { createDraftSession } from './session.mjs';
+import { createGateway } from './gateway.ts';
+import { materialize } from './projection.ts';
+import { createDraftSession } from './session.ts';
+import type { DraftSession } from './session.ts';
+import { errorCode, errorMessage } from './errors.ts';
 
 const app = import.meta.dirname, state = resolve(app, '../../.celld/structured-poc');
-const workspace = join(app, '.celld/workspace'), children = [];
-let session, preview, stopping = false, poll;
+const workspace = join(app, '.celld/workspace'), children: ChildProcess[] = [];
+let session: DraftSession | undefined;
+let preview: ChildProcess | undefined;
+let stopping = false, poll: ReturnType<typeof setInterval> | undefined;
 const gateway = createGateway(() => session);
-async function terminate(child) {
+async function terminate(child: ChildProcess) {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise(done => {
+  await new Promise<void>(done => {
     const timer = setTimeout(() => child.kill('SIGKILL'), 10000);
     child.once('exit', () => { clearTimeout(timer); done(); }); child.kill('SIGTERM');
   });
@@ -27,7 +32,7 @@ async function stop() {
   gateway.server.closeAllConnections();
   await Promise.all([new Promise(done => gateway.server.close(done)), ...children.map(terminate)]);
 }
-function supervise(child, label) {
+function supervise(child: ChildProcess, label: string) {
   children.push(child);
   child.once('error', error => { console.error(`${label}: ${error.message}`); stop().then(() => { process.exitCode = 1; }); });
   child.once('exit', () => {
@@ -41,7 +46,7 @@ export async function main() {
   try {
     for (const port of [3040, 3041, 3042, 9877]) {
       const probe = createServer();
-      await new Promise((done, reject) => { probe.once('error', reject); probe.listen(port, '127.0.0.1', done); });
+      await new Promise<void>((done, reject) => { probe.once('error', reject); probe.listen(port, '127.0.0.1', done); });
       await new Promise(done => probe.close(done));
     }
     const authority = join(state, 'authority');
@@ -52,11 +57,12 @@ export async function main() {
       token = parseEnv(await readFile(vars, 'utf8')).STRUCTURED_TOKEN;
       if (!/^[a-f0-9]{64}$/.test(token ?? '')) throw new Error('Invalid local token');
     } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
+      if (errorCode(error) !== 'ENOENT') throw error;
       token = randomBytes(32).toString('hex');
       await writeFile(vars, `STRUCTURED_TOKEN=${token}\n`, { mode: 0o600, flag: 'wx' });
     }
-    await build({ entryPoints: [join(app, 'worker.js')], outfile: join(authority, 'worker.js'), bundle: true, format: 'esm', platform: 'browser', target: 'es2022', logLevel: 'warning' });
+    if (!token) throw new Error('Missing local authority token');
+    await build({ entryPoints: [join(app, 'worker.ts')], outfile: join(authority, 'worker.js'), bundle: true, format: 'esm', platform: 'browser', target: 'es2022', logLevel: 'warning' });
     await copyFile(join(app, 'wrangler.json'), join(authority, 'wrangler.json'));
     // No root .env or homelab credentials are forwarded to any child.
     const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: 'development' };
@@ -70,32 +76,35 @@ export async function main() {
       if (ready) break; await delay(200);
     }
     if (!ready) throw new Error('Cell did not start; inspect .celld/structured-poc/celld.log');
-    session = createDraftSession('http://127.0.0.1:9877', token, async document => {
+    const activeSession = createDraftSession('http://127.0.0.1:9877', token, async document => {
       await materialize(document, workspace);
       if (preview?.connected) preview.send('materialized');
     }, gateway.publish);
-    const restored = await session.load();
-    if (restored.status !== 200) throw new Error(`Cannot restore draft: ${JSON.stringify(restored.body)}`);
-    preview = fork(join(app, 'preview.mjs'), [join(workspace, 'slides.md')], { cwd: workspace, env, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+    session = activeSession;
+    const restored = await activeSession.load();
+    if (!restored.ok) throw new Error(`Cannot restore draft: ${JSON.stringify(restored.body)}`);
+    preview = fork(join(app, 'preview.ts'), [join(workspace, 'slides.md')], { cwd: workspace, env, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
     children.push(preview);
-    preview.on('message', message => session.preview(message.type));
-    preview.on('error', error => { session.preview('error'); console.error('Preview process failed:', error.message); });
-    preview.once('exit', () => { if (!stopping) session.preview('error'); });
-    await new Promise((done, reject) => { gateway.server.once('error', reject); gateway.server.listen(3042, '127.0.0.1', done); });
+    preview.on('message', message => {
+      if (typeof message === 'object' && message !== null && 'type' in message && (message.type === 'starting' || message.type === 'ready' || message.type === 'error')) activeSession.preview(message.type);
+    });
+    preview.on('error', error => { activeSession.preview('error'); console.error('Preview process failed:', error.message); });
+    preview.once('exit', () => { if (!stopping) activeSession.preview('error'); });
+    await new Promise<void>((done, reject) => { gateway.server.once('error', reject); gateway.server.listen(3042, '127.0.0.1', done); });
     supervise(spawn(process.execPath, [join(app, 'node_modules/nuxt/bin/nuxt.mjs'), 'dev', '--host', '127.0.0.1', '--port', '3040'], { cwd: app, env, stdio: 'inherit' }), 'Nuxt');
     let polling = false, unavailable = false;
     poll = setInterval(async () => {
       if (polling) return; polling = true;
       try {
-        const result = await session.load();
-        if (result.status !== 200) throw new Error(result.body.error || 'Authority rejected sync');
-        if (unavailable) gateway.publish(session.current());
+        const result = await activeSession.load();
+        if (!result.ok) throw new Error(result.body.error || 'Authority rejected sync');
+        if (unavailable) gateway.publish(activeSession.current());
         unavailable = false;
-      } catch (error) { unavailable = true; gateway.publish({ unavailable: true, error: error.message }); }
+      } catch (error) { unavailable = true; gateway.publish({ unavailable: true, error: errorMessage(error) }); }
       finally { polling = false; }
     }, 750);
     console.log('Structured editor: http://127.0.0.1:3040 · shared preview :3041 · local cell :9877');
     console.log('PoC 1 and the live fleet are untouched. Ctrl+C stops all structured PoC processes.');
-  } catch (error) { console.error('Structured startup failed:', error.message); await stop(); process.exitCode = 1; }
+  } catch (error) { console.error('Structured startup failed:', errorMessage(error)); await stop(); process.exitCode = 1; }
 }
 if (process.argv[1] === import.meta.filename) await main();

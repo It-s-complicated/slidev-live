@@ -2,15 +2,17 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import { initialDocument, placementCounts } from './catalogue.mjs';
-import { applyCommand, generate, validateDocument, validateEntry, validateMarkdown } from './model.mjs';
+import { initialDocument, placementCounts } from './catalogue.ts';
+import { applyCommand, DraftError, generate, validateDocument, validateEntry, validateMarkdown } from './model.ts';
+import type { DraftDocument } from './authoring-types.ts';
+import { chart, link, markdown, slide } from './test-helpers.ts';
 
 const cliRequire = createRequire(import.meta.resolve('@slidev/cli'));
 const { parseSync } = await import(cliRequire.resolve('@slidev/parser/core'));
-const change = (document, command) => applyCommand(document, command).document;
+const change = (document: DraftDocument, command: unknown) => applyCommand(document, command).document;
 
 test('deterministic projection resolves explicit first layout and shared instances, omitting unplaced entries', () => {
-  const d = initialDocument(); d.defaultLayout = 'two-cols'; d.slides[0].slots.right = []; d.slides[2].slots.right = [];
+  const d = initialDocument(); d.defaultLayout = 'two-cols'; slide(d, 0).slots.right = []; slide(d, 2).slots.right = [];
   d.entries.unplaced = { type: 'markdown', text: 'DO NOT RENDER' };
   const source = generate(d), parsed = parseSync(source);
   assert.equal(source, generate(structuredClone(d)));
@@ -26,7 +28,7 @@ test('layout/default/theme changes retain complete entries, report removed place
   result = applyCommand(d, { op: 'slide.delete', slideId: 'slide-detail' }); d = result.document;
   assert.deepEqual(result.report.becameUnplaced, ['entry-chart']); assert.deepEqual(d.entries['entry-chart'], chart);
   d = change(d, { op: 'settings', settings: { defaultLayout: 'two-cols', theme: 'seriph' } });
-  assert.deepEqual(d.slides[0].slots.right, []); assert.equal(d.slides[1].layout, 'default');
+  assert.deepEqual(slide(d, 0).slots.right, []); assert.equal(slide(d, 1).layout, 'default');
   d = change(d, { op: 'placement.insert', id: 'restored', entryId: 'entry-chart', slideId: 'slide-intro', slot: 'right' });
   assert.equal(placementCounts(d)['entry-chart'], 1); assert.deepEqual(d.entries['entry-chart'], chart);
   d = change(d, { op: 'settings', settings: { defaultLayout: 'cover' } });
@@ -35,9 +37,9 @@ test('layout/default/theme changes retain complete entries, report removed place
 
 test('duplicate is independent; reuse is shared; content lifetime is not placement lifetime', () => {
   let d = initialDocument(); d = change(d, { op: 'entry.duplicate', entryId: 'entry-chart', id: 'independent' });
-  const replacement = structuredClone(d.entries.independent); replacement.props.items[0].value = 99;
+  const replacement = structuredClone(chart(d.entries.independent)); replacement.props.items[0]!.value = 99;
   d = change(d, { op: 'entry.update', entryId: 'independent', entry: replacement });
-  assert.equal(d.entries['entry-chart'].props.items[0].value, 42);
+  assert.equal(chart(d.entries['entry-chart']).props.items[0]?.value, 42);
   assert.throws(() => change(d, { op: 'entry.delete', entryId: 'entry-chart' }), /every placement/);
   d = change(d, { op: 'placement.remove', placementId: 'placement-chart-results' });
   d = change(d, { op: 'placement.remove', placementId: 'placement-chart-detail' });
@@ -51,7 +53,7 @@ test('structural commands use stable targets/anchors and validate the whole resu
   d = change(d, { op: 'slide.move', slideId: 'slide-detail', beforeId: 'new' });
   assert.deepEqual(d.slides.map(s => s.id), ['slide-intro', 'slide-detail', 'new', 'slide-results']);
   d = change(d, { op: 'placement.move', placementId: 'placement-report', slideId: 'slide-intro', slot: 'default', beforeId: 'placement-intro' });
-  assert.equal(d.slides[0].slots.default[0].id, 'placement-report');
+  assert.equal(slide(d, 0).slots.default?.[0]?.id, 'placement-report');
   for (const command of [
     { op: 'placement.insert', id: 'placement-intro', entryId: 'entry-chart', slideId: 'new', slot: 'default' },
     { op: 'placement.insert', id: 'missing', entryId: 'missing', slideId: 'new', slot: 'default' },
@@ -61,7 +63,7 @@ test('structural commands use stable targets/anchors and validate the whole resu
     { op: 'settings', settings: { defaultLayout: { toString: null } } },
     { op: 'entry.create', id: 'constructor', entry: { type: 'markdown', text: '' } },
   ]) assert.throws(() => change(d, command));
-  const invalid = initialDocument(); invalid.slides[0].slots.default[0].entryId = 'dangling'; assert.throws(() => validateDocument(invalid), /Missing content/);
+  const invalid = initialDocument(); slide(invalid, 0).slots.default![0]!.entryId = 'dangling'; assert.throws(() => validateDocument(invalid), /Missing content/);
   assert.throws(() => validateDocument({ ...initialDocument(), slides: [] }), /1 and 100/);
 });
 
@@ -82,8 +84,8 @@ test('fenced literals cannot become slide structure, executable code, comments, 
     const contents = ['---', '::right::', '<script>alert(1)</script>', '{{ evil }}', '```not-a-closing-fence'].join('\n');
     // A triple-backtick example inside a fence uses a longer enclosing fence.
     const safeFence = fence === '```' ? '`````' : fence;
-    d.entries['entry-intro'].text = `${safeFence}text\n${contents}\n${safeFence}`;
-    validateMarkdown(d.entries['entry-intro'].text);
+    markdown(d.entries['entry-intro']).text = `${safeFence}text\n${contents}\n${safeFence}`;
+    validateMarkdown(markdown(d.entries['entry-intro']).text);
     const parsed = parseSync(generate(d)); assert.equal(parsed.slides.length, 3);
     assert.ok(parsed.slides[0].content.includes('<script>alert(1)</script>'));
   }
@@ -93,9 +95,9 @@ test('fenced literals cannot become slide structure, executable code, comments, 
 test('property strings and notes serialize as inert values, with no added slides or tags', () => {
   const d = initialDocument();
   d.title = 'A title: "quoted"\n---\nlayout: evil';
-  d.entries['entry-report'].props.title = `\"' /><script>{{evil}}</script> & \n---\n`;
-  d.entries['entry-report'].props.description = '</LinkCard>\u2028 &quot;';
-  d.slides[0].notes = '-->\n---\n<script>evil</script><!--';
+  link(d.entries['entry-report']).props.title = `\"' /><script>{{evil}}</script> & \n---\n`;
+  link(d.entries['entry-report']).props.description = '</LinkCard>\u2028 &quot;';
+  slide(d, 0).notes = '-->\n---\n<script>evil</script><!--';
   const source = generate(d), parsed = parseSync(source);
   assert.equal(parsed.slides.length, 3); assert.equal(parsed.slides[0].frontmatter.title, d.title);
   assert.ok(!source.includes('<script>')); assert.match(source, /&lt;script&gt;/);
@@ -103,14 +105,17 @@ test('property strings and notes serialize as inert values, with no added slides
 });
 
 test('component schemas enforce exact properties, bounded data, and safe links', () => {
-  const chart = initialDocument().entries['entry-chart'];
-  for (const value of [-1, Infinity, NaN, '1', null]) { const bad = structuredClone(chart); bad.props.items[0].value = value; assert.throws(() => validateEntry(bad), /non-negative/); }
-  for (const items of [[], [{ label: 'Zero', value: 0 }], [{ label: 'Large', value: Number.MAX_VALUE }]]) validateEntry({ ...chart, props: { title: '', items } });
+  const entry = chart(initialDocument().entries['entry-chart']);
+  for (const value of [-1, Infinity, NaN, '1', null]) {
+    const bad = { ...entry, props: { ...entry.props, items: [{ label: 'Invalid', value }] } };
+    assert.throws(() => validateEntry(bad), /non-negative/);
+  }
+  for (const items of [[], [{ label: 'Zero', value: 0 }], [{ label: 'Large', value: Number.MAX_VALUE }]]) validateEntry({ ...entry, props: { title: '', items } });
   for (const href of ['javascript:evil', '//example.com', '/path', 'https://a:b@example.com', 'https://example.com/ a', 'https:\\evil']) {
     assert.throws(() => validateEntry({ type: 'component', component: 'link-card@1', props: { title: '', href } }), /HTTP|credentials|whitespace/);
   }
   assert.throws(() => validateEntry({ type: 'component', component: 'link-card@1', props: { title: '', href: 'https://example.com', onclick: 'evil' } }), /Unknown field/);
-  assert.throws(() => validateEntry({ type: 'component', component: { toString: null }, props: {} }), error => error.status === 400);
+  assert.throws(() => validateEntry({ type: 'component', component: { toString: null }, props: {} }), error => error instanceof DraftError && error.status === 400);
 });
 
 test('both pinned themes satisfy registered slot contracts; portable fixtures need no Nuxt', async () => {

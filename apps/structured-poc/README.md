@@ -62,19 +62,22 @@ Stop the app, delete ONLY the generated workspace, and restart to reconstruct
 `slides.md`, `package.json`, and the two pinned Vue implementations from the
 saved cell. Deleting the authority directory destroys the local draft.
 
-The supervisor bundles the Worker and starts celld, the API, Nuxt, and Slidev.
+The TypeScript supervisor (`server.ts`) bundles `worker.ts` to the `worker.js`
+entry expected by the generated celld configuration, then starts celld, the API,
+Nuxt, and Slidev. Node runs the `.ts` entry points and tests using native type
+stripping; use the Node version pinned in `mise.toml`.
 Only two small existing PoC 1 helpers are imported: bounded JSON request reading
 and read-only Slidev policy. Neither experiment's authority, workspace, nor ports
 are shared. Generated source is inspectable output, never an editing endpoint.
 
 ## Protocol and conflict decisions
 
-`catalogue.mjs` defines schema-v1 defaults, approved component versions, and
-registered theme/layout slots. `model.mjs` validates every resulting document
+`catalogue.ts` defines schema-v1 defaults, approved component versions, and
+registered theme/layout slots. `model.ts` validates every resulting document
 and deterministically projects it. IDs, not indices, target slides, entries and
 placements; insertion/movement uses a stable optional `beforeId` anchor.
 
-`authority.mjs` runs synchronously in the cell after each bounded body is read:
+`authority.ts` runs synchronously in the cell after each bounded body is read:
 validate → verify preconditions → SQLite compare-and-swap → acknowledge.
 No accepted revision is published or generated before durable storage succeeds.
 
@@ -187,11 +190,14 @@ servers, run untrusted code, or publish this setup to the live fleet.
 ```sh
 mise exec -- pnpm test
 mise exec -- pnpm --filter @slidev-live/structured-poc test
+mise exec -- pnpm --filter @slidev-live/structured-poc typecheck
 mise exec -- pnpm --filter @slidev-live/structured-poc build
 ```
 
 The build is a compilation check; the supported runtime is the local supervisor,
 not standalone deployment of `.output/` (the API proxy is development-only).
+The type check covers Vue single-file scripts and templates, the composable,
+application modules, Worker, and tests.
 Portable component tests load the Vue fixtures through Vite's Vue plugin in
 middleware mode; no separate prebuild or generated fixture artifacts are needed.
 

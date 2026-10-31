@@ -1,26 +1,31 @@
 import { createServer, resolveOptions } from '@slidev/cli';
+import type { Plugin } from 'vite';
 import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { readOnlySourcePreview, restrictPreview } from '../source-poc/preview-policy.mjs';
+import { errorMessage } from './errors.ts';
 
-const entry = process.argv[2];
-let server, pending = Promise.resolve(), stopping = false;
+const entryArgument = process.argv[2];
+if (!entryArgument) throw new Error('A generated slides.md path is required');
+const entry: string = entryArgument;
+let server: Awaited<ReturnType<typeof createServer>> | undefined;
+let pending = Promise.resolve(), stopping = false;
 function start() {
   pending = pending.then(async () => {
     if (stopping) return;
     process.send?.({ type: 'starting' });
     await server?.close(); server = undefined;
     const source = await readFile(entry, 'utf8');
-    const options = restrictPreview(await resolveOptions({ entry }, 'dev'));
+    const options: Awaited<ReturnType<typeof resolveOptions>> = restrictPreview(await resolveOptions({ entry }, 'dev'));
     server = await createServer(options, {
       server: {
         host: '127.0.0.1', port: 3041, strictPort: true, cors: false,
         fs: { strict: true, allow: [dirname(entry), resolve(import.meta.dirname, 'node_modules'), resolve(import.meta.dirname, '../../node_modules')], deny: ['**/.env*', '**/.dev.vars', '**/authority/**'] },
       },
-      plugins: [readOnlySourcePreview()],
+      plugins: [readOnlySourcePreview() as Plugin],
     }, {
       async loadData() {
-        const next = restrictPreview(await resolveOptions({ entry }, 'dev'));
+        const next: Awaited<ReturnType<typeof resolveOptions>> = restrictPreview(await resolveOptions({ entry }, 'dev'));
         if (JSON.stringify(next.data.config) !== JSON.stringify(options.data.config) || JSON.stringify(next.data.features) !== JSON.stringify(options.data.features)) {
           setTimeout(start, 0); return false;
         }
@@ -32,7 +37,7 @@ function start() {
     process.send?.({ type: 'ready' });
   }).catch(async error => {
     await server?.close().catch(() => {}); server = undefined;
-    process.send?.({ type: 'error' }); console.error('Structured preview failed:', error.message);
+    process.send?.({ type: 'error' }); console.error('Structured preview failed:', errorMessage(error));
   });
   return pending;
 }

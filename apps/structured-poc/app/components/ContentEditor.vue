@@ -1,37 +1,60 @@
 <script setup lang="ts">
 import { computed } from "vue";
-const props = defineProps({
-  target: String,
-  accepted: [Object, String],
-  buffer: Object,
-  connected: Boolean,
-  lease: Object,
-  count: Number,
-});
-const emit = defineEmits(["acquire", "change", "save", "finish", "persist"]);
+import type { EditValue, Lease, LinkProps } from "../../authoring-types.ts";
+import type { EditBuffer } from "../../edit-buffer.ts";
+type ChartInput = Extract<EditValue, { component: 'bar-chart@1' }>;
+const props = defineProps<{
+  target: string;
+  accepted?: EditValue;
+  buffer?: EditBuffer;
+  connected: boolean;
+  lease?: Lease;
+  count?: number;
+}>();
+const emit = defineEmits<{
+  acquire: [];
+  change: [value: EditValue];
+  save: [];
+  finish: [];
+  persist: [];
+}>();
 const retained = computed(
   () => props.buffer && (props.buffer.token || props.buffer.dirty || props.buffer.needsReview),
 );
-const value = computed(() => (retained.value ? props.buffer.value : props.accepted));
+const value = computed(() => (retained.value ? props.buffer?.value : props.accepted));
 const editable = computed(() => props.connected && props.buffer?.editable);
 const notes = computed(() => props.target.startsWith("notes:"));
-const clone = (value) => JSON.parse(JSON.stringify(value));
-function patch(fields) {
-  emit("change", { ...clone(value.value), props: { ...clone(value.value.props), ...fields } });
+const chart = computed(() => {
+  const entry = value.value;
+  return entry && typeof entry !== 'string' && entry.type === 'component' && entry.component === 'bar-chart@1' ? entry : undefined;
+});
+const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
+function patch(fields: Partial<LinkProps & ChartInput['props']>) {
+  const entry = value.value;
+  if (!entry || typeof entry === 'string' || entry.type !== 'component') return;
+  const updated = clone(entry);
+  Object.assign(updated.props, fields);
+  emit("change", updated);
 }
-function updateRow(index, field, input) {
-  const items = clone(value.value.props.items);
-  items[index][field] = field === "value" ? (input === "" ? null : Number(input)) : input;
+function updateRow(index: number, field: 'label' | 'value', input: string | number | null) {
+  if (!chart.value) return;
+  const items = clone(chart.value.props.items), item = items[index];
+  if (!item) return;
+  if (field === 'value') item.value = input === "" || input === null ? null : Number(input);
+  else item.label = String(input ?? '');
   patch({ items });
 }
-function moveRow(index, direction) {
-  const items = clone(value.value.props.items);
+function moveRow(index: number, direction: -1 | 1) {
+  if (!chart.value) return;
+  const items = clone(chart.value.props.items);
   const [item] = items.splice(index, 1);
+  if (!item) return;
   items.splice(index + direction, 0, item);
   patch({ items });
 }
-function removeRow(index) {
-  patch({ items: value.value.props.items.filter((_, i) => i !== index) });
+function removeRow(index: number) {
+  if (!chart.value) return;
+  patch({ items: chart.value.props.items.filter((_, i) => i !== index) });
 }
 </script>
 
@@ -103,14 +126,14 @@ function removeRow(index) {
       >
     </div>
     <template v-if="value !== undefined">
-      <label v-if="notes || value.type === 'markdown'"
+      <label v-if="typeof value === 'string' || value.type === 'markdown'"
         >{{ notes ? "Notes" : "Markdown" }}
         <UTextarea
-          :model-value="notes ? value : value.text"
+          :model-value="typeof value === 'string' ? value : value.text"
           :readonly="!editable"
           :rows="notes ? 5 : 10"
           class="wide"
-          @update:model-value="emit('change', notes ? $event : { type: 'markdown', text: $event })"
+          @update:model-value="emit('change', typeof value === 'string' ? $event : { type: 'markdown', text: $event })"
         />
       </label>
       <template v-else>
@@ -123,7 +146,7 @@ function removeRow(index) {
             class="wide"
             :model-value="value.props.title"
             :readonly="!editable"
-            @update:model-value="patch({ title: $event })"
+            @update:model-value="patch({ title: String($event) })"
         /></label>
         <template v-if="value.component === 'link-card@1'">
           <label
@@ -132,7 +155,7 @@ function removeRow(index) {
               class="wide"
               :model-value="value.props.href"
               :readonly="!editable"
-              @update:model-value="patch({ href: $event })"
+              @update:model-value="patch({ href: String($event) })"
           /></label>
           <label
             >Description

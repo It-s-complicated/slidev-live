@@ -1,14 +1,16 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { generate } from './model.mjs';
+import { generate } from './model.ts';
+import { errorCode } from './errors.ts';
+import type { DraftDocument } from './authoring-types.ts';
 
-export async function writeChanged(path, content) {
+export async function writeChanged(path: string, content: string) {
   try { if (await readFile(path, 'utf8') === content) return; }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  catch (error) { if (errorCode(error) !== 'ENOENT') throw error; }
   await writeFile(path + '.tmp', content, { mode: 0o600 });
   await rename(path + '.tmp', path);
 }
-export async function materialize(document, workspace) {
+export async function materialize(document: DraftDocument, workspace: string) {
   const source = generate(document);
   await mkdir(join(workspace, 'components'), { recursive: true, mode: 0o700 });
   await writeChanged(join(workspace, 'package.json'), '{"private":true,"type":"module"}\n');

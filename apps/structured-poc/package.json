@@ -3,10 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node server.mjs",
+    "dev": "node server.ts",
     "build": "nuxt build",
+    "typecheck": "nuxt prepare && vue-tsc --noEmit -p .nuxt/tsconfig.app.json && tsc --noEmit -p tsconfig.runtime.json",
     "postinstall": "nuxt prepare",
-    "test": "node --test --test-isolation=none *.test.mjs"
+    "test": "node --test --test-isolation=none *.test.ts"
   },
   "dependencies": {
     "@nuxt/ui": "4.12.0",
@@ -21,7 +22,10 @@
     "vue": "3.5.44"
   },
   "devDependencies": {
+    "@types/node": "22.20.5",
     "@vitejs/plugin-vue": "6.0.10",
-    "vite": "8.3.5"
+    "typescript": "6.0.3",
+    "vite": "8.3.5",
+    "vue-tsc": "3.3.14"
   }
 }

@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { COMPONENTS, LAYOUTS, THEMES } from "../catalogue.mjs";
+import { COMPONENTS, LAYOUTS, THEMES } from "../catalogue.ts";
+import type { AcceptedRowOf, CommandRequest, Entry, Layout, LeaseResult, SourceResult } from "../authoring-types.ts";
+import { errorMessage } from "../errors.ts";
+const layoutNames = Object.keys(LAYOUTS) as Layout[];
+const slideLayoutItems: { label: string; value: Layout | 'inherit' }[] = [
+  { label: 'Use presentation default', value: 'inherit' },
+  ...layoutNames.map(value => ({ label: value, value })),
+];
 const a = useAuthoring();
 const {
   settings,
@@ -49,14 +56,14 @@ const activeCount = computed(() => counts.value[target.value.slice(6)] || 0);
 const currentTitle = ref(""),
   titleDirty = ref(false),
   titleRevision = ref(0);
-const source = ref<{ source: string; revision: number }>(),
+const source = ref<SourceResult>(),
   proposal = ref(""),
   aiContext = ref(""),
   proposalBusy = ref(false);
 const destination = ref("");
 const destinations = computed(() =>
   slides.value.flatMap((row) =>
-    LAYOUTS[row.value.layout ?? deck.value.defaultLayout].map((slot) => ({
+    LAYOUTS[row.value.layout ?? deck.value?.defaultLayout ?? 'default'].map((slot) => ({
       label: `${row.position + 1} · ${slot.label}`,
       value: `${row.entityId}/${slot.name}`,
     })),
@@ -71,21 +78,22 @@ watch(
 );
 watch(slides, (value) => {
   if (!value.some((row) => row.entityId === selectedSlideId.value))
-    selectedSlideId.value = value[0]?.entityId;
+    selectedSlideId.value = value[0]?.entityId ?? '';
 });
-const id = (prefix) => `${prefix}-${crypto.randomUUID()}`;
-function label(row) {
+const id = (prefix: string) => `${prefix}-${crypto.randomUUID()}`;
+function label(row: AcceptedRowOf<'entry'> | undefined) {
   if (!row) return "Loading content…";
   if (row.value.type === "markdown") return row.value.text.slice(0, 70) || "(empty Markdown)";
   return `${COMPONENTS[row.value.component].name}: ${row.value.props.title}`;
 }
-const slotPlacements = (name) =>
+const slotPlacements = (name: string) =>
   placements.value.filter((row) => row.slideId === selectedSlideId.value && row.slot === name);
-async function createEntry(component) {
+async function createEntry(component?: keyof typeof COMPONENTS) {
   const entryId = id("entry");
-  const entry = component
-    ? { type: "component", component, props: structuredClone(COMPONENTS[component].defaults) }
-    : { type: "markdown", text: "# New content" };
+  let entry: Entry;
+  if (component === 'bar-chart@1') entry = { type: 'component', component, props: structuredClone(COMPONENTS[component].defaults) };
+  else if (component === 'link-card@1') entry = { type: 'component', component, props: structuredClone(COMPONENTS[component].defaults) };
+  else entry = { type: 'markdown', text: '# New content' };
   if (await a.command({ op: "entry.create", id: entryId, entry })) {
     selectedEntryId.value = entryId;
     target.value = `entry:${entryId}`;
@@ -96,26 +104,30 @@ async function addSlide() {
   const slideId = id("slide");
   if (await a.command({ op: "slide.insert", id: slideId })) selectedSlideId.value = slideId;
 }
-async function moveSlide(index, direction) {
+async function moveSlide(index: number, direction: -1 | 1) {
   const row = slides.value[index],
     before = direction < 0 ? slides.value[index - 1] : slides.value[index + 2];
+  if (!row) return;
   await a.command({ op: "slide.move", slideId: row.entityId, beforeId: before?.entityId ?? null });
 }
-async function movePlacement(rows, index, direction) {
+async function movePlacement(rows: AcceptedRowOf<'placement'>[], index: number, direction: -1 | 1) {
+  const row = rows[index];
+  if (!row) return;
   await a.command({
     op: "placement.move",
-    placementId: rows[index].entityId,
+    placementId: row.entityId,
     slideId: selectedSlideId.value,
-    slot: rows[index].slot,
+    slot: row.slot,
     beforeId: (direction < 0 ? rows[index - 1] : rows[index + 2])?.entityId ?? null,
   });
 }
-async function relocate(placementId) {
+async function relocate(placementId: string) {
   if (!destination.value) return;
   const [slideId, slot] = destination.value.split("/");
+  if (!slideId || !slot) return;
   await a.command({ op: "placement.move", placementId, slideId, slot });
 }
-async function deleteEntry(entryId) {
+async function deleteEntry(entryId: string) {
   if (confirm("Permanently delete this unplaced entry? Its content and data will be removed."))
     await a.command({ op: "entry.delete", entryId });
 }
@@ -123,23 +135,23 @@ async function deleteSlide() {
   if (confirm("Delete this slide and its presenter notes? All content entries will be retained."))
     await a.command({ op: "slide.delete", slideId: selectedSlideId.value });
 }
-function editTitle(value) {
+function editTitle(value: string | number) {
+  if (!snapshot.value) return;
   if (!titleDirty.value) titleRevision.value = snapshot.value.revision;
-  currentTitle.value = value;
+  currentTitle.value = String(value);
   titleDirty.value = true;
 }
 async function saveTitle() {
-  if (
-    await a.command(
-      { op: "settings", settings: { title: currentTitle.value } },
-      titleRevision.value,
-    )
-  ) {
+  const result = await a.command(
+    { op: "settings", settings: { title: currentTitle.value } },
+    titleRevision.value,
+  );
+  if (result) {
     titleDirty.value = false;
-    currentTitle.value = snapshot.value.document.title;
+    currentTitle.value = snapshot.value?.document.title ?? result.snapshot.document.title;
   }
 }
-function protectTitle(event) {
+function protectTitle(event: BeforeUnloadEvent) {
   if (titleDirty.value) {
     event.preventDefault();
     event.returnValue = "";
@@ -175,7 +187,7 @@ async function inspectSource() {
   try {
     source.value = await a.api("source");
   } catch (failure) {
-    error.value = failure.message;
+    error.value = errorMessage(failure);
   }
 }
 function prepareContext() {
@@ -208,9 +220,9 @@ function prepareContext() {
 async function acceptProposal() {
   if (proposalBusy.value || !connected.value) return;
   proposalBusy.value = true;
-  let lease;
+  let lease: (LeaseResult & { target: string }) | undefined;
   try {
-    const proposed = JSON.parse(proposal.value),
+    const proposed = JSON.parse(proposal.value) as CommandRequest,
       op = proposed.command?.op;
     if (op === "entry.update" || op === "notes.update") {
       const key =
@@ -229,13 +241,13 @@ async function acceptProposal() {
     });
     notice.value = `Proposal accepted at revision ${result.snapshot.revision}. Undo remains revision-checked.`;
   } catch (failure) {
-    error.value = failure.message;
+    error.value = errorMessage(failure);
   } finally {
     if (lease)
       await a
         .api("lease", { action: "release", target: lease.target, token: lease.token })
         .catch((failure) => {
-          error.value = `Proposal outcome above is unchanged; lease release failed: ${failure.message}`;
+          error.value = `Proposal outcome above is unchanged; lease release failed: ${errorMessage(failure)}`;
         });
     proposalBusy.value = false;
   }
@@ -276,7 +288,7 @@ async function acceptProposal() {
       Saved draft is safe. Generation failed: {{ projection.error }}. The writer retries
       automatically.
     </div>
-    <main v-if="deck" class="workspace">
+    <main v-if="deck && snapshot" class="workspace">
       <aside class="panel library" aria-label="Slides and content library">
         <div class="panel-heading">
           <p class="eyebrow">01 / Library</p>
@@ -323,7 +335,7 @@ async function acceptProposal() {
             >Default layout
             <USelect
               :model-value="deck.defaultLayout"
-              :items="Object.keys(LAYOUTS)"
+              :items="layoutNames"
               class="wide"
               :disabled="!connected || busy"
               @update:model-value="
@@ -461,10 +473,7 @@ async function acceptProposal() {
             >Slide layout
             <USelect
               :model-value="slide.value.layout ?? 'inherit'"
-              :items="[
-                { label: 'Use presentation default', value: 'inherit' },
-                ...Object.keys(LAYOUTS).map((value) => ({ label: value, value })),
-              ]"
+              :items="slideLayoutItems"
               class="wide"
               :disabled="!connected || busy"
               @update:model-value="

@@ -2,6 +2,9 @@
   "files": [],
   "references": [
     {
+      "path": "./tsconfig.runtime.json"
+    },
+    {
       "path": "./.nuxt/tsconfig.app.json"
     },
     {

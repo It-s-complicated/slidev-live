@@ -1,20 +1,25 @@
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
-import { generate } from './model.mjs';
+import { generate } from './model.ts';
 import { readJsonBody } from '../source-poc/protocol.mjs';
+import { errorMessage } from './errors.ts';
+import type { Editor } from './authoring-types.ts';
+import type { DraftSession } from './session.ts';
 
 const origins = ['http://127.0.0.1:3040', 'http://localhost:3040'];
-function json(response, status, body) {
+function json(response: ServerResponse, status: number, body: unknown) {
   response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
   response.end(JSON.stringify(body));
 }
-async function readBody(request) {
-  return readJsonBody(new Request('http://localhost' + request.url, { method: 'POST', body: Readable.toWeb(request), duplex: 'half' }));
+async function readBody(request: IncomingMessage): Promise<unknown> {
+  const init: RequestInit & { duplex: 'half' } = { method: 'POST', body: Readable.toWeb(request) as ReadableStream<Uint8Array>, duplex: 'half' };
+  return readJsonBody(new Request('http://localhost' + request.url, init));
 }
-export function createGateway(getSession) {
-  const editors = new Map(), clients = new Set();
-  function publish(message) {
+export function createGateway(getSession: () => DraftSession | undefined) {
+  const editors = new Map<string, { owner: Editor; expiresAt: number }>(), clients = new Set<ServerResponse>();
+  function publish(message: unknown) {
     const frame = `data: ${JSON.stringify(message)}\n\n`;
     for (const client of clients) {
       // A slow reader reconnects to a complete snapshot instead of growing an unbounded buffer.
@@ -23,10 +28,10 @@ export function createGateway(getSession) {
   }
   const server = createServer(async (request, response) => {
     try {
-      if (!['127.0.0.1:3042', 'localhost:3042', '127.0.0.1:3040', 'localhost:3040'].includes(request.headers.host)) return json(response, 403, { error: 'Unexpected host' });
-      const path = new URL(request.url, 'http://127.0.0.1:3042').pathname;
+      if (!['127.0.0.1:3042', 'localhost:3042', '127.0.0.1:3040', 'localhost:3040'].includes(request.headers.host ?? '')) return json(response, 403, { error: 'Unexpected host' });
+      const path = new URL(request.url ?? '/', 'http://127.0.0.1:3042').pathname;
       if (request.method === 'POST') {
-        if (!origins.includes(request.headers.origin)) return json(response, 403, { error: 'Cross-origin mutations are forbidden' });
+        if (!origins.includes(request.headers.origin ?? '')) return json(response, 403, { error: 'Cross-origin mutations are forbidden' });
         if (request.headers['content-type']?.split(';')[0] !== 'application/json') return json(response, 415, { error: 'Expected application/json' });
       }
       if (path === '/api/session' && request.method === 'POST') {
@@ -40,7 +45,7 @@ export function createGateway(getSession) {
         editors.set(accessToken, { owner, expiresAt: Date.now() + 8 * 3600000 });
         return json(response, 200, { ...owner, accessToken });
       }
-      const editor = editors.get(request.headers.authorization?.replace(/^Bearer /, ''));
+      const editor = editors.get(request.headers.authorization?.replace(/^Bearer /, '') ?? '');
       if (!editor || editor.expiresAt <= Date.now()) return json(response, 401, { error: 'Editor session expired. Copy unsaved work before reloading.' });
       const session = getSession();
       if (!session) return json(response, 503, { error: 'Draft authority is starting' });
@@ -62,6 +67,7 @@ export function createGateway(getSession) {
       }
       if (path === '/api/source' && request.method === 'GET') {
         const snapshot = session.current().snapshot;
+        if (!snapshot) return json(response, 503, { error: 'Draft authority is starting' });
         return json(response, 200, { source: generate(snapshot.document), revision: snapshot.revision });
       }
       if (['/api/command', '/api/lease'].includes(path) && request.method === 'POST') {
@@ -72,7 +78,7 @@ export function createGateway(getSession) {
       return json(response, 404, { error: 'Not found' });
     } catch (error) {
       if (error instanceof Response) return json(response, error.status, { error: await error.text() });
-      console.error('Gateway operation failed:', error.message);
+      console.error('Gateway operation failed:', errorMessage(error));
       return json(response, 502, { error: 'Authority unavailable or outcome uncertain. Your input is retained; resync and compare before retrying.' });
     }
   });

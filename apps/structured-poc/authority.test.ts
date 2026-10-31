@@ -1,18 +1,21 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { DraftAuthority, initialState, LEASE_MS } from './authority.mjs';
-import worker, { StructuredDocument } from './worker.js';
+import { DraftAuthority, initialState, LEASE_MS } from './authority.ts';
+import worker, { StructuredDocument } from './worker.ts';
+import type { StructuredState } from './worker.ts';
+import type { AuthorityLeaseResult, DraftStorage, Editor } from './authoring-types.ts';
+import { markdown, slide } from './test-helpers.ts';
 
 const alice = { id: 'a'.repeat(64), name: 'Alice · tab 1' }, bob = { id: 'b'.repeat(64), name: 'Alice · tab 2' };
 function setup() {
   let state = initialState(), clock = 1000, serial = 0;
-  const storage = { load: () => structuredClone(state), save: (next, revision) => { assert.equal(revision, state.revision); state = structuredClone(next); return true; } };
-  return { authority: new DraftAuthority(storage, { now: () => clock, token: () => `token-${++serial}` }), storage, tick: ms => { clock += ms; }, restart: () => new DraftAuthority(storage, { now: () => clock, token: () => `token-${++serial}` }) };
+  const storage: DraftStorage = { load: () => structuredClone(state), save: (next, revision) => { assert.equal(revision, state.revision); state = structuredClone(next); return true; } };
+  return { authority: new DraftAuthority(storage, { now: () => clock, token: () => `token-${++serial}` }), storage, tick: (ms: number) => { clock += ms; }, restart: () => new DraftAuthority(storage, { now: () => clock, token: () => `token-${++serial}` }) };
 }
-const acquire = (a, owner, target) => a.lease(owner, { action: 'acquire', target });
-const update = (a, owner, target, lease, text, version = lease.version) => a.command(owner, { command: { op: 'entry.update', entryId: target.slice(6), entry: { type: 'markdown', text } }, token: lease.token, version });
-const structural = (a, owner, command, revision = a.snapshot().revision) => a.command(owner, { command, revision });
+const acquire = (a: DraftAuthority, owner: Editor, target: string) => a.lease(owner, { action: 'acquire', target });
+const update = (a: DraftAuthority, owner: Editor, target: string, lease: AuthorityLeaseResult, text: string, version = lease.version) => a.command(owner, { command: { op: 'entry.update', entryId: target.slice(6), entry: { type: 'markdown', text } }, token: lease.token, version });
+const structural = (a: DraftAuthority, owner: Editor, command: unknown, revision = a.snapshot().revision) => a.command(owner, { command, revision });
 
 test('leases enforce session ownership, hide tokens, renew/release, and do not advance draft revisions', () => {
   const { authority: a, tick } = setup(), target = 'entry:entry-intro';
@@ -23,7 +26,7 @@ test('leases enforce session ownership, hide tokens, renew/release, and do not a
   assert.throws(() => a.lease(bob, { action: 'renew', target, token: first.token }), /Lease lost/);
   assert.throws(() => a.lease(bob, { action: 'release', target, token: first.token }), /Lease lost/);
   tick(5000); const renewed = a.lease(alice, { action: 'renew', target, token: first.token });
-  assert.equal(renewed.snapshot.leases[target].expiresAt, 1000 + 5000 + LEASE_MS);
+  assert.equal(renewed.snapshot.leases[target]?.expiresAt, 1000 + 5000 + LEASE_MS);
   a.lease(alice, { action: 'release', target, token: first.token });
   const second = acquire(a, bob, target); assert.notEqual(second.token, first.token);
   assert.throws(() => update(a, alice, target, first, 'delayed'), /Lease lost/);
@@ -34,7 +37,7 @@ test('independent target writes succeed despite unrelated revisions; same-target
   const { authority: a } = setup(), intro = acquire(a, alice, 'entry:entry-intro'), summary = acquire(a, bob, 'entry:entry-summary');
   update(a, alice, 'entry:entry-intro', intro, '# A');
   update(a, bob, 'entry:entry-summary', summary, '# B');
-  assert.equal(a.snapshot().revision, 2); assert.equal(a.snapshot().document.entries['entry-intro'].text, '# A');
+  assert.equal(a.snapshot().revision, 2); assert.equal(markdown(a.snapshot().document.entries['entry-intro']).text, '# A');
   assert.throws(() => update(a, alice, 'entry:entry-intro', intro, 'stale'), /Target changed/);
   assert.throws(() => a.command(alice, { command: { op: 'entry.update', entryId: 'entry-intro', entry: { type: 'markdown', text: 'no lease' } }, version: 1 }), /Lease lost/);
 });
@@ -44,7 +47,7 @@ test('presenter notes use their own session lease and scoped version, including 
   const lease = acquire(a, alice, target);
   const body = { command: { op: 'notes.update', slideId: 'slide-intro', notes: 'Notes with Unicode 🦄 and --> literal' }, token: lease.token, version: lease.version };
   assert.throws(() => a.command(bob, body), /Lease lost/);
-  a.command(alice, body); assert.equal(a.snapshot().document.slides[0].notes, body.command.notes);
+  a.command(alice, body); assert.equal(slide(a.snapshot().document, 0).notes, body.command.notes);
   assert.throws(() => a.command(alice, body), /Target changed/);
   structural(a, alice, { op: 'slide.delete', slideId: 'slide-intro' });
   assert.throws(() => a.command(alice, { ...body, version: 1 }), /no longer exists/);
@@ -53,7 +56,7 @@ test('presenter notes use their own session lease and scoped version, including 
 test('expiry/restart invalidate tokens and acquisition returns current content/version for comparison', () => {
   const fixture = setup(), a = fixture.authority, target = 'entry:entry-intro', first = acquire(a, alice, target);
   update(a, alice, target, first, 'Accepted before disconnect'); fixture.tick(LEASE_MS + 1);
-  const replacement = acquire(a, bob, target); assert.equal(replacement.value.text, 'Accepted before disconnect'); assert.equal(replacement.version, 1);
+  const replacement = acquire(a, bob, target); assert.equal(markdown(replacement.value).text, 'Accepted before disconnect'); assert.equal(replacement.version, 1);
   assert.throws(() => update(a, alice, target, first, 'old token', 1), /Lease lost/);
   const restarted = fixture.restart(); assert.deepEqual(restarted.snapshot().leases, {}); assert.notEqual(restarted.epoch, a.epoch);
   assert.throws(() => update(restarted, bob, target, replacement, 'old after restart', 1), /Lease lost/);
@@ -76,7 +79,7 @@ test('revision checks reject reorder/delete conflicts; undo is conservative, sin
   const { authority: a } = setup(), target = 'entry:entry-intro', lease = acquire(a, alice, target);
   update(a, alice, target, lease, 'New');
   structural(a, alice, { op: 'undo' }); assert.equal(a.snapshot().versions[target], 2);
-  assert.equal(a.snapshot().document.entries['entry-intro'].text, '# Quarterly review\n\nResults and next steps.');
+  assert.equal(markdown(a.snapshot().document.entries['entry-intro']).text, '# Quarterly review\n\nResults and next steps.');
   assert.throws(() => structural(a, alice, { op: 'undo' }), /Undo is available/);
   structural(a, alice, { op: 'slide.move', slideId: 'slide-results', beforeId: 'slide-intro' });
   assert.throws(() => structural(a, bob, { op: 'slide.delete', slideId: 'slide-intro' }, 0), /Draft changed/);
@@ -94,12 +97,12 @@ test('failed durability never publishes accepted state or consumes a revision', 
 
 test('worker persists accepted snapshots with SQLite CAS, rejects unauthorized/malformed/oversized requests, and restarts lease-free', async () => {
   const db = new DatabaseSync(':memory:');
-  const state = { storage: { sql: { exec(query, ...args) { const stmt = db.prepare(query); return { toArray: () => stmt.all(...args) }; } } } };
+  const state: StructuredState = { storage: { sql: { exec(query, ...args) { const stmt = db.prepare(query); return { toArray: () => stmt.all(...args) }; } } } };
   // celld's sql.exec executes immediately, unlike node:sqlite's prepared statements.
   state.storage.sql.exec = (query, ...args) => { const result = db.prepare(query).all(...args); return { toArray: () => result }; };
   let cell = new StructuredDocument(state);
   const env = { STRUCTURED_TOKEN: 'secret', DRAFT: { idFromName: () => 'one', get: () => cell } };
-  const call = (payload, auth = true) => worker.fetch(new Request('http://cell/draft', { method: payload === undefined ? 'GET' : 'POST', headers: { ...(auth ? { Authorization: 'Bearer secret' } : {}), 'Content-Type': 'application/json' }, body: payload === undefined ? undefined : typeof payload === 'string' ? payload : JSON.stringify(payload) }), env);
+  const call = (payload?: unknown, auth = true) => worker.fetch(new Request('http://cell/draft', { method: payload === undefined ? 'GET' : 'POST', headers: { ...(auth ? { Authorization: 'Bearer secret' } : {}), 'Content-Type': 'application/json' }, body: payload === undefined ? undefined : typeof payload === 'string' ? payload : JSON.stringify(payload) }), env);
   assert.equal((await call(undefined, false)).status, 401);
   assert.equal((await call('{bad json')).status, 400);
   assert.equal((await call(' '.repeat(256 * 1024 + 1))).status, 413);
