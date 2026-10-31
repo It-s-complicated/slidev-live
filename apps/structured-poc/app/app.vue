@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { COMPONENTS, LAYOUTS, THEMES } from "../catalogue.ts";
 import type { AcceptedRowOf, CommandRequest, Entry, Layout, LeaseResult, SourceResult } from "../authoring-types.ts";
 import { errorMessage } from "../errors.ts";
+import { previewUrlFor } from "./preview-url.ts";
 const layoutNames = Object.keys(LAYOUTS) as Layout[];
 const slideLayoutItems: { label: string; value: Layout | 'inherit' }[] = [
   { label: 'Use presentation default', value: 'inherit' },
@@ -29,7 +30,7 @@ const selectedSlideId = ref("slide-intro"),
   selectedEntryId = ref(""),
   target = ref("");
 const slide = computed(() => slides.value.find((row) => row.entityId === selectedSlideId.value));
-const previewUrl = computed(() => `http://127.0.0.1:3041/${(slide.value?.position ?? 0) + 1}`);
+const previewUrl = computed(() => previewUrlFor(window.location.href, (slide.value?.position ?? 0) + 1));
 const deck = computed(() => settings.value[0]?.value);
 useHead(() => ({
   title: `${deck.value?.title || "Presentation workspace"} · Slidev`,

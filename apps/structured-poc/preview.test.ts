@@ -6,6 +6,7 @@ import * as Vue from 'vue';
 import { compileTemplate } from 'vue/compiler-sfc';
 import { initialState, DraftAuthority } from './authority.ts';
 import { useAuthoring } from './app/composables/useAuthoring.ts';
+import { previewUrlFor } from './app/preview-url.ts';
 import { EditBuffer } from './edit-buffer.ts';
 import type { DraftEnvelope, DraftMessage, PreviewState } from './authoring-types.ts';
 
@@ -31,6 +32,12 @@ const renderer = Vue.createRenderer<TestNode, TestNode>({
   remove(el) { el.parent?.children.splice(el.parent.children.indexOf(el), 1); el.parent = null; },
 });
 
+test('preview links follow the editor host and selected slide', () => {
+  assert.equal(previewUrlFor('http://127.0.0.1:3040/', 1), 'http://127.0.0.1:3041/1');
+  assert.equal(previewUrlFor('http://localhost:3040/', 2), 'http://localhost:3041/2');
+  assert.equal(previewUrlFor('http://192.0.2.10:3040/?editor=true#selection', 3), 'http://192.0.2.10:3041/3');
+});
+
 test('preview ignores delayed readiness, remounts coalesced restarts, and leaves edits/slide selection alone', async t => {
   const originals = { fetch: globalThis.fetch, window: globalThis.window, sessionStorage: globalThis.sessionStorage };
   const storage = new Map<string, string>();
@@ -53,7 +60,7 @@ test('preview ignores delayed readiness, remounts coalesced restarts, and leaves
   const selectedSlide = Vue.ref(2), root = node('root');
   const app = renderer.createApp({ setup() {
     const authoring = scope.run(() => useAuthoring()); assert.ok(authoring); a = authoring;
-    return { ...a, previewUrl: Vue.computed(() => `http://127.0.0.1:3041/${selectedSlide.value}`) };
+    return { ...a, previewUrl: Vue.computed(() => previewUrlFor('http://192.0.2.10:3040/', selectedSlide.value)) };
   }, render });
   t.after(async () => {
     scope.stop(); await delay(10); // Let vue-db's deferred query disposal precede source cleanup.
@@ -70,7 +77,7 @@ test('preview ignores delayed readiness, remounts coalesced restarts, and leaves
   }
   const iframe = () => root.children.find(el => el.type === 'iframe');
   await send(envelope('ready', 1));
-  assert.equal(iframe()?.props.src, 'http://127.0.0.1:3041/2');
+  assert.equal(iframe()?.props.src, 'http://192.0.2.10:3041/2');
   a.buffers.retained = new EditBuffer('entry:entry-intro', { value: { type: 'markdown', text: 'Unsaved input' }, base: snapshot.document.entries['entry-intro'], version: 0 });
   const retained = JSON.stringify(a.buffers.retained.recovery());
 
@@ -100,5 +107,5 @@ test('preview ignores delayed readiness, remounts coalesced restarts, and leaves
   assert.notEqual(iframe(), restarted); assert.equal(a.snapshot.value?.revision, newer.revision);
   assert.equal(selectedSlide.value, 2);
   assert.equal(JSON.stringify(a.buffers.retained.recovery()), retained);
-  assert.equal(iframe()?.props.src, 'http://127.0.0.1:3041/2');
+  assert.equal(iframe()?.props.src, 'http://192.0.2.10:3041/2');
 });
