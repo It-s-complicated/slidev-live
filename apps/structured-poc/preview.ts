@@ -8,6 +8,8 @@ import { errorMessage } from './errors.ts';
 const entryArgument = process.argv[2];
 if (!entryArgument) throw new Error('A generated slides.md path is required');
 const entry: string = entryArgument;
+const port = Number(process.argv[3] ?? 3041);
+if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid preview port');
 let server: Awaited<ReturnType<typeof createServer>> | undefined;
 let pending = Promise.resolve(), stopping = false;
 function start() {
@@ -19,7 +21,7 @@ function start() {
     const options: Awaited<ReturnType<typeof resolveOptions>> = restrictPreview(await resolveOptions({ entry }, 'dev'));
     server = await createServer(options, {
       server: {
-        host: '127.0.0.1', port: 3041, strictPort: true, cors: false,
+        host: '127.0.0.1', port, strictPort: true, cors: false,
         fs: { strict: true, allow: [dirname(entry), resolve(import.meta.dirname, 'node_modules'), resolve(import.meta.dirname, '../../node_modules')], deny: ['**/.env*', '**/.dev.vars', '**/authority/**'] },
       },
       plugins: [readOnlySourcePreview() as Plugin],

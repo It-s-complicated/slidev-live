@@ -3,6 +3,10 @@
 Local PoC 2 implementing the manual/lease-based direction in [PLAN.md](./PLAN.md).
 PoC 1 is unchanged. This is a single presentation, not a hosted application.
 
+A [SvelteKit variant](../sveltekit-poc/README.md) implements the same authoring
+workflow using experimental remote live queries and commands, with its own draft,
+ports, and Slidev preview. This Nuxt/TanStack version remains available.
+
 ## Run
 
 From the repository root (Node/celld versions in `mise.toml`):
