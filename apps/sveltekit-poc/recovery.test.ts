@@ -7,7 +7,7 @@ import { build, transform } from 'esbuild';
 import { compileModule } from 'svelte/compiler';
 import type { Authoring } from './src/lib/authoring.svelte.ts';
 
-test('the first observation cannot overwrite retained input before mount restores it', async () => {
+test('the first observation cannot overwrite retained input before mount restores it', async (t) => {
   const temporary = await mkdtemp(join(import.meta.dirname, '.recovery-test-'));
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
   try {
@@ -59,12 +59,14 @@ test('the first observation cannot overwrite retained input before mount restore
     assert.equal(stored.get(key), saved, 'Persistence before restoration must not clear retained input');
 
     const stop = a.mount();
+    // Register cleanup before asserting so a failed assertion cannot leave the
+    // interval from mount() keeping the test run alive.
+    t.after(() => stop());
     const restored = a.buffers['entry:entry-intro'] as unknown as { value?: { text?: string }; needsReview?: boolean } | undefined;
     assert.equal(restored?.value?.text, '# Retained');
     assert.equal(restored?.needsReview, true);
     a.persist();
     assert.match(stored.get(key)!, /# Retained/, 'Persistence resumes after restoration');
-    stop();
   } finally {
     if (previous) Object.defineProperty(globalThis, 'sessionStorage', previous);
     else Reflect.deleteProperty(globalThis, 'sessionStorage');
