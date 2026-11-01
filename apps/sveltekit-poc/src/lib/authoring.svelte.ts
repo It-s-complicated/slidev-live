@@ -26,8 +26,12 @@ export class Authoring {
   private stopped = false;
   private renewing = false;
   private recoveryKey = 'sveltekit-poc:recovery';
+  // Effects can observe the draft before onMount runs mount(). Persisting then
+  // would overwrite the recovery record with empty buffers before it is read.
+  private restored = false;
 
   persist = () => {
+    if (!this.restored) return;
     try {
       sessionStorage.setItem(this.recoveryKey, JSON.stringify(Object.fromEntries(
         Object.entries(this.buffers).map(([key, b]) => [key, b.recovery()]).filter(([, value]) => value),
@@ -156,6 +160,7 @@ export class Authoring {
       const saved = JSON.parse(sessionStorage.getItem(this.recoveryKey) || '{}') as Record<string, BufferRecovery>;
       for (const [key, work] of Object.entries(saved)) this.buffers[key] = new ReactiveEditBuffer(key, work);
     } catch { this.error = 'Could not read retained input. Copy important work before clearing storage.'; }
+    finally { this.restored = true; }
     void createEditor().then(result => { if (!this.stopped) this.owner = unwrap(result); }).catch(failure => { this.error = message(failure); });
     const timer = setInterval(() => void this.tick(), 250);
     return () => { this.suspend(); this.stopped = true; clearInterval(timer); };
