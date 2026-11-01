@@ -8,7 +8,6 @@ import { errorMessage } from './errors.ts';
 import type { Editor } from './authoring-types.ts';
 import type { DraftSession } from './session.ts';
 
-const origins = ['http://127.0.0.1:3040', 'http://localhost:3040'];
 function json(response: ServerResponse, status: number, body: unknown) {
   response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
   response.end(JSON.stringify(body));
@@ -17,7 +16,9 @@ async function readBody(request: IncomingMessage): Promise<unknown> {
   const init: RequestInit & { duplex: 'half' } = { method: 'POST', body: Readable.toWeb(request) as ReadableStream<Uint8Array>, duplex: 'half' };
   return readJsonBody(new Request('http://localhost' + request.url, init));
 }
-export function createGateway(getSession: () => DraftSession | undefined) {
+export function createGateway(getSession: () => DraftSession | undefined, { editorPort = 3040, port = 3042 } = {}) {
+  const origins = [`http://127.0.0.1:${editorPort}`, `http://localhost:${editorPort}`];
+  const hosts = [port, editorPort].flatMap(value => [`127.0.0.1:${value}`, `localhost:${value}`]);
   const editors = new Map<string, { owner: Editor; expiresAt: number }>(), clients = new Set<ServerResponse>();
   function publish(message: unknown) {
     const frame = `data: ${JSON.stringify(message)}\n\n`;
@@ -28,7 +29,7 @@ export function createGateway(getSession: () => DraftSession | undefined) {
   }
   const server = createServer(async (request, response) => {
     try {
-      if (!['127.0.0.1:3042', 'localhost:3042', '127.0.0.1:3040', 'localhost:3040'].includes(request.headers.host ?? '')) return json(response, 403, { error: 'Unexpected host' });
+      if (!hosts.includes(request.headers.host ?? '')) return json(response, 403, { error: 'Unexpected host' });
       const path = new URL(request.url ?? '/', 'http://127.0.0.1:3042').pathname;
       if (request.method === 'POST') {
         if (!origins.includes(request.headers.origin ?? '')) return json(response, 403, { error: 'Cross-origin mutations are forbidden' });

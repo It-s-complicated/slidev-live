@@ -5,6 +5,7 @@
   "packageManager": "pnpm@12.15.0",
   "scripts": {
     "dev": "pnpm --filter @slidev-live/source-poc dev",
+    "dev:sveltekit": "pnpm --filter @slidev-live/sveltekit-poc dev",
     "test": "pnpm run test:tools && pnpm -r --if-present run test",
     "test:tools": "node --test --test-isolation=none scripts/*.test.mjs"
   }
