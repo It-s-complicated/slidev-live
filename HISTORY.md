@@ -1,8 +1,8 @@
 # Slidev Live history
 
-Reconstructed on **2026-10-28** from the project files and past development conversations. Dates below use **Europe/Berlin** time. This records how the product model and technical plan evolved, what we actually built and tested, and what remains proposed. Git history was unavailable in the reconstruction environment, so no commit chronology is asserted.
+Reconstructed on **2026-10-28** from the project files and past development conversations. Dates below use **Europe/Berlin** time. This records how the product model and technical plan evolved, what we actually built and tested, and what remains proposed. Git history was unavailable in the reconstruction environment, so no commit chronology is asserted for the reconstructed period. The later 2026-10-30 through 2026-11-01 entries were added from the git log and dated PoC records.
 
-At this point, the project contains architecture research, a deployed diagnostic celld Worker, and verification scripts. The presentation application, collaborative editor, and Slidev session runner have not been implemented. The current operational handoff is in [README.md](README.md).
+At the reconstruction point on **2026-10-28**, the project contained architecture research, a deployed diagnostic celld Worker, and verification scripts. The presentation application, collaborative editor, and Slidev session runner had not been implemented. The current operational handoff is in [README.md](README.md).
 
 ## 2026-10-26 — From the product idea to a source-based workspace
 
@@ -174,6 +174,20 @@ This is not CRDT/OT collaboration, a final runner/isolation choice, hosted proxy
 The user requested a pnpm monorepo. `pnpm-workspace.yaml` now includes `apps/*`, with private ESM packages `@slidev-live/source-poc` and `@slidev-live/celld-smoke`. Slidev dependencies moved out of the root manifest into the source PoC; the root keeps dev/test orchestration, operational helpers remain under `scripts/`, and all packages share one lockfile. No additional task runner, shared-package placeholder, or dependency-version change was needed.
 
 The generated Slidev project now lives at `apps/source-poc/.celld/workspace/` so dependency lookup uses its owning app package. The cell's existing persistent local state/token remain under root `.celld/source-poc/`; starting with the workspace command reconstructed the same saved source/version without changing the draft. Frozen-lockfile installation, all 16 tests, and the smoke package's local dry-run bundle passed. No live deployment was changed.
+
+## 2026-10-30 — Structured authoring PoC
+
+Added `apps/structured-poc/`: a Nuxt 4 + Nuxt UI + TanStack DB editor over one SQLite-backed draft cell, with layout slots, a content library, short-lived edit leases, deterministic Slidev projection, authenticated SSE, retained local input, and reviewed AI proposals. Browser checks covered two editors, shared-instance edits, lease contention, restart/recovery, and both embedded previews. [Operation and limits](apps/structured-poc/README.md)
+
+An exploratory multiplayer test recorded two medium and one low finding. Dated follow-ups fixed the documented test command, the stale source inspector, and the preview-restart race. A concurrent Markdown HMR investigation confirmed a Vite/Chokidar dropped-notification defect and tested a watcher fix in a disposable copy; the application fix remains open. [Report](apps/structured-poc/multiplayer-test-2026-10-30/report.md)
+
+## 2026-10-31 — TypeScript migration
+
+The structured runtime and tests moved from `.mjs`/`.js` to TypeScript, with separate runtime and Nuxt type checks. Preview links now follow the editor host and each tab's selected slide.
+
+## 2026-11-01 — SvelteKit remote-functions variant
+
+Added `apps/sveltekit-poc/`, reusing the structured authority, catalogue, projection, preview runner, and edit-buffer state machine. SvelteKit experimental remote functions supply the browser/server API (`query.live` for complete snapshots and `command` for mutations), while the authenticated SSE bridge stays on the server. Mount-time retained-input handling and test interval cleanup were fixed before merge. [Operation and limits](apps/sveltekit-poc/README.md)
 
 ## Reconstruction sources
 

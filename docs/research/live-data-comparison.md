@@ -1,6 +1,6 @@
 # SvelteKit live queries versus TanStack DB for Slidev Live
 
-Status: research and proposed decision criteria, 2026-10-27. No framework or data layer has been selected or integration tested. The scenarios below are architecture assessments, not measured performance results. Read alongside the [product model](../initial-ideas.md), [framework research](./app-framework.md), and [source-collaboration alternatives](./collaboration-and-sync.md).
+Status: research and proposed decision criteria, 2026-10-27; implementation note added 2026-11-01. Both approaches now have local PoCs: Nuxt + TanStack DB in `apps/structured-poc/` and SvelteKit `query.live` in `apps/sveltekit-poc/`. Neither is a final selection. The scenarios below are architecture assessments, not measured performance results. Read alongside the [product model](../initial-ideas.md), [framework research](./app-framework.md), and [source-collaboration alternatives](./collaboration-and-sync.md).
 
 ## The decision for this project
 

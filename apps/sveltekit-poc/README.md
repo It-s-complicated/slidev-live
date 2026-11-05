@@ -111,9 +111,10 @@ mise exec -- pnpm --filter @slidev-live/sveltekit-poc build
 mise exec -- pnpm test
 ```
 
-The app's four tests cover atomic/stale snapshot handling, independent preview
-versions, the compiled rune buffer's reactive save/recovery behavior, and the
-real HTTP gateway → async iterable bridge with two sessions and cancellation.
+The app's five tests cover atomic/stale snapshot handling, independent preview
+versions, the compiled rune buffer's reactive save/recovery behavior,
+mount-time retained-input restoration, and the real HTTP gateway → async
+iterable bridge with two sessions and cancellation.
 The root suite also covers the shared authority, model, projection, and gateway.
 
 With this app running, exercise its generated remote-function endpoints against

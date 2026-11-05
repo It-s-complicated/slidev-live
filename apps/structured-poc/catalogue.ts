@@ -11,7 +11,6 @@ export const COMPONENTS = {
   'link-card@1': { name: 'LinkCard', defaults: { title: 'Full report', href: 'https://example.com/report', description: '' } },
 } satisfies { 'bar-chart@1': { name: string; defaults: ChartProps }; 'link-card@1': { name: string; defaults: LinkProps } };
 export const effectiveLayout = (document: DeckSettings, slide: Pick<Slide, 'layout'>): Layout => slide.layout ?? document.defaultLayout;
-export const targetKey = (kind: 'entry' | 'notes', id: string) => `${kind}:${id}`;
 export function placementCounts(document: DraftDocument): Record<string, number> {
   const counts = Object.fromEntries(Object.keys(document.entries).map(id => [id, 0]));
   for (const slide of document.slides) for (const placements of Object.values(slide.slots)) {

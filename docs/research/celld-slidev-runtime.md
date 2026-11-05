@@ -1,6 +1,6 @@
 # Running Slidev through celld
 
-Status: primary-source feasibility research, 2026-10-27; deployment status updated 2026-10-28. Basic celld Worker/cell operation on Coolify with RustFS and a normal restart have passed smoke checks. Slidev-on-celld, Containers/Sandbox SDK supervision, and the proposed host-network integration have not been tested. Extends the [programmatic-session research](./programmatic-slidev-session.md) and [Coolify deployment assessment](./celld-coolify.md).
+Status: primary-source feasibility research, 2026-10-27; deployment status updated 2026-10-28; implementation note added 2026-11-01. Basic celld Worker/cell operation on Coolify with RustFS and a normal restart have passed smoke checks. Programmatic Slidev launch, materialization, HMR, and preview supervision are implemented on local Node; Slidev-on-celld, Containers/Sandbox SDK supervision, and the proposed host-network integration have not been tested. Extends the [programmatic-session research](./programmatic-slidev-session.md) and [Coolify deployment assessment](./celld-coolify.md).
 
 ## Answer
 

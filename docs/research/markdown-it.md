@@ -1,10 +1,10 @@
-# Why this project uses markdown-it
+# Markdown parser choice: markdown-exit after a markdown-it investigation
 
 Status: investigated and migrated 2026-10-30. Upstream releases and published package archives were checked against the public npm registry.
 
 ## Migration completed
 
-The structured editor now directly depends on `markdown-exit@1.3.0`, matching the installed Slidev parser. `model.mjs` uses the named `MarkdownExit` constructor; its validation and code-fence normalization rules are unchanged. The package manifest and lockfile replace the direct `markdown-it@14.3.3` dependency with this exact version. Slidev's transitive markdown-it dependencies remain resolved separately.
+The structured editor now directly depends on `markdown-exit@1.3.0`, matching the installed Slidev parser. `model.ts` uses the named `MarkdownExit` constructor; its validation and code-fence normalization rules are unchanged. The package manifest and lockfile replace the direct `markdown-it@14.3.3` dependency with this exact version. Slidev's transitive markdown-it dependencies remain resolved separately.
 
 After the actual dependency update, all **26 structured-editor tests passed**, including the model, authority, component, client, preview, and session/gateway tests. The Worker also bundled successfully for `platform: browser`, `target: es2022`; its bundle includes markdown-exit and no markdown-it. Module resolution confirms that the editor and Slidev share the same installed markdown-exit package.
 
@@ -12,11 +12,11 @@ The remaining sections record the original investigation before migration. Refer
 
 ## Project findings
 
-The structured editor needs Markdown parsing, but its current tests do not demonstrate a requirement for markdown-it v14 specifically. A v14 copy is required by the installed Comark plugin in Slidev's dependency tree. These are separate reasons for the package's presence.
+At the time of the investigation, the structured editor needed Markdown parsing, but its then-current tests did not demonstrate a requirement for markdown-it v14 specifically. A v14 copy is required by the installed Comark plugin in Slidev's dependency tree. These are separate reasons for the package's presence.
 
 ### Direct application use
 
-[`apps/structured-poc/package.json`](../../apps/structured-poc/package.json) pins `markdown-it` to exactly `14.3.3`. [`model.mjs`](../../apps/structured-poc/model.mjs) is the only application source file importing it directly. It calls `parse()`, not `render()`:
+[`apps/structured-poc/package.json`](../../apps/structured-poc/package.json) now pins `markdown-exit`. Before the migration, the validator lived in [`model.ts`](../../apps/structured-poc/model.ts) (then `model.mjs`) and was the only application source file importing `markdown-it` directly. It calls `parse()`, not `render()`:
 
 - `validateMarkdown()` inspects parsed tokens to reject HTML/Vue, images, unsafe links, expressions, and unsupported code fences. Source-line checks separately reject Slidev structure. Parsing distinguishes syntax from literal examples inside code fences and decodes character entities before validation.
 - `normalizedMarkdown()` uses token line ranges to convert code fences to sufficiently long backtick fences before generating Slidev source. This accommodates Slidev's slide splitter.
@@ -29,18 +29,18 @@ The installed manifests and [`pnpm-lock.yaml`](../../pnpm-lock.yaml) establish t
 
 | Consumer | Dependency path | Resolved parser |
 | --- | --- | --- |
-| Structured editor validation/generation | `structured-poc → markdown-it` | `14.3.3` |
+| Structured editor validation/generation (pre-migration) | `structured-poc → markdown-it` | `14.3.3` |
 | Slidev Comark plugin | `@slidev/cli@53.0.0 → @comark/markdown-it@0.3.4 → peer markdown-it ^14.0.0` | `14.3.3` |
 | Slidev syntax-highlighting integration | `@slidev/cli@53.0.0 → @shikijs/markdown-it@4.5.0 → markdown-it ^15.0.2` | `15.0.3` |
 | Slidev Markdown rendering | `@slidev/cli@53.0.0 → markdown-exit ^1.3.0`; also via `unplugin-vue-markdown@32.1.1` | `markdown-exit@1.3.0` |
 
 Both markdown-it majors already appear in committed HEAD `f9b5411`, before the structured editor's package was added. The duplication is therefore upstream dependency composition, not introduced by our direct import. The source PoC has no direct markdown-it dependency.
 
-The structured app's package is currently untracked on the working branch. T3 checkpoint refs `bdbe455` and `cabbe4e` from 2026-10-29 already contain its exact `14.3.3` pin, but provide no explanatory rationale. No project document found explains choosing v14 over v15. Comark explains why v14 must remain in the tree; it does not prove why our independent validator was pinned to that major. The exact pin also prevents an ordinary install from selecting a newer release for the direct dependency.
+The structured app's package was untracked during this investigation. T3 checkpoint refs `bdbe455` and `cabbe4e` from 2026-10-29 already contain its exact `14.3.3` pin, but provide no explanatory rationale. No project document found explains choosing v14 over v15. Comark explains why v14 must remain in the tree; it does not prove why our independent validator was pinned to that major. The exact pin also prevents an ordinary install from selecting a newer release for the direct dependency.
 
 ### Compatibility checks and recommendation
 
-The existing nine tests in [`model.test.mjs`](../../apps/structured-poc/model.test.mjs) passed with each of:
+The existing nine tests in [`model.test.ts`](../../apps/structured-poc/model.test.ts) passed with each of:
 
 1. The current `markdown-it@14.3.3`.
 2. `markdown-it@15.0.3` substituted only for the model's import using a Node module-resolution hook.
@@ -48,9 +48,9 @@ The existing nine tests in [`model.test.mjs`](../../apps/structured-poc/model.te
 
 The cell Worker also bundled successfully for `platform: browser`, `target: es2022` with all three parsers, using esbuild's in-memory `write: false` mode. Resolving Comark's `markdown-it/lib/token.mjs` import against v15 reproduced `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-These checks cover current model fixtures and build compatibility, not full application behavior or dependency re-resolution after changing the manifest. The read-only `pnpm why` command could not open its package-manager store lock in the sandbox; dependency paths above were confirmed from installed package manifests, runtime source, and the lockfile instead.
+These checks covered the then-current model fixtures and build compatibility, not full application behavior or dependency re-resolution after changing the manifest. The read-only `pnpm why` command could not open its package-manager store lock in the sandbox; dependency paths above were confirmed from installed package manifests, runtime source, and the lockfile instead.
 
-Recommendation: consider replacing the validator's direct dependency with the same `markdown-exit` version used by Slidev, then validate the actual updated dependency graph and application. This reduces parser divergence. If retaining markdown-it, the model tests provide no demonstrated reason to stay on v14, but a direct v15 upgrade would still leave Comark's v14 requirement to resolve separately. Do not force all transitive copies to v15: the installed Comark runtime has a verified incompatible import. No dependency change was made during this investigation.
+Recommendation (later adopted): replace the validator's direct dependency with the same `markdown-exit` version used by Slidev, then validate the actual updated dependency graph and application. This reduces parser divergence. If retaining markdown-it, the model tests provide no demonstrated reason to stay on v14, but a direct v15 upgrade would still leave Comark's v14 requirement to resolve separately. Do not force all transitive copies to v15: the installed Comark runtime has a verified incompatible import. No dependency change was made during the original investigation; the migration is recorded above.
 
 ## Upstream version status
 

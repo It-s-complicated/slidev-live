@@ -1,6 +1,6 @@
 # Durable Objects for collaborative presentations
 
-Status: exploratory research and proposed design, updated 2026-10-27. Coolify is the confirmed compute target; the object runtime and storage implementation remain candidates, with no implementation validated. This note supports the [initial project ideas](../initial-ideas.md).
+Status: exploratory research and proposed design, updated 2026-10-27; implementation note added 2026-11-01. Coolify is the confirmed compute target. celld cells are validated for the smoke workload and local PoCs; the production object runtime and storage implementation remain candidates. This note supports the [initial project ideas](../initial-ideas.md).
 
 Hosting clarification, 2026-10-27: compute must run on the user's Coolify server, with S3-compatible storage preferably in Coolify or elsewhere in the homelab. Celld is the deployment candidate for the object layer. Cloudflare's behavior below is the reference contract; see the [celld/Coolify assessment](./celld-coolify.md) for implementation differences and the storage-validation requirement.
 

@@ -1,6 +1,6 @@
 # Technical options
 
-Status: discussion record, updated 2026-10-28. celld on the user's Coolify server, backed by separately hosted RustFS, has passed basic storage/concurrent-write and normal-restart checks. Crash/fresh-volume recovery and hosted WebSockets/Slidev remain unverified. A [local source → cell → programmatic Slidev/HMR baseline](../apps/source-poc/README.md) is now implemented and tested; it is not a hosted runner decision. No application framework, collaboration engine, or application-data sync backend has been selected. The shortlists below are candidates for experiments, not commitments. See the [current handoff](../README.md).
+Status: discussion record, updated 2026-11-01. celld on the user's Coolify server, backed by separately hosted RustFS, has passed basic storage/concurrent-write and normal-restart checks. Crash/fresh-volume recovery and hosted WebSockets/Slidev remain unverified. A [local source → cell → programmatic Slidev/HMR baseline](../apps/source-poc/README.md) and two structured-authoring PoCs ([Nuxt/TanStack DB](../apps/structured-poc/README.md), [SvelteKit remote functions](../apps/sveltekit-poc/README.md)) are implemented and tested locally; they are not hosted runner decisions. No application framework, collaboration engine, or application-data sync backend has been selected. The shortlists below are candidates for experiments, not commitments. See the [current handoff](../README.md).
 
 Read this alongside the [initial ideas](./initial-ideas.md) and [glossary](../GLOSSARY.md). The research notes linked below contain primary sources and integration limitations.
 
@@ -36,7 +36,7 @@ The preview/session interface lets these options share the same source-editing a
 
 CodeMirror and Monaco are editor candidates, separately from the merge algorithm. Verify actual bindings rather than assuming every engine supports both equally.
 
-Provisional experiment focus: compare Loro and CodeMirror OT, retaining Automerge and Yjs in the comparison. Offline/P2P requirements and editor choice could change that focus. See [collaboration research](./research/collaboration-and-sync.md).
+Provisional experiment focus: compare Loro and CodeMirror OT, retaining Automerge and Yjs in the comparison. The structured PoCs instead prototype exclusive per-content leases for concurrent authoring; that is a local experiment, not a final choice. Offline/P2P requirements and editor choice could change that focus. See [collaboration research](./research/collaboration-and-sync.md).
 
 ## Transport, presence, and application data
 
@@ -113,4 +113,4 @@ A Durable Object can coordinate the session and own persisted edits while the Sl
 8. Add the smallest live-data mechanism needed for library and job/session status; evaluate a larger sync backend only against concrete needs.
 9. Test celld Containers or the Sandbox SDK on the actual Coolify host: file updates, programmatic Slidev launch, HTTP/HMR proxying, idle shutdown/recovery, and engine/network/runtime integration.
 
-A diagnostic celld Worker and verification scripts are implemented; the basic deployment and normal-restart results are recorded in the [deployment assessment](./research/celld-coolify.md#celld-readiness-smoke-check). The [local source/preview PoC](../apps/source-poc/README.md) now implements a single-deck editor, version-checked cell saves, atomic materialization, programmatic Slidev/HMR, configuration restarts, and local restart reconstruction. Hosted sessions, collaboration, isolation, and the remaining runtime comparisons above are still proposed work.
+A diagnostic celld Worker and verification scripts are implemented; the basic deployment and normal-restart results are recorded in the [deployment assessment](./research/celld-coolify.md#celld-readiness-smoke-check). The [local source/preview PoC](../apps/source-poc/README.md) implements a single-deck editor, version-checked cell saves, atomic materialization, programmatic Slidev/HMR, configuration restarts, and local restart reconstruction. The [structured Nuxt PoC](../apps/structured-poc/README.md) and [SvelteKit variant](../apps/sveltekit-poc/README.md) implement lease-based two-editor authoring, a content library, deterministic Slidev projection, and live preview updates locally. Hosted sessions, simultaneous text merging (CRDT/OT), isolation, and the remaining runtime comparisons above are still proposed work.

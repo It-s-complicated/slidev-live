@@ -1,6 +1,6 @@
 # Application framework around Slidev
 
-Status: exploratory research and proposed architecture, updated 2026-10-27. No framework has been selected or integration tested. See [initial ideas](../initial-ideas.md), [Durable Objects research](./durable-objects.md), and the [SvelteKit versus TanStack DB comparison](./live-data-comparison.md).
+Status: exploratory research and proposed architecture, updated 2026-10-27; implementation note added 2026-11-01. No framework has been selected. Nuxt and SvelteKit now have local structured-authoring integrations; neither is a production decision. See [initial ideas](../initial-ideas.md), [Durable Objects research](./durable-objects.md), and the [SvelteKit versus TanStack DB comparison](./live-data-comparison.md).
 
 Session clarification: edit mode opens or joins a shared editing session. Its Slidev server can be launched through JavaScript inside a Node runtime. The app framework and the choice of worker thread or separate runner remain independent decisions. See [programmatic session research](./programmatic-slidev-session.md).
 
