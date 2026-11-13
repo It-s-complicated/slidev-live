@@ -153,7 +153,7 @@ Working approach: test one worker per session with a controlled dependency/plugi
 
 The runtime manager should access saved source through a narrow interface rather than exposing application database or provider credentials to project execution. Any shared dependency/image cache should be read-only to sessions; keep mutable build caches separate.
 
-Prototype checks should include two unrelated decks, concurrent source changes, differing dependencies, session shutdown/restart, one session exceeding its budget, and attempted access to another session's source. No execution strategy has been selected or validated yet.
+Prototype checks should include two unrelated decks, concurrent source changes, differing dependencies, session shutdown/restart, one session exceeding its budget, and attempted access to another session's source. The local PoCs validate programmatic launch, materialization, HMR, and preview supervision on one Node process; the hosted isolation checks above and the execution strategy remain open.
 
 ## Collaboration and durable saving
 

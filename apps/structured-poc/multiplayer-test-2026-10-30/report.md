@@ -104,7 +104,7 @@ At the time of the original test, all findings were unfixed; that work documente
 - **ISSUE-002 fixed:** the source API returns the accepted revision used to generate its response. The inspector labels that captured revision and warns when newer accepted content exists; clicking **Inspect generated source** refreshes the capture and clears the warning.
 - Verification: the gateway regression test covers captures before/after a collaborator's write. Two independent browser sessions, using an isolated in-memory authority/gateway and the real Nuxt editor, confirmed the r0 label, stale warning after a remote r1 title save, unchanged read-only captured text, and refreshed r1 text with the warning cleared. The build passed. Before the ISSUE-001 fix below, the full suite was 23 passed / 1 failed. This follow-up did not repeat the real-celld multiplayer suite or preview-restart checks.
 - **ISSUE-001 fixed:** portable component tests now use Vite's Vue plugin and `ssrLoadModule` instead of manually importing Vue-compiled TypeScript as JavaScript. Vite and its Vue plugin are explicit pinned development dependencies, reusing versions already in the toolchain. No esbuild transform or prebuild was added. The structured POC suite passes **24/24**; the repository-wide test command, standalone component test from the repository root, and structured POC build also pass.
-- **ISSUE-003 remains open:** use the [focused fix prompt](./issue-003-fix-prompt.md) for later investigation.
+- **ISSUE-003 fixed:** the preview status race was reproduced and fixed; see the [dated follow-up](./issue-003-follow-up-2026-10-30.md) and the summary below.
 
 ### ISSUE-003 follow-up — 2026-10-30
 

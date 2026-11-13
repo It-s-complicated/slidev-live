@@ -1,6 +1,6 @@
 # Collaborative editing, networking, and live queries
 
-Status: exploratory research, 2026-10-26; CRDT application clarified 2026-10-27. No library or transport has been selected or prototyped. This follows the [initial ideas](../initial-ideas.md), [hosted workspace model](./hosted-slidev-workspace.md), and [programmatic editing sessions](./programmatic-slidev-session.md).
+Status: exploratory research, 2026-10-26; CRDT application clarified 2026-10-27; implementation note added 2026-11-01. No CRDT/OT library or peer transport has been selected or prototyped. The local structured PoCs prototype authority-enforced per-content leases and authenticated SSE instead; simultaneous text merging remains open. This follows the [initial ideas](../initial-ideas.md), [hosted workspace model](./hosted-slidev-workspace.md), and [programmatic editing sessions](./programmatic-slidev-session.md).
 
 See [the options map](../options.md) for all technical candidates discussed, including framework/module, session-runtime, filesystem, and provider choices. The user-supplied [LoFi directory](https://lofi.so/directory?category=Sync+Engine) is a discovery source; the capability claims below use the projects' own documentation. PowerSync was also noted in that directory and is recorded for later evaluation, without a detailed assessment here.
 

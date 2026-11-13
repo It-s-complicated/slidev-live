@@ -1,6 +1,6 @@
 # Hosting collaborative Slidev workspaces
 
-Status: exploratory design and primary-source research, 2026-10-26. No runtime or collaboration integration has been tested. This note follows the clarified direction in the [initial ideas](../initial-ideas.md).
+Status: exploratory design and primary-source research, 2026-10-26; implementation note added 2026-11-01. Local programmatic Slidev materialization, preview, HMR, and two-editor authoring are implemented; the hosted workspace, proxy, and isolation design has not been tested. This note follows the clarified direction in the [initial ideas](../initial-ideas.md).
 
 Session clarification: entering edit mode opens or joins one shared editing session for the presentation. A session can launch Slidev programmatically in a Node runtime; a separate CLI child process is not a product requirement. See [programmatic sessions](./programmatic-slidev-session.md) for the API and current module-state limitations.
 

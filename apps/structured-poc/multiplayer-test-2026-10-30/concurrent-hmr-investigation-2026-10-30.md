@@ -2,6 +2,8 @@
 
 **Confirmed root cause in the current code: Vite's bundled Chokidar drops the trailing file-change notification within a 50 ms throttle window.** Accepted content and generated files remain correct, but Slidev can retain an older parsed document indefinitely. This is separate from ISSUE-003's readiness-response race.
 
+File names in the historical evidence and checksums use the `.mjs` modules from the tested tree; the current runtime uses `.ts` modules with the same implementation. The probe below imports the current `projection.ts`.
+
 This task investigated the problem. **No application fix has been applied.** A minimal watcher configuration was tested only in a disposable copy and passed the checks below.
 
 ## Setup and scope
@@ -40,8 +42,8 @@ Evidence:
 
 ## Why this happens
 
-1. `projection.mjs:writeChanged()` writes a complete temporary file and atomically renames it over `slides.md`. This protects readers from partial source. The session serializes materializations, so these are successive complete documents, not competing writes to the temporary file.
-2. `preview.mjs` relies on Slidev/Vite's filesystem watcher while its server is running. The supervisor sends `materialized`, but the preview process currently uses that notification only when no server exists.
+1. `projection.ts:writeChanged()` writes a complete temporary file and atomically renames it over `slides.md`. This protects readers from partial source. The session serializes materializations, so these are successive complete documents, not competing writes to the temporary file.
+2. `preview.ts` relies on Slidev/Vite's filesystem watcher while its server is running. The supervisor sends `materialized`, but the preview process currently uses that notification only when no server exists.
 3. The installed **Vite 8.3.5** bundles a patched **Chokidar 3.6.0** implementation inside `vite/dist/node/chunks/node.js`. This is the active watcher, not the separately installed Chokidar 5 package. Around lines 12158–12160, `_emit()` drops a change when `_throttle(EV_CHANGE, path, 50)` returns false.
 4. That is a **leading-edge throttle, not trailing-edge debounce**. Its timer clears the throttle entry; it does not emit a final notification for suppressed changes.
 5. If the second complete replacement happens after Slidev reads the first document but before the 50 ms window expires, the second document is never parsed. Another sufficiently later edit or a server restart catches it up.
@@ -72,7 +74,7 @@ The final two strings have equal byte lengths. The 180 ms observation window in 
 
 ## Candidate fix tested only in the disposable app
 
-The smallest tested change is to enable the watcher's built-in stable-write/coalescing behavior in `preview.mjs`, inside Slidev's Vite `server` options:
+The smallest tested change is to enable the watcher's built-in stable-write/coalescing behavior in `preview.ts`, inside Slidev's Vite `server` options:
 
 ```js
 watch: {

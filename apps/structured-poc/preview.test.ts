@@ -20,7 +20,7 @@ interface TestNode { type: string; props: Record<string, unknown>; children: Tes
 const node = (type: string): TestNode => ({ type, props: {}, children: [], parent: null });
 const renderer = Vue.createRenderer<TestNode, TestNode>({
   createElement: node, createComment: node, createText: node,
-  patchProp(el, key, old, value) { el.props[key] = value; },
+  patchProp(el, key, _old, value) { el.props[key] = value; },
   setElementText() {}, setText() {},
   parentNode: el => el.parent,
   nextSibling: el => el.parent?.children[el.parent.children.indexOf(el) + 1] ?? null,

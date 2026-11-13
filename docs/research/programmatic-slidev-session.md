@@ -1,6 +1,6 @@
 # Programmatic Slidev editing sessions
 
-Status: exploratory source inspection, 2026-10-26. No embedding or virtual-filesystem prototype has been run. Inspected Slidev sources report package version 53.0.0; Node references below describe v26.12.1. See [hosted workspaces](./hosted-slidev-workspace.md).
+Status: exploratory source inspection, 2026-10-26; implementation note added 2026-11-01. Programmatic `resolveOptions`/`createServer` launch, materialization, HMR, and restart behavior are implemented and tested locally in the source and structured PoCs. No embedding or virtual-filesystem prototype has been run. Inspected Slidev sources report package version 53.0.0; Node references below describe v26.12.1. See [hosted workspaces](./hosted-slidev-workspace.md).
 
 ## Answer
 

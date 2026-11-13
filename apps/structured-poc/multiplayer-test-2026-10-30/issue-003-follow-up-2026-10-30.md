@@ -1,5 +1,7 @@
 # ISSUE-003 fixed — 2026-10-30
 
+File names below use the `.mjs` names from the tested tree. These modules were renamed to `.ts` in the subsequent TypeScript migration; they are the same implementation.
+
 ## Reproduction and cause
 
 Reproduced **before changing application code**, against the current working tree (including the earlier ISSUE-001/002 fixes), not the original report's source snapshot.

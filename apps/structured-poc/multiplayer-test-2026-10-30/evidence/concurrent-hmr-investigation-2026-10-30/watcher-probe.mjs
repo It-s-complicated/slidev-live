@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createServer } from 'vite';
-import { writeChanged } from '../../../projection.mjs';
+import { writeChanged } from '../../../projection.ts';
 
 async function probe(gap, watch) {
   const root = await mkdtemp(join(tmpdir(), 'structured-hmr-watcher-'));

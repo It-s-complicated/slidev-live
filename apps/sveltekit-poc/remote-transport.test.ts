@@ -6,7 +6,7 @@ import { DraftAuthority, initialState } from '../structured-poc/authority.ts';
 import { createGateway } from '../structured-poc/gateway.ts';
 import { createDraftSession } from '../structured-poc/session.ts';
 import { DraftError } from '../structured-poc/model.ts';
-import type { Editor, LeaseResult, DraftMessage } from '../structured-poc/authoring-types.ts';
+import type { Editor, LeaseResult } from '../structured-poc/authoring-types.ts';
 import { createRemoteTransport } from './remote-transport.ts';
 
 async function listen(server: Server, port = 0) {
