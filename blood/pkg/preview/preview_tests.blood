@@ -1,0 +1,140 @@
+namespace preview
+
+priv service Probe {
+    fn crash();
+    fn delay_reap(delay: bool);
+    fn updates() -> u64;
+    fn running() -> u64;
+}
+
+@derive(Copy)
+priv struct Stats { running: u64 = 0, updates: u64 = 0, crash: bool = false, delayed: bool = false }
+
+priv layer Fake: preview.runner.PreviewHost, Probe {
+    let stats: std.sync.Mutex<Stats> = std.sync.Mutex.new<Stats>(Stats {})
+    fn launch(_id: str, _path: str, _port: u64) -> bool { stats.with { mut x => x.running += 1 }; true }
+    fn poll(_id: str) -> Vec<State> { if (stats.with { mut x => std.mem.replace(mut x.crash, false) }) { [.Error] } else { [.Ready] } }
+    fn materialized(_id: str) -> bool { stats.with { mut x => x.updates += 1 }; true }
+    fn stop(_id: str) { stats.with { mut x => if x.running > 0 { x.running -= 1 } } }
+    fn reaped(_id: str) -> bool { stats.with { mut x => !x.delayed } }
+    fn delay_reap(delay: bool) { stats.with { mut x => x.delayed = delay } }
+    fn crash() { stats.with { mut x => x.crash = true } }
+    fn updates() -> u64 { stats.with { mut x => x.updates } }
+    fn running() -> u64 { stats.with { mut x => x.running } }
+}
+
+priv fn see(mut s: Supervisor, rt: actor.Runtime, name: str) -> Status
+needs { preview.runner.PreviewHost, std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, actor.Events } fails { actor.Error } {
+    let .Some(id) = domain.PresentationId.parse(name) else { fail actor.Error.InvalidId }
+    s.watch(rt, id, rt.view(name)?)
+}
+
+priv bundle Fixture = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, storage.LocalStore.Memory, storage.RemoteStore.Memory, actor.Events.Ignore, Fake }
+
+test "ports stay exclusive until idle teardown, crashes restart with a higher version" {
+    provide { Fixture } {
+        let config = actor.Config { workspace_dir: "/work" }
+        let rt = actor.Runtime.new(config.clone())
+        defer actor.Runtime.abandon(move rt)
+        let s = Supervisor.new(Config { last: 3041, template: "https://{id}-{port}.example/{slide}" }, config)
+        defer s.shutdown()
+        rt.create("one", "One", "new")?
+        rt.create("two", "Two", "new")?
+        let first = see(mut s, rt, "one")?
+        assert first.preview_state == .Starting && first.url == "https://one-3041.example/{slide}"
+        assert see(mut s, rt, "two")?.preview_state == .Error
+        s.tick()
+        assert see(mut s, rt, "one")?.preview_state == .Ready
+        Probe.crash()
+        s.tick()
+        assert see(mut s, rt, "one")?.preview_state == .Error && Probe.running() == 0
+        std.sys.Clock.Test.advance(std.time.seconds(4))
+        assert see(mut s, rt, "one")?.preview_version > first.preview_version
+        std.sys.Clock.Test.advance(std.time.seconds(121))
+        s.tick()
+        assert Probe.running() == 0
+        assert see(mut s, rt, "two")?.preview_state == .Starting
+    }
+}
+
+test "materialization failure gates launch" {
+    provide { Fixture } {
+        std.sys.write_text("/blocked", "file")?
+        let config = actor.Config { workspace_dir: "/blocked" }
+        let rt = actor.Runtime.new(config.clone())
+        defer actor.Runtime.abandon(move rt)
+        let s = Supervisor.new(Config {}, config)
+        defer s.shutdown()
+        rt.create("one", "One", "new")?
+        assert see(mut s, rt, "one")?.preview_state == .Stopped && Probe.running() == 0
+    }
+}
+
+test "hot edits keep Vite, theme changes restart even after the actor forgot its restart revision" {
+    provide { Fixture } {
+        let config = actor.Config { workspace_dir: "/work", idle_ns: 1 }
+        let rt = actor.Runtime.new(config.clone())
+        defer actor.Runtime.abandon(move rt)
+        let s = Supervisor.new(Config {}, config)
+        defer s.shutdown()
+        rt.create("one", "One", "new")?
+        let first = see(mut s, rt, "one")?
+        s.tick()
+        for rev in 1..=2 {
+            let edit: domain.Edit = .SetDeck { title: "Two", theme: if rev == 1 { .Default } else { .Seriph }, default_layout: .Default }
+            let _ = rt.submit("one", domain.Request { session: "a", op_id: "o$rev", op: .Edit { guard: .Revision(rev), edit } }, .None)?
+            let _ = rt.ensure_materialized("one")?
+            if rev == 1 {
+                assert see(mut s, rt, "one")?.preview_version == first.preview_version && Probe.updates() == 1
+            }
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        let _ = rt.replicate_once()
+        let _ = rt.reap_once()
+        assert rt.resident() == 0
+        assert see(mut s, rt, "one")?.preview_version > first.preview_version
+    }
+}
+
+test "parallel decks keep distinct ports and activity extends only its own deadline" {
+    provide { Fixture } {
+        let config = actor.Config { workspace_dir: "/work" }
+        let rt = actor.Runtime.new(config.clone())
+        defer actor.Runtime.abandon(move rt)
+        let s = Supervisor.new(Config { last: 3042 }, config)
+        rt.create("one", "One", "new")?
+        rt.create("two", "Two", "new")?
+        assert see(mut s, rt, "one")?.url == "http://127.0.0.1:3041/{slide}"
+        assert see(mut s, rt, "two")?.url == "http://127.0.0.1:3042/{slide}"
+        assert Probe.running() == 2
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        s.keep_alive("two", std.sys.Clock.now())
+        std.sys.Clock.Test.advance(std.time.seconds(25))
+        s.tick()
+        assert Probe.running() == 1 && s.status("one") is .None
+        assert see(mut s, rt, "one")?.url == "http://127.0.0.1:3041/{slide}"
+        s.shutdown()
+        assert Probe.running() == 0
+    }
+}
+
+test "an expired preview keeps its port until the host reaps the old group" {
+    provide { Fixture } {
+        let config = actor.Config { workspace_dir: "/work" }
+        let rt = actor.Runtime.new(config.clone())
+        defer actor.Runtime.abandon(move rt)
+        let s = Supervisor.new(Config { last: 3041 }, config)
+        defer s.shutdown()
+        rt.create("one", "One", "new")?
+        rt.create("two", "Two", "new")?
+        let first = see(mut s, rt, "one")?
+        Probe.delay_reap(true)
+        std.sys.Clock.Test.advance(std.time.seconds(121))
+        s.tick()
+        let blocked = see(mut s, rt, "two")?
+        Probe.delay_reap(false)
+        assert blocked.preview_state == .Error && Probe.running() == 0
+        s.tick()
+        assert see(mut s, rt, "two")?.url == first.url && Probe.running() == 1
+    }
+}

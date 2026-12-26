@@ -490,17 +490,26 @@ priv fn find_or_seed(mut s: Slot, id: domain.PresentationId, snapshot: domain.Sn
 /// After [[Error.Unavailable]], send the same request again: if the first attempt was stored after
 /// all, its outcome comes back and nothing is applied twice.
 pub fn Runtime.submit(rt: Runtime, id: str, r: domain.Request, token: Option<str>) -> domain.Outcome needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+    rt.submit_in_history(id, r, token, .None)?
+}
+
+/// The HTTP boundary supplies the history observed by the editor. Check it under
+/// the same slot lock as replay and commit, including after a cold activation.
+pub fn Runtime.submit_in_history(rt: Runtime, id: str, r: domain.Request, token: Option<str>, generation: Option<str>) -> domain.Outcome needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
     let e = enter(rt, id)?
     defer put_back(rt, move e)
-    let answer = e.slot.with_mutex { mut s => try submit_in(rt, mut s, e.id, r, token) }
+    let answer = e.slot.with_mutex { mut s => try submit_in(rt, mut s, e.id, r, token, generation) }
     deliver(e)
     let outcome = answer?
     signal_work(rt)
     outcome
 }
 
-priv fn submit_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, r: domain.Request, token: Option<str>) -> domain.Outcome needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+priv fn submit_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, r: domain.Request, token: Option<str>, generation: Option<str>) -> domain.Outcome needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
     let now = wake(rt, mut s, id)?
+    if generation is .Some(g) && g != s.cells[0].origin.generation {
+        fail Error.Rejected(.Invalid { field: "generation", reason: "Presentation history changed" })
+    }
     let commit = match allowed(try s.cells[0].kernel.decide(r, token, now))? {
         .Replay(outcome) => return outcome.clone(),
         .Store(commit) => commit.clone(),
@@ -591,6 +600,21 @@ pub fn Runtime.view(rt: Runtime, id: str) -> View needs { storage.LocalStore, st
 
 priv fn view_in(rt: Runtime, mut s: Slot, id: domain.PresentationId) -> View needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
     let now = wake(rt, mut s, id)?
+    current_view(s, now)
+}
+
+/// Pulls never wake a deck or wait behind a request. A cold deck needs a fresh
+/// connection through the worker lane. A busy one can be retried next turn.
+pub fn Runtime.poll_view(rt: Runtime, id: domain.PresentationId) -> Option<Option<View>> needs { std.sys.Clock } {
+    let e = entry_of(rt, id)
+    defer put_back(rt, move e)
+    e.slot.try_with_mutex { mut s =>
+        if !s.is_hot() || s.cells[0].background { return Option<View>.None }
+        .Some(current_view(s, std.sys.Clock.now()))
+    }
+}
+
+priv fn current_view(s: Slot, now: u64) -> View {
     let leases: Vec<LeaseView> = []
     for l in s.cells[0].kernel.leases.held {
         if l.expires_ns > now {
@@ -634,6 +658,25 @@ pub enum Keep {
     Remote,
 }
 
+/// Both projections correspond to the exact pair required for the decision.
+/// Fetch the immutable foreign object outside the slot lock.
+@derive(std.Json)
+pub struct Comparison {
+    pub expected_local_rev: u64,
+    pub seen: domain.Pointer,
+    pub local_source: str,
+    pub remote_source: str,
+}
+
+pub fn Runtime.inspect(rt: Runtime, id: str) -> Comparison needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+    let .Some(pid) = domain.PresentationId.parse(id) else { fail Error.InvalidId }
+    let local = rt.view(id)?
+    let .Some(seen) = local.status.diverged else { fail Error.NotDiverged { at: .None } }
+    let remote = fetch(pid, seen)?
+    Comparison { expected_local_rev: local.state.rev, seen: seen.clone(),
+        local_source: domain.render(local.state.document), remote_source: domain.render(remote.state.document) }
+}
+
 /// Decides about the foreign history `seen`, which [[Status.diverged]] or [[Event.Diverged]] named,
 /// and returns the revision the presentation goes on with. Nothing else ever does.
 ///
@@ -642,18 +685,20 @@ pub enum Keep {
 /// fails with [[Error.NotDiverged]] and the caller looks again at [[Status.diverged]]. If it is
 /// gone, there is nothing to take over: [[Keep.Remote]] fails the same way, and only
 /// [[Keep.Local]] is left. Until one of them succeeds nothing is uploaded. Both need the remote store.
-pub fn Runtime.reconcile(rt: Runtime, id: str, seen: domain.Pointer, keep: Keep) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+pub fn Runtime.reconcile(rt: Runtime, id: str, expected_local_rev: u64, seen: domain.Pointer, keep: Keep) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
     let e = enter(rt, id)?
     defer put_back(rt, move e)
-    let answer = e.slot.with_mutex { mut s => try reconcile_in(rt, mut s, e.id, seen, keep) }
+    let answer = e.slot.with_mutex { mut s => try reconcile_in(rt, mut s, e.id, expected_local_rev, seen, keep) }
     deliver(e)
     let rev = answer?
     signal_work(rt)
     rev
 }
 
-priv fn reconcile_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, seen: domain.Pointer, keep: Keep) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+priv fn reconcile_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, expected_local_rev: u64, seen: domain.Pointer, keep: Keep) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
     let now = wake(rt, mut s, id)?
+    let actual = s.cells[0].rev()
+    if actual != expected_local_rev { fail Error.Rejected(.RevisionConflict { expected: expected_local_rev, actual }) }
     let mark = s.cells[0].mark.clone()
     if mark.diverged != .Some(seen.clone()) { fail Error.NotDiverged { at: mark.diverged.clone() } }
     if s.remote_running { fail Error.Unavailable { reason: "an upload is just ending" } }
@@ -681,9 +726,10 @@ priv fn check_unmoved(rt: Runtime, mut s: Slot, id: domain.PresentationId, seen:
     let latest = storage.RemoteStore.get_latest(id) catch { e => fail remote_failure(e) }
     let there: Option<domain.Pointer> = if latest is .Some(l) { .Some(l.at.clone()) } else { .None }
     if there == .Some(seen.clone()) || (there is .None && keep is .Local) { return }
-    if there is .Some(_) {
+    if there is .Some(at) {
         let epoch = s.epoch
         if !set_mark(rt, mut s, id, epoch, storage.RemoteMark { diverged: there.clone() }) { fail Error.Unavailable { reason: "the local volume could not record the remote pointer" } }
+        s.emit(.Diverged(at.clone()))
     }
     fail Error.NotDiverged { at: there }
 }

@@ -1,0 +1,14 @@
+Package {
+    name: "server"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    entry: "server.main"
+    deps: [
+        Dep { name: "domain" }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "actor", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
+        Dep { name: "s3", caps: [.Clock, .Fs, .Process, .Stdio] }
+        Dep { name: "preview", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

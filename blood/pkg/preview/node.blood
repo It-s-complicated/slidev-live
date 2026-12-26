@@ -1,0 +1,112 @@
+namespace preview
+
+priv struct Runner { child: std.sys.IoChild, pending: str = "", deadline: u64 = 0, control: str = "" }
+
+@derive(std.Json)
+priv struct Message { type: str }
+
+priv fn read(mut r: Runner) -> Vec<State> {
+    let buf = std.bytes.Bytes.new()
+    match (try r.child.read_stdout_within(mut buf, 0)) {
+        .Err(e) => return if e.kind is .TimedOut { [] } else { [.Error] },
+        .Ok(0) => return [.Error],
+        .Ok(_) => (),
+    }
+    let chunk = buf.to_str() catch { std.Malformed { .. } => return [.Error] }
+    r.pending.push(chunk)
+    if r.pending.len() > 16384 { return [.Error] }
+    let lines = r.pending.split("\n")
+    r.pending = lines.pop() ?? ""
+    let events: Vec<State> = []
+    for line in lines {
+        let msg = std.json.decode<Message>(line) catch { std.json.Bad { .. } => return [.Error] }
+        events.push(match msg.type { "starting" => .Starting, "ready" => .Ready, "port_in_use" => .PortInUse, _ => .Error })
+    }
+    events
+}
+
+// One outstanding notification per child. A full pipe retries on a later
+// supervisor tick, never behind a blocking write.
+priv fn flush(mut r: Runner) -> bool {
+    if r.control.is_empty() { return true }
+    match (try r.child.write_some(r.control)) {
+        .Err(e) => e.kind is .WouldBlock,
+        .Ok(n) => { r.control = r.control[n..].clone(); true }
+    }
+}
+
+priv fn finish(move r: Runner) needs { std.sys.Process } {
+    let Runner { child, .. } = move r
+    child.abort()
+}
+
+priv fn cleanup(move table: std.sync.Mutex<storage.Table<Runner>>) needs { std.sys.Process } {
+    storage.Table.drain(std.sync.Mutex.into_inner(move table)) { move r => finish(move r) }
+}
+
+pub layer Node(script: str, env: Vec<str>): preview.runner.PreviewHost needs { std.sys.Process, std.sys.Clock } {
+    let children: std.sync.Mutex<storage.Table<Runner>> = std.sync.Mutex.new<storage.Table<Runner>>(storage.Table.new())
+    defer cleanup(move children)
+
+    fn launch(id: str, path: str, port: u64) -> bool {
+        let cmd = std.sys.command("node")
+        cmd.env = .Some(env.clone())
+        std.sys.arg(mut cmd, script)
+        std.sys.arg(mut cmd, path)
+        std.sys.arg(mut cmd, "$port")
+        let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+        children.with { mut t =>
+            let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return false }
+            t.put(id, Runner { child: move child })
+            true
+        }
+    }
+    fn poll(id: str) -> Vec<State> {
+        children.with { mut t => match move t.take(id) {
+            .None => [.Error],
+            .Some(r) => {
+                let events: Vec<State> = if flush(mut r) { read(mut r) } else { [.Error] }
+                t.put(id, move r)
+                events
+            }
+        } }
+    }
+    fn materialized(id: str) -> bool {
+        children.with { mut t => match move t.take(id) {
+            .None => false,
+            .Some(r) => {
+                if r.control.is_empty() { r.control = "materialized\n" }
+                t.put(id, move r)
+                true
+            }
+        } }
+    }
+    fn stop(id: str) {
+        children.with { mut t => match move t.take(id) {
+            .None => (),
+            .Some(r) => {
+                if r.deadline == 0 {
+                    r.deadline = std.sys.Clock.now() + 1_500_000_000
+                    let pid = r.child.pid()
+                    if pid != 0 { std.sys.Process.kill(pid.to_u64(), std.os.SIGTERM) ?? () }
+                    r.child.close_stdin()
+                }
+                t.put(id, move r)
+            }
+        } }
+    }
+    fn reaped(id: str) -> bool {
+        children.with { mut t => match move t.take(id) {
+            .None => true,
+            .Some(r) => {
+                if std.sys.Clock.now() >= r.deadline || (r.child.try_wait() ?? .None) is .Some(_) {
+                    finish(move r)
+                    true
+                } else {
+                    t.put(id, move r)
+                    false
+                }
+            }
+        } }
+    }
+}

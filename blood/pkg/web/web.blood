@@ -1,0 +1,258 @@
+namespace web
+
+pub struct Config {
+    pub port: u16,
+    pub addr: u32,
+    pub origin: str,
+    pub proxy: str,
+    pub default_deck: str,
+    pub remote: bool,
+    pub preview: preview.Config,
+    pub actor: actor.Config,
+    pub css: str,
+    pub js: str,
+}
+
+@derive(std.Json, Copy)
+priv struct Health { ok: bool }
+
+priv struct App {
+    sessions: Vec<Session>,
+    pending: Set<str>,
+    statuses: Map<str, preview.Status>,
+}
+
+priv fn preview_status(state: std.sync.Mutex<App>, id: domain.PresentationId, enabled: bool, watch: bool) -> preview.Status {
+    if !enabled { return preview.Status {} }
+    let name = id.text().to_owned()
+    state.with { mut app =>
+        if watch && app.pending.len() < 512 { let _ = app.pending.insert(name.clone()) }
+        app.statuses.get_cloned(name) ?? preview.Status {}
+    }
+}
+
+/// One owner handles file checks, child I/O and lifecycle. The reactor only
+/// posts coalesced interest and reads the last published status.
+priv fn supervise(rt: actor.Runtime, cfg: Config, state: std.sync.Mutex<App>, stop: std.sync.Channel<u8>)
+needs { preview.runner.PreviewHost, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Fs, actor.Events } {
+    let sup = preview.Supervisor.new(cfg.preview.clone(), cfg.actor.clone())
+    defer sup.shutdown()
+    while !(stop.recv_timeout(50_000_000) is .Err(.Closed)) {
+        let pending = state.with { mut app => std.mem.replace(mut app.pending, Set.new<str>()) }
+        sup.tick()
+        for name in pending.items_view() {
+            let .Some(id) = domain.PresentationId.parse(name) else { continue }
+            match (rt.poll_view(id)) {
+                .Some(.Some(v)) => { let _ = sup.watch(rt, id, v) }
+                .Some(.None) => (),
+                .None => { let _ = preview_status(state, id, true, true) }
+            }
+        }
+        let statuses = sup.statuses()
+        state.with { mut app => app.statuses = move statuses }
+    }
+}
+
+priv fn cleanup(move streams: std.sync.Mutex<storage.Table<Stream>>) {
+    storage.Table.drain(std.sync.Mutex.into_inner(move streams)) { move s => close(move s) }
+}
+
+priv fn page(id: str) -> http.Response {
+    let markup = try { html.strict"""
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${id} · Slidev Live</title><link rel="stylesheet" href="/editor.css"></head>
+<body data-deck="${id}"><header>
+  <div class="row"><strong class="brand">Slidev Live</strong><small id="slug">${id}</small>
+    <input id="title" aria-label="Presentation title" maxlength="300"><button id="saveTitle" hidden>Save title</button>
+    <label>Theme <select id="theme"></select></label><label>Default <select id="layout"></select></label>
+    <button id="share" class="primary">Copy link</button></div>
+  <div class="row" id="status">Opening presentation…</div>
+  <div id="compare" class="banner" hidden></div><div id="divergence" class="banner" hidden></div>
+  <div id="message" role="status" hidden></div>
+</header>
+<main>
+  <aside><div class="row"><h2>Slides</h2><button id="add">+ Add</button></div>
+    <div id="slides"></div><div id="slideActions"></div></aside>
+  <section id="workspace">
+    <nav><button data-tab="edit">Edit</button><button data-tab="ai">AI Proposals</button><button data-tab="source">Source</button></nav>
+    <div id="edit">
+      <div class="row"><h2>Content library</h2><select id="kind" aria-label="Entry type"><option>Markdown</option><option>Link card</option><option>Bar chart</option></select><button id="create">+ Create</button></div>
+      <div id="library"></div><div class="row" id="reuse"></div>
+      <div id="entry"></div><h2>On this slide</h2><div id="placements"></div><div id="notes"></div>
+      <details id="recovery"><summary>Retained input</summary><div id="retained"></div></details>
+    </div>
+    <div id="ai" hidden>
+      <h2>Review a proposed change</h2><p>Prepare the accepted deck and its versions. Share the JSON with your model, then paste one proposed edit for review.</p>
+      <button id="prepare">Prepare current context</button>
+      <textarea id="context" aria-label="Pinned context" readonly hidden></textarea>
+      <label>Proposal JSON<textarea id="draft" spellcheck="false"></textarea></label>
+      <button id="propose" class="primary">Submit proposal</button><h2>Pending review</h2><div id="pending"></div>
+    </div>
+    <div id="source" hidden><div class="row"><h2>slides.md</h2><button id="refresh">Refresh</button></div>
+      <pre id="markdown"></pre></div>
+  </section>
+  <section id="preview">
+    <div class="row"><h2>Live preview</h2><a id="open" target="_blank" rel="noopener noreferrer" hidden>Open preview ↗</a></div>
+    <div id="stage"><span id="placeholder">Waiting for Slidev…</span></div>
+    <div class="row"><button id="previous" aria-label="Previous slide">←</button><span id="index"></span><button id="next" aria-label="Next slide">→</button></div>
+    <div id="people"></div>
+  </section>
+</main><script type="module" src="/editor.js"></script></body></html>
+"""? } catch { e => return http.Response.error_json(500, "markup", "$e") }
+    http.Response.text(200, markup.as_str().to_owned()).with_content_type("text/html; charset=utf-8")
+}
+
+priv fn route(rt: actor.Runtime, state: std.sync.Mutex<App>, cfg: Config, req: http.Request) -> http.Outcome
+needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events }
+fails { actor.Error, http.Answered } {
+    if http.unmatched_response(req) is .Some(answer) { return .Reply(answer.clone()) }
+    if req.route_id == 1 { return .Reply(http.Response.json(200, Health { ok: true })) }
+    if !allowed(req, cfg) { return .Reply(http.Response.status(403)) }
+    let identity = if cfg.proxy == "" { "" } else { unique(req, cfg.proxy) }
+    if cfg.proxy != "" && identity == "" { return .Reply(http.Response.status(401)) }
+    let name = req.param(0) ?? ""
+    match req.route_id {
+        2 => {
+            let query = std.text.from_utf8_slice(req.query()) ?? ""
+            let suffix = if query == "" { "" } else { "?$query" }
+            return .Reply(http.Response.empty(302).with_header("Location", "/p/${cfg.default_deck}$suffix"))
+        }
+        3 => {
+            if domain.PresentationId.parse(name) is .None { fail actor.Error.InvalidId }
+            return .Reply(page(name))
+        }
+        4 => return .Reply(http.Response.text(200, cfg.css.clone()).with_content_type("text/css")),
+        5 => return .Reply(http.Response.text(200, cfg.js.clone()).with_content_type("text/javascript")),
+        6 => {
+            let bytes = std.sys.Random.bytes(40) catch { std.os.Errno { .. } => return .Reply(http.Response.status(503)) }
+            return .Reply(state.with { mut app => issue(mut app.sessions, identity, bytes) })
+        }
+        _ => (),
+    }
+    let .Some(user) = (state.with { mut app => authenticate(app.sessions, identity, req.bearer() ?? "") }) else { return .Reply(http.Response.status(401)) }
+    if req.route_id == 7 {
+        let d = req.json<Create>()?
+        rt.create(d.id, d.title, d.op_id)?
+        return .Reply(http.Response.json(201, d.id))
+    }
+    let .Some(id) = domain.PresentationId.parse(name) else { fail actor.Error.InvalidId }
+    match req.route_id {
+        8 => {
+            let v = rt.view(name)?
+            let status = preview_status(state, id, cfg.preview.enabled, true)
+            .Reply(http.Response.json(200, Snapshot { view: v, preview: status, remote_enabled: cfg.remote }))
+        }
+        9 => .Reply(http.Response.text(200, domain.render(rt.view(name)?.state.document))),
+        10 => .Reply(command(rt, name, user, req.json<Command>()?)?),
+        11 => {
+            let _ = rt.view(name)?
+            stream_head(name, user.expires)
+        }
+        12 => .Reply(http.Response.json(200, rt.inspect(name)?)),
+        _ => .Reply(http.Response.status(404)),
+    }
+}
+
+priv layer Requests(rt: actor.Runtime, cfg: Config, state: std.sync.Mutex<App>): http.WorkerHandler
+needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        route(rt, state, cfg, req) catch {
+            http.Answered(answer) => .Reply(answer.clone()),
+            e => failure(e),
+        }
+    }
+}
+
+priv layer Editor(rt: actor.Runtime, cfg: Config, state: std.sync.Mutex<App>): http.Exchange, http.Ticker
+needs { http.WorkerHandler, actor.Subscriptions, std.sys.Clock } {
+    let streams: std.sync.Mutex<storage.Table<Stream>> = std.sync.Mutex.new<storage.Table<Stream>>(storage.Table.new())
+    defer cleanup(move streams)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", 1)?
+        b.add(.Get, "/", 2)?
+        b.add(.Get, "/p/{id}", 3)?
+        b.add(.Get, "/editor.css", 4)?
+        b.add(.Get, "/editor.js", 5)?
+        b.add(.Post, "/api/sessions", 6, http.RoutePolicy { body_plan: .Worker {} })?
+        b.add(.Post, "/api/decks", 7, http.RoutePolicy { body_plan: .Worker {} })?
+        b.add(.Get, "/api/p/{id}/snapshot", 8, http.RoutePolicy { body_plan: .Worker {} })?
+        b.add(.Get, "/api/p/{id}/source", 9, http.RoutePolicy { body_plan: .Worker {} })?
+        b.add(.Post, "/api/p/{id}/commands", 10, http.RoutePolicy { body_plan: .Worker {} })?
+        b.add(.Get, "/api/p/{id}/events", 11, http.RoutePolicy { route_kind: .Sse, body_plan: .Worker {} })?
+        b.add(.Get, "/api/p/{id}/divergence", 12, http.RoutePolicy { body_plan: .Worker {} })?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        http.WorkerHandler.handle(meta, mut req, body)
+    }
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if meta.route_id == 11 && head.status == 200 {
+            streams.with { mut table =>
+                match move subscribe(mut head) {
+                    .Some(s) => table.put("${meta.conn_id.raw()}", move s),
+                    .None => (),
+                }
+            }
+        }
+        head.headers.set("Cache-Control", "no-store") ?? ()
+        head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
+        head.headers.set("Referrer-Policy", "no-referrer") ?? ()
+        head.headers.set("Content-Security-Policy", "default-src 'self'; frame-src http: https:; frame-ancestors 'none'; base-uri 'none'") ?? ()
+    }
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let key = "${meta.conn_id.raw()}"
+        streams.with { mut table =>
+            match move table.take(key) {
+                .None => http.PullStep.Done,
+                .Some(s) => {
+                    let step = send(rt, state, cfg, mut s, mut out)
+                    table.put(key, move s)
+                    step
+                }
+            }
+        }
+    }
+    fn on_close(meta: http.RequestMeta, _why: http.StreamCloseReason) {
+        streams.with { mut table =>
+            match move table.take("${meta.conn_id.raw()}") { .Some(s) => close(move s), .None => () }
+        }
+    }
+    fn on_tick(_ms: u64) -> http.TickAction {
+        .Continue
+    }
+}
+
+pub fn serve(config: Config, rt: actor.Runtime, signals: std.sys.SignalWatcher)
+needs { std.tasks.Tasks, actor.Subscriptions, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Fs, std.sys.Random, actor.Events, preview.runner.PreviewHost, std.sys.Net, std.sys.Poll, std.sys.Signals }
+fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 64 } })?
+    defer pool.release()
+    let state = std.sync.Mutex.new<App>(App { sessions: [], pending: Set.new(), statuses: Map.new() })
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    run(config, rt, signals, state, pool)?
+}
+
+priv fn run(config: Config, rt: actor.Runtime, signals: std.sys.SignalWatcher, state: std.sync.Mutex<App>, pool: http.WorkerPool)
+needs { std.tasks.Tasks, actor.Subscriptions, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Fs, std.sys.Random, actor.Events, preview.runner.PreviewHost, std.sys.Net, std.sys.Poll, std.sys.Signals }
+fails { std.sys.IoError, http.RouteConflict } {
+    let stop = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move stop)
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: config.port, addr: config.addr, tick_ms: .Some(100), drain_ms: 500, max_conns: 512 })?
+    defer handle.release()
+    provide { Requests(rt, config, state), http.SseHub.None, http.PipeLane.None } {
+        scope {
+            let jobs = fork { pool.run() }
+            let previews = fork { supervise(rt, config, state, stop) }
+            defer {
+                stop.close()
+                pool.close()
+                std.tasks.Task.join_ok(move jobs)
+                std.tasks.Task.join_ok(move previews)
+            }
+            provide { Editor(rt, config, state), http.WorkerLane.FromPool(pool) } {
+                server.run_on_signals(signals)?
+            }
+        }
+    }
+}

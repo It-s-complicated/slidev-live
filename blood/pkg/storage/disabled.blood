@@ -1,0 +1,13 @@
+namespace storage
+
+/// Local-only servers can create decks offline. Never mark their snapshots as uploaded.
+pub layer RemoteStore.Disabled: RemoteStore {
+    fn get_latest(_id: domain.PresentationId) -> Option<Latest> fails { RemoteError } { .None }
+    fn get_snapshot(_id: domain.PresentationId, _at: domain.Pointer) -> Option<Vec<u8>> fails { RemoteError } { .None }
+    fn put_latest(_id: domain.PresentationId, _to: domain.Pointer, _expected: Option<str>) -> str fails { RemoteError } {
+        fail RemoteError.Unavailable("local only")
+    }
+    fn put_snapshot(_id: domain.PresentationId, _at: domain.Pointer, _bytes: [u8]) fails { RemoteError } {
+        fail RemoteError.Unavailable("local only")
+    }
+}

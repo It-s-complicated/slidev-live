@@ -4,5 +4,14 @@ Workspace {
         "pkg/domain"
         "pkg/storage"
         "pkg/actor"
+        "pkg/s3"
+        "pkg/preview"
+        "pkg/web"
+        "apps/server"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

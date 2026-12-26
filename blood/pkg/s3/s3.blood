@@ -1,0 +1,66 @@
+namespace s3
+
+@derive(std.Json)
+priv struct Call { op: str, key: str, body: str = "", expected: Option<str> = .None }
+
+@derive(std.Json)
+priv struct Reply { status: str, body: str = "", etag: str = "" }
+
+priv fn unavailable() -> storage.RemoteError { .Unavailable("S3 request failed") }
+priv fn corrupt() -> storage.RemoteError { .Corrupt("invalid S3 object") }
+
+priv fn invoke(helper: str, call: Call) -> Reply needs { std.sys.Process } fails { storage.RemoteError } {
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, helper)
+    std.sys.timeout(mut cmd, 15_000_000_000)
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch { _ => fail unavailable() }
+    if (try child.write_all(std.json.encode(call))) is .Err(_) {
+        child.abort()
+        fail unavailable()
+    }
+    let output = child.close() catch { _ => fail unavailable() }
+    if output.status != .Code(0) { fail unavailable() }
+    let reply = std.json.decode<Reply>(output.stdout) catch { _ => fail unavailable() }
+    match reply.status {
+        "Ok" | "NotFound" => reply,
+        "PreconditionFailed" => fail storage.RemoteError.PreconditionFailed,
+        "Corrupt" => fail corrupt(),
+        _ => fail unavailable(),
+    }
+}
+
+priv fn latest(r: Reply) -> Option<storage.Latest> fails { storage.RemoteError } {
+    if r.status == "NotFound" { return .None }
+    let .Some(at) = storage.parse_latest(std.bytes.of_str(r.body)) else { fail corrupt() }
+    if r.etag.is_empty() { fail corrupt() }
+    .Some(storage.Latest { at, etag: r.etag.clone() })
+}
+
+pub layer Node(helper: str): storage.RemoteStore needs { std.sys.Process } {
+    fn get_latest(id: domain.PresentationId) -> Option<storage.Latest> fails { storage.RemoteError } {
+        latest(invoke(helper, Call { op: "get_latest", key: storage.latest_key(id) })?)?
+    }
+    fn put_latest(id: domain.PresentationId, to: domain.Pointer, expected_etag: Option<str>) -> str fails { storage.RemoteError } {
+        let r = invoke(helper, Call { op: "put_latest", key: storage.latest_key(id), body: storage.encode_latest(to), expected: expected_etag.clone() })?
+        if r.etag.is_empty() { fail unavailable() }
+        r.etag.clone()
+    }
+    fn get_snapshot(id: domain.PresentationId, at: domain.Pointer) -> Option<Vec<u8>> fails { storage.RemoteError } {
+        let r = invoke(helper, Call { op: "get_snapshot", key: storage.snapshot_key(id, at) })?
+        if r.status == "NotFound" { return .None }
+        let bytes = std.bytes.of_str(r.body)
+        let _ = domain.Snapshot.open(bytes, id, at) catch { _ => fail corrupt() }
+        .Some(move bytes)
+    }
+    fn put_snapshot(id: domain.PresentationId, at: domain.Pointer, bytes: [u8]) fails { storage.RemoteError } {
+        let body = std.text.from_utf8_slice(bytes) catch { _ => fail corrupt() }
+        let r = invoke(helper, Call { op: "put_snapshot", key: storage.snapshot_key(id, at), body })?
+        if r.status != "Ok" { fail unavailable() }
+    }
+}
+
+test "missing and malformed latest are different" {
+    assert latest(Reply { status: "NotFound" })? is .None
+    assert (try latest(Reply { status: "Ok", etag: "v", body: "{}" })) is .Err(.Corrupt(_))
+}

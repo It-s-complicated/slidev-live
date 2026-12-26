@@ -1,0 +1,10 @@
+namespace preview.runner
+
+pub shareable service PreviewHost {
+    fn launch(id: str, path: str, port: u64) -> bool;
+    fn poll(id: str) -> Vec<preview.State>;
+    fn materialized(id: str) -> bool;
+    fn stop(id: str);
+    fn reaped(id: str) -> bool;
+}
+

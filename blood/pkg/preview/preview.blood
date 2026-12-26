@@ -1,0 +1,186 @@
+namespace preview
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum State { Stopped, Starting, Ready, Error, PortInUse }
+
+@derive(std.Json, Eq, Show)
+pub struct Status {
+    pub preview_state: State = .Stopped,
+    pub preview_version: u64 = 0,
+    pub url: str = "",
+}
+
+pub struct Config {
+    pub first: u64 = 3041,
+    pub last: u64 = 3050,
+    pub template: str = "http://127.0.0.1:{port}/{slide}",
+    pub enabled: bool = true,
+    pub idle_ns: u64 = 120_000_000_000,
+}
+
+priv struct Child {
+    port: u64,
+    status: Status,
+    epoch: u64 = 0,
+    rev: u64 = 0,
+    last_loaded_source: Option<str> = .None,
+    used: u64 = 0,
+    changed: u64 = 0,
+    retry_after: u64 = 0,
+}
+
+/// Lives outside the actor registry, so eviction cannot erase what Slidev actually loaded.
+pub struct Supervisor {
+    priv config: Config,
+    priv workspace: actor.Config,
+    priv active: Map<str, Child>,
+    priv retiring: Map<str, u64>,
+    priv occupied: Map<u64, u64>,
+    priv serial: u64 = 0,
+}
+
+pub fn Supervisor.new(move config: Config, move workspace: actor.Config) -> Supervisor {
+    Supervisor { config, workspace, active: Map.new(), retiring: Map.new(), occupied: Map.new() }
+}
+
+priv fn allocate(s: Supervisor) -> Option<u64> {
+    let used: Set<u64> = Set.new()
+    s.active.for_each { _, c => let _ = used.insert(c.port) }
+    s.retiring.for_each { _, port => let _ = used.insert(port) }
+    for p in s.config.first..=s.config.last { if !used.contains(p) && !s.occupied.contains(p) { return .Some(p) } }
+    .None
+}
+
+priv fn transition(mut c: Child, state: State, mut serial: u64, now: u64) {
+    if state == .Starting && c.status.preview_state != .Starting {
+        serial += 1
+        c.status.preview_version = serial
+    }
+    c.status.preview_state = state
+    c.changed = now
+}
+
+priv fn retire(mut s: Supervisor, name: str, port: u64) needs { preview.runner.PreviewHost } {
+    preview.runner.PreviewHost.stop(name)
+    if !preview.runner.PreviewHost.reaped(name) { s.retiring.insert(name.clone(), port) }
+}
+
+priv fn launch(mut s: Supervisor, mut c: Child, id: domain.PresentationId, now: u64) needs { preview.runner.PreviewHost } {
+    let name = id.text().to_owned()
+    if s.retiring.contains(name) { return }
+    if c.status.preview_state == .PortInUse {
+        let .Some(port) = allocate(s) else { return }
+        c.port = port
+        c.status.url = s.config.template.replace("{port}", "$port").replace("{id}", name)
+    }
+    let up = preview.runner.PreviewHost.launch(name, s.workspace.slides_path(id), c.port)
+    transition(mut c, if up { .Starting } else { .Error }, mut s.serial, now)
+}
+
+priv fn refresh(mut s: Supervisor, rt: actor.Runtime, mut c: Child, id: domain.PresentationId, v: actor.View, now: u64)
+needs { preview.runner.PreviewHost, std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, actor.Events } {
+    let name = id.text().to_owned()
+    if now < c.retry_after && !v.status.ready { return }
+    let state = c.status.preview_state
+    if s.retiring.contains(name) || state == .PortInUse { return }
+    if state == .Error && now < c.changed + 3_000_000_000 && c.rev == v.state.rev { return }
+    let fresh = state == .Stopped || state == .Error
+    if !fresh && c.epoch == v.epoch && (c.rev == v.state.rev || !v.status.ready) { return }
+    let source = domain.render(v.state.document)
+    let restart = fresh || domain.requires_preview_restart(c.last_loaded_source, source)
+    if restart || v.epoch != c.epoch {
+        // This call emits a notice even on failure. Do not retry in a tight
+        // feedback loop when that same notice wakes the stream.
+        c.retry_after = now + 1_000_000_000
+        let ready = try rt.ensure_materialized(name)
+        let .Ok(.Ready { epoch, rev, .. }) = ready else { return }
+        if epoch != v.epoch || rev != v.state.rev { return }
+    }
+    c.retry_after = 0
+    c.epoch = v.epoch
+    c.rev = v.state.rev
+    if restart {
+        if state != .Stopped { retire(mut s, name, c.port) }
+        c.status.preview_state = .Stopped
+        launch(mut s, mut c, id, now)
+    } else if c.last_loaded_source != .Some(source.clone()) && !preview.runner.PreviewHost.materialized(name) {
+        transition(mut c, .Error, mut s.serial, now)
+    }
+    c.last_loaded_source = .Some(move source)
+}
+
+pub fn Supervisor.watch(mut s: Supervisor, rt: actor.Runtime, id: domain.PresentationId, v: actor.View) -> Status
+needs { preview.runner.PreviewHost, std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, actor.Events } {
+    if !s.config.enabled { return Status {} }
+    let name = id.text().to_owned()
+    let now = std.sys.Clock.now()
+    let c = match move s.active.remove(name) {
+        .Some(old) => move old,
+        .None => {
+            let .Some(port) = allocate(s) else { return Status { preview_state: .Error } }
+            let url = s.config.template.replace("{port}", "$port").replace("{id}", name)
+            Child { port, status: Status { url } }
+        }
+    }
+    c.used = now
+    refresh(mut s, rt, mut c, id, v, now)
+    let status = c.status.clone()
+    s.active.insert(name, move c)
+    status
+}
+
+pub fn Supervisor.tick(mut s: Supervisor) needs { preview.runner.PreviewHost, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for id in std.slice.to_vec(s.retiring.keys_view()) {
+        if preview.runner.PreviewHost.reaped(id) { let _ = s.retiring.remove(id) }
+    }
+    for p in std.slice.to_vec(s.occupied.keys_view()) {
+        if (s.occupied.get_cloned(p) ?? 0) <= now { let _ = s.occupied.remove(p) }
+    }
+    let ids = std.slice.to_vec(s.active.keys_view())
+    for name in ids {
+        let .Some(c) = s.active.remove(name) else { continue }
+        if now >= c.used + s.config.idle_ns { retire(mut s, name, c.port); continue }
+        if c.status.preview_state == .PortInUse || (c.status.preview_state == .Stopped && c.last_loaded_source is .Some(_)) {
+            if domain.PresentationId.parse(name) is .Some(id) { launch(mut s, mut c, id, now) }
+        } else if c.status.preview_state != .Error && c.status.preview_state != .Stopped {
+            for state in preview.runner.PreviewHost.poll(name) { transition(mut c, state, mut s.serial, now) }
+            if c.status.preview_state == .Starting && now > c.changed + 45_000_000_000 {
+                transition(mut c, .Error, mut s.serial, now)
+            }
+            if c.status.preview_state == .PortInUse {
+                s.occupied.insert(c.port, now + 15_000_000_000)
+                retire(mut s, name, c.port)
+            } else if c.status.preview_state == .Error { retire(mut s, name, c.port) }
+        }
+        s.active.insert(name.clone(), move c)
+    }
+}
+
+pub fn Supervisor.shutdown(move s: Supervisor) needs { preview.runner.PreviewHost, std.sys.Clock } {
+    // Give every process the same grace period, even at full capacity.
+    for name in std.slice.to_vec(s.active.keys_view()) {
+        if s.active.remove(name) is .Some(c) { retire(mut s, name, c.port) }
+    }
+    for name in s.retiring.keys_view() { while !preview.runner.PreviewHost.reaped(name) { std.sys.Clock.sleep(std.time.millis(10)) } }
+}
+
+/// A connected, writable SSE stream also counts as preview activity on a quiet deck.
+pub fn Supervisor.keep_alive(mut s: Supervisor, name: str, now: u64) {
+    if s.active.remove(name) is .Some(c) {
+        c.used = now
+        s.active.insert(name.clone(), move c)
+    }
+}
+
+pub fn Supervisor.status(s: Supervisor, name: str) -> Option<Status> {
+    if !s.config.enabled { return .Some(Status {}) }
+    if s.active.get_view(name) is .Some(c) { return .Some(c.status.clone()) }
+    .None
+}
+
+pub fn Supervisor.statuses(s: Supervisor) -> Map<str, Status> {
+    let result: Map<str, Status> = Map.new()
+    s.active.for_each { name, c => result.insert(name.clone(), c.status.clone()) }
+    result
+}

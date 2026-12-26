@@ -1,0 +1,135 @@
+namespace web
+
+@derive(std.Json)
+priv struct Snapshot { view: actor.View, preview: preview.Status, remote_enabled: bool }
+
+priv struct Stream {
+    inbox: actor.Subscription,
+    id: domain.PresentationId,
+    expires: u64,
+    epoch: u64 = 0,
+    seq: u64 = 0,
+    last: preview.Status = preview.Status {},
+    sent: u64 = 0,
+    refresh: bool = true,
+    retry: u64 = 0,
+    frame: std.bytes.Bytes,
+    offset: u64 = 0,
+}
+
+priv fn close(move stream: Stream) {
+    let Stream { inbox, .. } = move stream
+    inbox.close()
+}
+
+// Carry only the subscription parameters to on_send. A dropped worker outcome
+// owns no subscription, and the reactor subscribes before taking its first view.
+priv fn stream_head(name: str, expires: u64) -> http.Outcome {
+    let head = http.ResponseHead.sse()
+    head.headers.set("X-Accel-Buffering", "no") ?? ()
+    head.headers.set("X-Live-Deck", name) ?? ()
+    head.headers.set("X-Live-Expiry", "$expires") ?? ()
+    .Pull { head: move head }
+}
+
+priv fn subscribe(mut head: http.ResponseHead) -> Option<Stream> needs { actor.Subscriptions } {
+    let name = head.headers.get("X-Live-Deck") ?? ""
+    let expires = std.num.parse_u64(head.headers.get("X-Live-Expiry") ?? "") ?? 0
+    head.headers.remove("X-Live-Deck")
+    head.headers.remove("X-Live-Expiry")
+    let .Some(id) = domain.PresentationId.parse(name) else { return .None }
+    .Some(Stream { inbox: actor.Subscriptions.subscribe(id), id, expires, frame: std.bytes.Bytes.new() })
+}
+
+// Transport boundaries are bytes, not UTF-8 or SSE boundaries. Never poll a
+// newer notice until the last byte of this event has been handed to HTTP.
+priv fn chunk(mut s: Stream, mut out: std.bytes.Bytes) -> http.PullStep {
+    let end = std.num.min(s.offset + 32768, s.frame.len())
+    out.push_bytes(s.frame.view_of()[s.offset..end])
+    s.offset = end
+    if end < s.frame.len() { return .More }
+    s.frame.clear()
+    s.offset = 0
+    .Wait
+}
+
+priv fn send(rt: actor.Runtime, state: std.sync.Mutex<App>, cfg: Config, mut s: Stream, mut out: std.bytes.Bytes) -> http.PullStep
+needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= s.expires { return .Done }
+    if !s.frame.is_empty() { return chunk(mut s, mut out) }
+    for _ in 0..65 {
+        match (s.inbox.next(0)) {
+            .Err(.Quiet) => break,
+            .Err(.Disconnected) => return .Done,
+            .Ok(n) => if n.event is .Lagged || n.epoch != s.epoch || n.seq > s.seq { s.refresh = true },
+        }
+    }
+    let keep = now >= s.sent + 10_000_000_000
+    let retry = now >= s.retry && (s.last.preview_state == .Error || s.last.preview_state == .Stopped)
+    if retry { s.retry = now + 1_000_000_000 }
+    let status = preview_status(state, s.id, cfg.preview.enabled, s.refresh || keep || retry)
+    if s.refresh || status != s.last {
+        match move rt.poll_view(s.id) {
+            .None => return .Wait,
+            .Some(.None) => return .Done,
+            .Some(.Some(v)) => {
+                s.refresh = false
+                s.epoch = v.epoch
+                s.seq = v.seq
+                s.last = status.clone()
+                let frame = Snapshot { view: move v, preview: status, remote_enabled: cfg.remote }
+                http.sse_event(mut s.frame, "snapshot", "${s.epoch}-${s.seq}", std.json.encode(frame))
+                s.sent = now
+                return chunk(mut s, mut out)
+            }
+        }
+    }
+    if keep {
+        http.sse_keepalive(mut out)
+        s.sent = now
+    }
+    .Wait
+}
+
+test "near-limit valid state streams one complete event across bounded pulls" {
+    provide { actor.Events.Hub(4) } {
+        let .Some(id) = domain.PresentationId.parse("large") else { fail std.NotFound {} }
+        let doc = domain.starter_document("Large")
+        let long = ""
+        for _ in 0..75 { long.push("x") }
+        let quoted = ""
+        for _ in 0..19900 { quoted.push("\"") }
+        doc.entries = [domain.Entry { id: long.clone(), body: .Markdown("é") }]
+        for i in 0..10 { doc.entries.push(domain.Entry { id: "entry$i", body: .Markdown(quoted.clone()) }) }
+        doc.slides = []
+        for i in 0..10 {
+            let slide = domain.Slide { id: "slide$i", layout: .None, notes: "", placements: [] }
+            for j in 0..200 { slide.placements.push(domain.Placement { id: "$long$i-$j", entry_id: long.clone(), slot: .Default }) }
+            doc.slides.push(move slide)
+        }
+        let state = domain.State.create(move doc)?
+        for i in 1..=6 {
+            let draft = domain.Draft { id: "p$i", author: "Ada", note: "", base_rev: 1, guard: .Version(1),
+                edit: .UpdateEntry { id: "entry1", body: .Markdown(quoted.clone()) } }
+            state.proposals.push(domain.Proposal.new(i, "op$i", draft))
+        }
+        state.rev = 7
+        state.next_proposal = 7
+        state.validate()?
+        let data = std.json.encode(state)
+        assert data.len() > 990000 && data.len() <= domain.MAX_STATE
+        let stream = Stream { inbox: actor.Subscriptions.subscribe(id), id, expires: 1, frame: std.bytes.Bytes.new() }
+        defer close(move stream)
+        http.sse_event(mut stream.frame, "snapshot", "1-7", data)
+        let received = std.bytes.Bytes.new()
+        loop {
+            let out = std.bytes.Bytes.new()
+            let step = chunk(mut stream, mut out)
+            assert out.len() > 0 && out.len() <= 32768
+            received.push_bytes(out.view_of())
+            if step is .Wait { break }
+        }
+        assert received.to_str()? == "event: snapshot\nid: 1-7\ndata: $data\n\n"
+    }
+}

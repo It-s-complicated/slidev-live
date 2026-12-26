@@ -647,7 +647,7 @@ test "an approval does not outlive the history it was given in" {
         work(rt)
         let late = approve(rt, "late")?
         let .Some(seen) = rt.view("deck")?.status.diverged else { fail std.NotFound {} }
-        assert rt.reconcile("deck", seen, .Remote)? == 2
+        assert rt.reconcile("deck", 2, seen, .Remote)? == 2
         check_late_approval(rt, late, "# Theirs")?
     }
 }
@@ -736,9 +736,9 @@ test "deciding for this volume replaces the remote pointer, once" {
         defer actor.Runtime.shutdown(move rt)
         let seen = diverge(rt)?
         let wrong = domain.Pointer { rev: 9, ..seen.clone() }
-        assert (try rt.reconcile("deck", wrong, .Local)) is .Err(.NotDiverged { at: .Some(_) })
-        assert rt.reconcile("deck", seen, .Local)? == 1
-        assert (try rt.reconcile("deck", seen, .Local)) is .Err(.NotDiverged { at: .None })
+        assert (try rt.reconcile("deck", 1, wrong, .Local)) is .Err(.NotDiverged { at: .Some(_) })
+        assert rt.reconcile("deck", 1, seen, .Local)? == 1
+        assert (try rt.reconcile("deck", 1, seen, .Local)) is .Err(.NotDiverged { at: .None })
         // A third history that got in between is not covered by the decision.
         upload_theirs("Third")?
         pass(3)
@@ -746,7 +746,7 @@ test "deciding for this volume replaces the remote pointer, once" {
         let .Some(third) = rt.view("deck")?.status.diverged else { fail std.NotFound {} }
         assert third != seen
         let _ = actor.EventLog.take("deck")
-        assert rt.reconcile("deck", third, .Local)? == 1
+        assert rt.reconcile("deck", 1, third, .Local)? == 1
         pass(3)
         work(rt)
         assert rt.view("deck")?.status.remote_synced_rev == 1 && marks()? == (1, 1)
@@ -769,14 +769,14 @@ test "deciding for the remote history keeps a copy of this volume's" {
         let before = rt.view("deck")?
         // Without the copy, nothing changes.
         storage.RemoteControl.fault(.PutSnapshot, 1, .Lost)
-        assert (try rt.reconcile("deck", seen, .Remote)) is .Err(.Unavailable { .. })
+        assert (try rt.reconcile("deck", 2, seen, .Remote)) is .Err(.Unavailable { .. })
         assert rt.view("deck")?.state == before.state
         // A replacement that fails is all or nothing.
         storage.LocalControl.fail_next(.Lost)
-        assert (try rt.reconcile("deck", seen, .Remote)) is .Err(.Unavailable { .. })
+        assert (try rt.reconcile("deck", 2, seen, .Remote)) is .Err(.Unavailable { .. })
         assert rt.view("deck")?.state == before.state && rt.resident() == 1
         storage.LocalControl.fail_next(.Stored)
-        assert rt.reconcile("deck", seen, .Remote)? == 1
+        assert rt.reconcile("deck", 2, seen, .Remote)? == 1
         let after = rt.view("deck")?
         assert after.state.document.deck.title == "Theirs" && after.generation == seen.generation && after.epoch > before.epoch
         assert after.status.diverged is .None && after.status.remote_synced_rev == 1 && rt.resident() == 1
@@ -823,7 +823,7 @@ test "a replacement that failed is not taken for done because both branches look
         let remote = domain.Snapshot.open(bytes, deck()?, seen)?
         assert remote.origin == before.origin && remote.state == before.state && remote.ledger != before.ledger && seen != here()?
         storage.LocalControl.fail_next(.Lost)
-        assert (try rt.reconcile("deck", seen, .Remote)) is .Err(.Unavailable { .. })
+        assert (try rt.reconcile("deck", 2, seen, .Remote)) is .Err(.Unavailable { .. })
         // Nothing changed, on disk or in memory: it is still undecided, and this is still our request.
         assert storage.LocalStore.open(deck()?)? == .Some(before.clone()) && before.remote.diverged == .Some(seen.clone())
         let status = rt.view("deck")?.status
@@ -831,7 +831,7 @@ test "a replacement that failed is not taken for done because both branches look
         assert rt.submit("deck", mine, .None)?.rev == 2 && (try rt.submit("deck", theirs, .None)) is .Err(.Rejected { .. })
         // One that landed and only seemed to fail is done, with their ledger.
         storage.LocalControl.fail_next(.Stored)
-        assert rt.reconcile("deck", seen, .Remote)? == 2
+        assert rt.reconcile("deck", 2, seen, .Remote)? == 2
         assert storage.LocalStore.open(deck()?)? == .Some(storage.Loaded.of(remote, storage.RemoteMark.synced(seen)))
         assert rt.view("deck")?.status.diverged is .None && rt.view("deck")?.status.remote_synced_rev == 2
         assert rt.submit("deck", theirs, .None)?.rev == 2 && (try rt.submit("deck", mine, .None)) is .Err(.Rejected { .. })
@@ -844,9 +844,11 @@ test "a decision about a pointer that has moved on is refused, and names the new
         defer actor.Runtime.shutdown(move rt)
         let seen = diverge(rt)?
         upload_theirs("Third")?
-        let .Err(.NotDiverged { at: .Some(third) }) = (try rt.reconcile("deck", seen, .Remote)) else { fail std.NotFound {} }
+        let .Err(.NotDiverged { at: .Some(third) }) = (try rt.reconcile("deck", 1, seen, .Remote)) else { fail std.NotFound {} }
         assert third != seen && rt.view("deck")?.status.diverged == .Some(third.clone())
-        assert rt.reconcile("deck", third, .Remote)? == 1
+        assert actor.EventLog.take("deck").contains(.Diverged(third.clone()))
+        assert rt.inspect("deck")?.remote_source.contains("Third")
+        assert rt.reconcile("deck", 1, third, .Remote)? == 1
         assert rt.view("deck")?.state.document.deck.title == "Third"
     }
 }
@@ -859,7 +861,7 @@ test "a foreign pointer that is gone leaves uploads stopped until this volume's 
         let _ = rt.submit("deck", retitle("op1", 1, "Newer"), .None)?
         storage.RemoteControl.erase(storage.latest_key(deck()?))
         let before = rt.view("deck")?
-        for _ in 0..2 { assert (try rt.reconcile("deck", seen, .Remote)) == .Err(.NotDiverged { at: .None }) }
+        for _ in 0..2 { assert (try rt.reconcile("deck", 2, seen, .Remote)) == .Err(.NotDiverged { at: .None }) }
         // Nobody chose anything, here or on the volume, and nothing is uploaded meanwhile.
         assert rt.view("deck")? == before && before.status.diverged == .Some(seen.clone())
         assert storage.LocalStore.open(deck()?)? is .Some(l) && l.remote.diverged == .Some(seen.clone())
@@ -867,7 +869,7 @@ test "a foreign pointer that is gone leaves uploads stopped until this volume's 
         pass(61)
         work(rt)
         assert storage.RemoteControl.counts() == calls && remote_rev()? == 0
-        assert rt.reconcile("deck", seen, .Local)? == 2
+        assert rt.reconcile("deck", 2, seen, .Local)? == 2
         pass(3)
         work(rt)
         let after = rt.view("deck")?.status
@@ -882,17 +884,17 @@ test "deciding for this volume is refused as well if the pointer has moved on" {
         let seen = diverge(rt)?
         // Whether it moved cannot be known without an answer.
         storage.RemoteControl.set_outage(true)
-        assert (try rt.reconcile("deck", seen, .Local)) is .Err(.Unavailable { .. })
+        assert (try rt.reconcile("deck", 1, seen, .Local)) is .Err(.Unavailable { .. })
         storage.RemoteControl.set_outage(false)
         assert rt.view("deck")?.status.diverged == .Some(seen.clone())
         upload_theirs("Third")?
-        let .Err(.NotDiverged { at: .Some(third) }) = (try rt.reconcile("deck", seen, .Local)) else { fail std.NotFound {} }
+        let .Err(.NotDiverged { at: .Some(third) }) = (try rt.reconcile("deck", 1, seen, .Local)) else { fail std.NotFound {} }
         assert third != seen && rt.view("deck")?.status.diverged == .Some(third.clone())
         pass(61)
         work(rt)
         // Theirs is still what the remote store names.
         assert storage.RemoteStore.get_latest(deck()?)? is .Some(l) && l.at == third
-        assert rt.reconcile("deck", third, .Local)? == 1
+        assert rt.reconcile("deck", 1, third, .Local)? == 1
         pass(3)
         work(rt)
         assert rt.view("deck")?.status.remote_synced_rev == 1
@@ -1668,5 +1670,24 @@ test "a subscriber that never returns holds up neither edits nor reads" {
         assert created && accepted == 399 && seen == 400 && arrived == 1
         // The waiting events were bounded: 256 of them gave way to one marker.
         assert Gate.arrived() < 200
+    }
+}
+
+test "inspection binds both choices to the observed local revision and remote snapshot" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        let seen = diverge(rt)?
+        let pair = rt.inspect("deck")?
+        assert pair.seen == seen && pair.expected_local_rev == 1
+        assert pair.local_source != pair.remote_source && pair.remote_source.contains("Theirs")
+        let _ = rt.submit("deck", retitle("rename", 1, "Newer"), .None)?
+        for keep in [actor.Keep.Local, actor.Keep.Remote] {
+            assert (try rt.reconcile("deck", pair.expected_local_rev, seen, keep)) is .Err(.Rejected(.RevisionConflict { .. }))
+        }
+        let history = rt.view("deck")?.generation
+        assert rt.reconcile("deck", 2, seen, .Remote)? == 1
+        assert (try rt.submit_in_history("deck", retitle("old", 1, "Oops"), .None, .Some(history))) is .Err(.Rejected(.Invalid { .. }))
+        assert rt.view("deck")?.state.document.deck.title == "Theirs"
     }
 }

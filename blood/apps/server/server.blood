@@ -1,0 +1,105 @@
+namespace server
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn run(cfg: web.Config, signals: std.sys.SignalWatcher) -> u8
+needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
+    storage.LocalStore, storage.RemoteStore, actor.Events, actor.Subscriptions, preview.runner.PreviewHost } {
+    let rt = actor.Runtime.new(cfg.actor.clone())
+    defer actor.Runtime.shutdown(move rt)
+    let damaged = rt.resume() catch { e => { std.sys.Stdio.eprintln("Resume failed $e"); return 1 } }
+    for id in damaged { std.sys.Stdio.eprintln("Could not resume ${id.text()}") }
+    scope {
+        let files = fork { rt.run_materializer() }
+        let uploads = fork { rt.run_replicator() }
+        let reaper = fork { rt.run_reaper() }
+        let result: u8 = try {
+            web.serve(cfg, rt, signals)?
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("HTTP server failed $kind"); 1 },
+            _ => { std.sys.Stdio.eprintln("Invalid HTTP routes"); 1 },
+        }
+        rt.stop()
+        std.tasks.Task.join_ok(move files)
+        std.tasks.Task.join_ok(move uploads)
+        std.tasks.Task.join_ok(move reaper)
+        result
+    }
+}
+
+priv fn invalid() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Check --listen 127.0.0.1:3040, --data-dir, --workspace-dir, --preview-port-start/end, --preview-url-template, --slidev-runner, --s3-helper, --default-deck, --trust-proxy-header and --public-origin")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let opts: Map<str, str> = Map.new()
+        let names: Vec<str> = ["listen", "data-dir", "workspace-dir", "preview-port-start", "preview-port-end", "preview-url-template", "slidev-runner", "s3-helper", "trust-proxy-header", "default-deck", "public-origin"]
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--no-preview" { opts.insert("slidev-runner", "off"); i += 1; continue }
+            if !args[i].starts_with("--") || i + 1 >= args.len() { return invalid() }
+            let key = args[i][2..].clone()
+            if !names.contains(key) { return invalid() }
+            opts.insert(key, args[i + 1].clone())
+            i += 2
+        }
+        let data = std.sys.Fs.resolve(opts.get_cloned("data-dir") ?? "target/authority") catch { std.sys.IoError { .. } => return invalid() }
+        let disposable = !opts.contains("workspace-dir")
+        let path = if disposable {
+            let nonce = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return invalid() }
+            let leaf = "slidev-live-"
+            std.enc.push_hex_in(mut leaf, nonce, 16, .Lower)
+            std.path.join(std.sys.temp_dir(), leaf)
+        } else { opts.get_cloned("workspace-dir") ?? "" }
+        let workspace = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return invalid() }
+        if data == "/" || workspace == "/" || data == workspace || data.starts_with("$workspace/") || workspace.starts_with("$data/") { return invalid() }
+        if disposable { std.sys.Fs.create_dir_mode(workspace, 448) catch { std.sys.IoError { .. } => return invalid() } }
+        defer { if disposable { std.sys.Fs.remove_tree(workspace) ?? () } }
+        let runner = opts.get_cloned("slidev-runner") ?? "scripts/slidev-runner.mjs"
+        let helper = opts.get_cloned("s3-helper") ?? "scripts/s3-helper.mjs"
+        let proxy = opts.get_cloned("trust-proxy-header") ?? ""
+        let origin = opts.get_cloned("public-origin") ?? env("PUBLIC_ORIGIN")
+        let deck = opts.get_cloned("default-deck") ?? "welcome"
+        let listen = (opts.get_cloned("listen") ?? "127.0.0.1:3040").split(":")
+        if listen.len() != 2 || domain.PresentationId.parse(deck) is .None { return invalid() }
+        let addr: u32 = match listen[0] {
+            "127.0.0.1" | "localhost" => 2130706433,
+            "0.0.0.0" if proxy != "" => 0,
+            _ => return invalid(),
+        }
+        if (opts.contains("trust-proxy-header") && proxy == "") || (opts.contains("public-origin") && origin == "") || !web.valid_proxy(proxy, origin) { return invalid() }
+        let port = std.num.parse_u64(listen[1]) ?? 0
+        let first = std.num.parse_u64(opts.get_cloned("preview-port-start") ?? "3041") ?? 0
+        let last = std.num.parse_u64(opts.get_cloned("preview-port-end") ?? "3050") ?? 0
+        if port < 1 || port > 65535 || first < 1 || first > last || last > 65535 || (first <= port && port <= last) { return invalid() }
+        let template = opts.get_cloned("preview-url-template") ?? std.sys.Env.var("PREVIEW_URL_TEMPLATE") ?? "http://127.0.0.1:{port}/{slide}"
+        if !(template.starts_with("http://") || template.starts_with("https://")) || !template.contains("{slide}") { return invalid() }
+        let remote = env("S3_ENDPOINT") != ""
+        if remote {
+            for name in ["CELLD_BUCKET", "AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"] {
+                if env(name) == "" { std.sys.Stdio.eprintln("Missing $name"); return 2 }
+            }
+        }
+        let cfg = web.Config {
+            port: port.to_u16(), addr, proxy, origin, default_deck: deck, remote,
+            preview: preview.Config { first, last, template, enabled: runner != "off" },
+            actor: actor.Config { workspace_dir: workspace.clone() },
+            css: std.sys.Fs.read_text("pkg/web/editor.css") catch { std.sys.IoError { .. } | std.Malformed { .. } => return invalid() },
+            js: std.sys.Fs.read_text("pkg/web/editor.js") catch { std.sys.IoError { .. } | std.Malformed { .. } => return invalid() },
+        }
+        let child_env: Vec<str> = ["PATH=${env("PATH")}", "TMPDIR=${env("TMPDIR")}"]
+        let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return 1 }
+        defer { signals.close() ?? () }
+        provide { storage.LocalStore.Sqlite(data), actor.Events.Hub(64), preview.Node(runner, child_env) } {
+            if remote {
+                provide { s3.Node(helper) } { run(cfg, signals) }
+            } else {
+                provide { storage.RemoteStore.Disabled } { run(cfg, signals) }
+            }
+        }
+    }
+}

@@ -1,0 +1,150 @@
+namespace web
+
+@derive(std.Json)
+priv struct Session { id: str, owner: str, token: str, expires: u64 }
+
+@derive(std.Json)
+priv struct Create { id: str, title: str, op_id: str }
+
+@derive(std.Json)
+priv enum Command {
+    @std.Json(rename_all: "kebab-case") Acquire { target: domain.Target },
+    Renew { target: domain.Target, token: str },
+    Release { target: domain.Target, token: str },
+    Presence { slide: Option<str> },
+    Reconcile { expected_local_rev: u64, seen: domain.Pointer, keep: actor.Keep },
+    Submit { generation: str, op_id: str, op: domain.Op, token: Option<str> },
+}
+
+priv fn command(rt: actor.Runtime, name: str, user: Session, cmd: Command) -> http.Response
+needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events } fails { actor.Error } {
+    match cmd {
+        .Acquire(target) => http.Response.json(200, rt.acquire(name, target, user.id, user.owner)?),
+        .Renew { target, token } => http.Response.json(200, rt.renew(name, target, user.id, token)?),
+        .Release { target, token } => {
+            rt.release(name, target, user.id, token)?
+            http.Response.no_content()
+        }
+        .Presence(slide) => {
+            rt.touch(name, user.id, user.owner, slide)?
+            http.Response.no_content()
+        }
+        .Reconcile { expected_local_rev, seen, keep } => http.Response.json(200, rt.reconcile(name, expected_local_rev, seen, keep)?),
+        .Submit { generation, op_id, op, token } => {
+            let trusted: domain.Op = match op {
+                .Propose { generation, draft } => .Propose { generation, draft: domain.Draft { author: user.owner.clone(), ..draft.clone() } },
+                _ => op.clone(),
+            }
+            let request = domain.Request { session: user.id.clone(), op_id: op_id.clone(), op: trusted }
+            http.Response.json(200, rt.submit_in_history(name, request, token, .Some(generation.clone()))?)
+        }
+    }
+}
+
+priv fn issue(mut sessions: Vec<Session>, identity: str, bytes: [u8]) -> http.Response needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    sessions.retain { s => s.expires > now }
+    if sessions.len() >= 4096 { return http.Response.status(503) }
+    let id: str = "s"
+    let token: str = ""
+    std.enc.push_hex_in(mut id, bytes, 8, .Lower)
+    std.enc.push_hex_in(mut token, bytes[8..40], 32, .Lower)
+    let owner = if identity == "" { "Editor ${id[1..6]}" } else { identity.clone() }
+    let s = Session { id, owner, token, expires: now + 28_800_000_000_000 }
+    sessions.push(s.clone())
+    http.Response.json(201, s)
+}
+
+priv fn authenticate(sessions: Vec<Session>, identity: str, token: str) -> Option<Session> needs { std.sys.Clock } {
+    for s in sessions {
+        if token == s.token && (identity == "" || identity == s.owner) && s.expires > std.sys.Clock.now() { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn unique(req: http.Request, key: str) -> str {
+    let span = req.head.headers
+    let start = span.off.to_u64()
+    let raw = std.text.from_utf8_slice(req.rx.view_of()[start..start + span.len.to_u64()]) ?? ""
+    let header = "${std.text.ascii_lower_str(key)}:"
+    let n: u64 = 0
+    for line in raw.split("\r\n") { if std.text.ascii_lower_str(line).starts_with(header) { n += 1 } }
+    if n == 1 { req.header(key) ?? "" } else { "" }
+}
+
+priv fn allowed(req: http.Request, cfg: Config) -> bool {
+    let host = unique(req, "Host")
+    let origin = if cfg.proxy == "" { "http://$host" } else { cfg.origin.clone() }
+    if cfg.proxy == "" {
+        let suffix = if cfg.port == 80 { "" } else { ":${cfg.port}" }
+        if host != "127.0.0.1$suffix" && host != "localhost$suffix" { return false }
+    } else if host == "" || (origin != "https://$host" && origin != "http://$host") { return false }
+    req.method() != .Post || unique(req, "Origin") == origin
+}
+
+priv fn failure(e: actor.Error) -> http.Outcome {
+    let code: u16 = match e {
+        .NotFound => 404,
+        .InvalidId => 400,
+        .Damaged(_) | .Unavailable(_) | .Overloaded => 503,
+        _ => 409,
+    }
+    .Reply(http.Response.error_json(code, "authority", "$e"))
+}
+
+test "sessions require their own secret, proxy identity and an unexpired clock" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test } {
+        let sessions: Vec<Session> = []
+        let _ = issue(mut sessions, "Ada", std.sys.Random.bytes(40)?)
+        let s = sessions[0]
+        assert authenticate(sessions, "Ada", s.id) is .None
+        assert authenticate(sessions, "Eve", s.token) is .None
+        assert authenticate(sessions, "Ada", s.token) is .Some(_)
+        std.sys.Clock.Test.advance(std.time.seconds(28801))
+        assert authenticate(sessions, "Ada", s.token) is .None
+    }
+}
+
+/// Only canonical browser origins can equal both Host and Origin on a POST.
+pub fn valid_proxy(header: str, origin: str) -> bool {
+    if header != "" {
+        if (try http.validate_header_name(header)) is .Err(_) { return false }
+        match std.text.ascii_lower_str(header) {
+            "host" | "origin" | "cookie" | "authorization" | "referer" | "user-agent" | "accept" | "content-type" |
+            "content-length" | "connection" | "transfer-encoding" | "accept-language" | "accept-encoding" => return false,
+            _ => (),
+        }
+    }
+    if origin == "" { return header == "" }
+    let .Ok(url) = (try http.parse_url(origin)) else { return false }
+    if http.origin(url) != origin || url.host.len() > 253 { return false }
+    if url.host.starts_with("[") {
+        if !url.host.ends_with("]") { return false }
+        let .Ok(ip) = (try std.sys.Ipv6Addr.parse(url.host[1..url.host.len() - 1])) else { return false }
+        return "[${ip.text()}]" == url.host
+    }
+    let numeric = true
+    for label in url.host.split(".") {
+        if label == "" || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if c < '0' || c > '9' { numeric = false }
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+        }
+    }
+    if numeric {
+        let .Ok(ip) = (try std.sys.Ipv4Addr.parse(url.host)) else { return false }
+        return ip.text() == url.host
+    }
+    true
+}
+
+test "proxy headers and origins are canonical and cannot select ordinary request headers" {
+    assert valid_proxy("", "") && valid_proxy("X-User", "https://editor.example:8443")
+    for h in ["bad name", "bad:", "HoSt", "Origin", "Cookie", "Authorization", "Referer", "User-Agent", "Accept", "Content-Type"] {
+        assert !valid_proxy(h, "https://editor.example")
+    }
+    for o in ["", "http://", "ftp://example", "https://x/", "https://x?q", "https://x#f", "https://u@x", "https://x:0", "http://x:99999", "http://-x", "http://x..y", "https://[abc]", "https://999.1.1.1"] {
+        assert !valid_proxy("X-User", o)
+    }
+}
