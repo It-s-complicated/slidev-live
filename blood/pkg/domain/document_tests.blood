@@ -1,0 +1,344 @@
+namespace domain.document_tests
+
+priv fn placed(id: str, entry: str, slot: domain.Slot) -> domain.Placement {
+    domain.Placement { id: id.clone(), entry_id: entry.clone(), slot }
+}
+
+/// The same deck as `initialDocument()` in `apps/structured-poc/catalogue.ts`, with characters that need escaping.
+priv fn review() -> domain.Document {
+    let bars: Vec<domain.Bar> = [domain.Bar { label: "Product A", value: 42.0 }, domain.Bar { label: "Product B", value: 27.0 }]
+    domain.Document {
+        deck: domain.Deck { title: "Q3 - \"results\"", theme: .Default, default_layout: .Default },
+        entries: [
+            domain.Entry { id: "entry-intro", body: .Markdown("# Quarterly review\n\nResults and next steps.") },
+            domain.Entry { id: "entry-summary", body: .Markdown("# Revenue\n\nProduct A leads.") },
+            domain.Entry { id: "entry-report", body: .LinkCard { title: "Full report", href: "https://example.com/report", description: "" } },
+            domain.Entry { id: "entry-chart", body: .BarChart { title: "Revenue by product", items: bars } },
+        ],
+        slides: [
+            domain.Slide { id: "slide-intro", layout: .None, notes: "Introduce the review.", placements: [placed("p1", "entry-intro", .Default)] },
+            domain.Slide { id: "slide-results", layout: .Some(.TwoCols), notes: "a <b> & c", placements: [
+                placed("p2", "entry-summary", .Default),
+                placed("p3", "entry-report", .Default),
+                placed("p4", "entry-chart", .Right),
+            ] },
+            domain.Slide { id: "slide-detail", layout: .None, notes: "", placements: [placed("p5", "entry-chart", .Default)] },
+        ],
+    }
+}
+
+/// Printed by `generate()` in `apps/structured-poc/model.ts` for the same deck.
+const POC_OUTPUT: str = r#"---
+theme: default
+title: "Q3 \u002d \"results\""
+layout: default
+background: none
+---
+
+# Quarterly review
+
+Results and next steps.
+
+<!--
+Introduce the review.
+-->
+
+---
+layout: two-cols
+background: none
+---
+
+# Revenue
+
+Product A leads.
+
+<LinkCard v-bind="{&quot;title&quot;:&quot;Full report&quot;,&quot;href&quot;:&quot;https://example.com/report&quot;,&quot;description&quot;:&quot;&quot;}" />
+
+::right::
+
+<BarChart v-bind="{&quot;title&quot;:&quot;Revenue by product&quot;,&quot;items&quot;:[{&quot;label&quot;:&quot;Product A&quot;,&quot;value&quot;:42},{&quot;label&quot;:&quot;Product B&quot;,&quot;value&quot;:27}]}" />
+
+<!--
+a &lt;b&gt; &amp; c
+-->
+
+---
+layout: default
+background: none
+---
+
+<BarChart v-bind="{&quot;title&quot;:&quot;Revenue by product&quot;,&quot;items&quot;:[{&quot;label&quot;:&quot;Product A&quot;,&quot;value&quot;:42},{&quot;label&quot;:&quot;Product B&quot;,&quot;value&quot;:27}]}" />
+"#
+
+test "render matches the Node proof of concept byte for byte" {
+    assert domain.render(review()) == POC_OUTPUT
+}
+
+test "render ignores versions and is stable across an encode round trip" {
+    let state = domain.State.create(review())?
+    let again = std.json.decode<domain.State>(std.json.encode(state))?
+    assert again == state
+    assert domain.render(again.document) == domain.render(review())
+}
+
+test "only fields Slidev reads at startup need a preview restart" {
+    let d = review()
+    let before = domain.render(d)
+    assert domain.preview_impact(.Some(before.clone()), before) is .Unchanged
+    assert domain.preview_impact(.None, before) is .Restart
+    let retitled = d.clone()
+    retitled.deck.title = "Q4"
+    assert domain.preview_impact(.Some(before.clone()), domain.render(retitled)) is .HotReload
+    let relaid = d.clone()
+    relaid.slides[0].layout = .Some(.Cover)
+    assert domain.preview_impact(.Some(before.clone()), domain.render(relaid)) is .HotReload
+    let themed = d.clone()
+    themed.deck.theme = .Seriph
+    assert domain.requires_preview_restart(.Some(before.clone()), domain.render(themed))
+    let math = d.clone()
+    math.entries[0].body = .Markdown("costs $5 to $6")
+    let with_math = domain.render(math)
+    assert domain.requires_preview_restart(.Some(before.clone()), with_math)
+    assert domain.preview_impact(.Some(with_math), before) is .HotReload
+}
+
+test "nested header fields are compared with their indented lines" {
+    let a = "---\ntheme: default\nfonts:\n  sans: Inter\ntitle: x\n---\n\n# Hi\n"
+    let b = "---\ntheme: default\nfonts:\n  sans: Roboto\ntitle: x\n---\n\n# Hi\n"
+    let c = "---\ntheme: default\nfonts:\n  sans: Inter\ntitle: y\n---\n\ntheme: seriph\n"
+    assert domain.requires_preview_restart(.Some(a.clone()), b)
+    assert domain.preview_impact(.Some(a.clone()), c) is .HotReload
+}
+
+priv fn accepts(text: str) -> bool {
+    match (try domain.check_markdown(text, "text")) { .Ok(_) => true, .Err(_) => false }
+}
+
+test "ordinary Markdown is accepted" {
+    let good: Vec<str> = [
+        "# Title\n\n- one\n- two\n\n> quote",
+        "R&D, 3 < 4, a&b=c and [docs](https://example.com/a?b=1&c=2)",
+        "[docs][1]\n\n[1]: https://example.com \"Title\"",
+        "```html\n<script>{{ literal }}</script>\n---\n```\n\nafter",
+        "````md\n```js\nx\n```\n````",
+        "| a | b |\n|---|---|\n| 1 | 2 |",
+        "- a\n  - b\n    - c\n\n1. one\n2. two\n\n* * *\n\n> - quoted item",
+        "costs $5 to $6\n\n$$$$\na + b\n$$$$\n\n```js\nf({})\n```",
+    ]
+    for g in good { std.test.assert_eq(g, accepts(g), true) }
+}
+
+test "code in backticks may hold braces, tags and entities" {
+    let good: Vec<str> = [
+        "use `{}` or `{{ name }}`", "``a ` {b}``", "- item with `{ a: 1 }`\n  and `<div>`", "> `&#123;`",
+        "# `f({})`", "`arr[0]: {}`", "\\\\`{x}`", "one ` alone", "`a | b`", "`{a}` then `{b}`", "&copy; &lt;b&gt;",
+    ]
+    for g in good { std.test.assert_eq(g, accepts(g), true) }
+    // A backslash inside code is text, so this span ends early.
+    assert !accepts("a `\\` {}`")
+}
+
+test "backticks that some parser pairs differently do not hide anything" {
+    let bad: Vec<str> = [
+        // An opener on an earlier line shifts every pair after it.
+        "a ` b\n`{{ x }}`", "a ` b\n*\nc ` {{ x }} `", "a ` b\n2. c ` {{ x }} `", "``a `{x}`",
+        // Escaped backticks are text.
+        "\\`{{ x }}\\`", "\\`{{ x }}`",
+        // Cells are split before code is found.
+        "| ` | {{ x }} | ` |\n|---|---|---|",
+        // Dollars are math first, on this line or an earlier one, inline or as a block.
+        "$$a`$$ {{ x }} `", "a $$\nb`$$ {{ x }} `", "$$$$\n```\n$$$$\n{{ x }}\n```", "$$$$ a $$$$ b\n```\n$$$$\n{{ x }}\n```", "> $$$$\n> ` $$$$ {{ x }} `",
+        // Indented code is not interpolation-safe the way inline code is.
+        "    `{{ x }}`", "-     `{{ x }}`", "\t`{{ x }}`",
+        // Link titles, and definitions whose label or title holds a backtick.
+        "[x](https://e.com \"`\") {{ x }} `", "[x](https://e.com/(a) \"`\") {{ x }} `",
+        "[a`]: javascript:x '`'", "[a\n`b]: javascript:x '`'", "`\\[b]: javascript:x`",
+        // A bare URL takes the backtick along, and a run without a partner undoes earlier pairs.
+        "https://e.com`<b>b {{ x }}y`", "[`{{ x }}` ``", "[a `{{ x }}`\nb ` c",
+        // Slidev takes comments for presenter notes, wherever they are.
+        "`<!--`",
+    ]
+    for b in bad { std.test.assert_eq(b, accepts(b), false) }
+}
+
+test "one dollar sign or a bar does not make inline code any less literal" {
+    let good: Vec<str> = [
+        "Costs $$5; use `{}`", "Use `{}`; costs $$5 to $$6", "Costs $$5\nand `{{ x }}`\n\n$$6 `{}`", "`a$$b` and `{}`", "\\$$5 `{}` \\$$6",
+        "`A | {b}`", "a `{b} | <c>` d", "`{a}` or `b | c`\nand so on", "- `A | {b}`\n- `C | {d}`",
+        "| `{a}` | b |\n|---|---|\n| 1 | `{c}` |", "`a | b`\n\n| c |\n|---|",
+    ]
+    for g in good { std.test.assert_eq(g, accepts(g), true) }
+    let bad: Vec<str> = [
+        // What stands between two dollar signs is math, and what follows is read differently.
+        "$$5 `{x}` $$", "$$5 `a$$ {x}`", "$$a `{x}`\nb$$", "$$5 to $$6 `{x}`",
+        // The head of a table, one of its rows, and the same in a quote.
+        "`A | {b}`\n---|---", "a | `b | {c}`\n|:-:|:-:|:-:|", "a | b\n-|-\n`A | {b}`", "> `A | {b}`\n> -|-", "> a | b\n-|-\n> `A | {b}`",
+        "`a | b` `{x}`\n-|-",
+    ]
+    for b in bad { std.test.assert_eq(b, accepts(b), false) }
+}
+
+test "a paragraph goes on behind a quote mark that is indented like code" {
+    assert !accepts("a ` b\n    > \n`c {{ x }}`")
+}
+
+test "white space that only JavaScript trims hides no directive" {
+    let spaces: Vec<str> = [
+        "\u{a0}", "\u{1680}", "\u{2000}", "\u{2005}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}", "\u{feff}", " \u{a0}\t\u{feff} ",
+    ]
+    for space in spaces {
+        for directive in ["<<< @/secret.ts", "---", "+++", "::right::", "```js\nx\n```", "~~~\nx\n~~~", "src: x"] {
+            for text in ["${space}${directive}", "a\n\n${space}${directive}", "> ${space}${directive}"] { std.test.assert_eq(text, accepts(text), false) }
+        }
+        std.test.assert_eq(space, accepts("layout${space}: cover"), false)
+        std.test.assert_eq(space, accepts("```\n${space}<<< @/secret.ts\n```"), false)
+        // Slidev drops it at the start of a slide, and then the list and the formula begin there.
+        std.test.assert_eq(space, accepts("${space}* <<< @/secret.ts"), false)
+        std.test.assert_eq(space, accepts("${space}$$$$\nx"), false)
+        // It ends a formula, but not a code block.
+        std.test.assert_eq(space, accepts("$$$$\nx\n$$$$${space}"), true)
+        std.test.assert_eq(space, accepts("```\nx\n```${space}"), false)
+        std.test.assert_eq(space, accepts("a${space}b"), true)
+    }
+    // These are no white space to JavaScript.
+    assert accepts("\u{200b}<<< x") && accepts("\u{85}--- x")
+}
+
+test "a math block has to end in the entry it starts in" {
+    let good: Vec<str> = ["$$$$\na\n$$$$", "$$$$ a $$$$", "a\n$$$$ b\nc $$$$\n\nd", "> $$$$ a $$$$", "- $$$$ a $$$$", "a $$$$ b"]
+    for g in good { std.test.assert_eq(g, accepts(g), true) }
+    let bad: Vec<str> = [
+        "$$$$", "$$$$\na", "a\n\n$$$$ b", "$$$$ a $$$$ b", "$$$$\na\n$$$$\n$$$$", "$$$$$$\na",
+        // The block ends with the quote or the list, and the last line opens another.
+        "> $$$$\n> a\n\n$$$$", "- a\n\n  $$$$\nb\n$$$$",
+        // The first line becomes the head of a table instead.
+        "$$$$ a | b\n-|-\n$$$$",
+    ]
+    for b in bad { std.test.assert_eq(b, accepts(b), false) }
+}
+
+/// The Slidev source of a slide that shows just `text`.
+priv fn rendered(text: str) -> str fails { domain.Reject, std.NotFound } {
+    let d = domain.starter_document("Deck")
+    d.entries[0].body = .Markdown(text.clone())
+    domain.check_document(d)?
+    let source = domain.render(d)
+    source[source.find("---\n\n")? + 5..].clone()
+}
+
+test "every code block is rendered with backticks that nothing in it can close" {
+    assert rendered("~~~\n<b>\n~~~")? == "```\n<b>\n```\n"
+    assert rendered("a\n~~~~ js \n~~~\n---\n{{ x }}\n~~~~~ \nb")? == "a\n```js\n~~~\n---\n{{ x }}\n```\nb\n"
+    // The same text as in `model.test.ts` of the proof of concept.
+    assert rendered("~~~~text\n---\n::right::\n```not-a-closing-fence\n~~~~")? == "````text\n---\n::right::\n```not-a-closing-fence\n````\n"
+    assert rendered("~~~\n\u{a0}`````\n~~~")? == "``````\n\u{a0}`````\n``````\n"
+    assert rendered("~~~\n~~~\n\n~~~css\n\n~~~")? == "```\n```\n\n```css\n\n```\n"
+    assert rendered("`````md\n```js\n```\n`````")? == "````md\n```js\n```\n````\n"
+    for bad in ["~~~\na", "~~~\na\n~~", "~~~\na\n```", "```\na\n~~~", "~~~ {x}\n~~~", "~~~\n  ~~~\n~~~", "~~~\n~~~ a\n~~~", "- ~~~\n  a\n  ~~~", "$$$$\n~~~\n$$$$\n~~~"] {
+        std.test.assert_eq(bad, accepts(bad), false)
+    }
+}
+
+test "anything Slidev could execute, import or split on is refused" {
+    let bad: Vec<str> = [
+        "<script>alert(1)</script>", "a <b>c</b>", "{{ constructor }}", "text {.class}", "<!-- note -->",
+        "---\nsrc: /etc/passwd\n---", "a\n---\nb", "::right::", "<<< @/secret.ts", "```js\n<<< @/secret.ts\n```",
+        "```js {monaco-run}\nx\n```", "```mermaid\ngraph\n```", "```js\nunclosed", "- ```js\n  x\n  ```",
+        "src : ./x.md", "layout: cover", "---not-a-rule",
+        // Closed for CommonMark, still open for Slidev.
+        "```\n  ```\n<img src=x>\n```",
+        "![x](https://example.com/a.png)", "[x](javascript:alert(1))", "[x](/local)", "[x](\nhttps://example.com)",
+        "[x]: javascript:alert(1)", "[x]:\njavascript:alert(1)", "[x](https://user:pw@example.com)", "[x](<javascript:alert(1)>)",
+        "[x](java&#x73;cript:evil)", "&#123;&#123; x }}", "&lbrace;x", "bell\u{7}",
+    ]
+    for b in bad { std.test.assert_eq(b, accepts(b), false) }
+}
+
+test "a directive is refused behind any nesting of lists and quotes" {
+    let prefixes: Vec<str> = ["", " ", "   ", "> ", ">", ">> ", "- ", "* ", "+ ", "1. ", "12) ", "- - ", "> - ", "- > ", "1. > * ", "-\t", "> \t", "      "]
+    let directives: Vec<str> = ["<<< @/secret.ts", "<<<@/x", "---", "::right::", "```js", "~~~", "src: x", "theme : y", "<div>", "{{ x }}", "<!-- x -->"]
+    for p in prefixes { for d in directives { std.test.assert_eq("${p}${d}", accepts("${p}${d}"), false) } }
+}
+
+priv fn repeated(text: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(text) }
+    out
+}
+
+/// A document with one large entry, placed `count` times across full slides.
+priv fn reused(bytes: u64, count: u64) -> domain.Document {
+    let d = domain.starter_document("Deck")
+    d.entries = [domain.Entry { id: "e", body: .Markdown(repeated("x", bytes)) }]
+    d.slides = []
+    for i in 0..count {
+        if i % domain.MAX_PLACEMENTS == 0 { d.slides.push(domain.Slide { id: "s${i}", layout: .None, notes: "", placements: [] }) }
+        d.slides[d.slides.len() - 1].placements.push(placed("p${i}", "e", .Default))
+    }
+    d
+}
+
+test "reuse is bounded by what it renders to, before anything is rendered" {
+    domain.check_document(reused(1_000, domain.MAX_TOTAL_PLACEMENTS))?
+    assert (try domain.check_document(reused(10, domain.MAX_TOTAL_PLACEMENTS + 1))) is .Err(.Limit { what: "placements", .. })
+    // 100 copies of 20,000 bytes fit in 2 MiB, 110 do not.
+    domain.check_document(reused(domain.MAX_TEXT, 100))?
+    assert (try domain.check_document(reused(domain.MAX_TEXT, 110))) is .Err(.Limit { what: "slides.md", .. })
+}
+
+test "the size that is checked is the size that is rendered" {
+    for d in [review(), domain.starter_document("x"), reused(500, 300)] {
+        let n = domain.render(d).len()
+        let size = domain.rendered_size(d)
+        assert size >= n && size <= n + 2
+    }
+}
+
+priv fn pid(text: str) -> domain.PresentationId fails { std.NotFound } {
+    match domain.PresentationId.parse(text) { .Some(id) => id, .None => fail std.NotFound {} }
+}
+
+test "presentation IDs are safe file names, URL segments and object keys" {
+    for id in ["a", "q3-review", "2026"] { assert domain.PresentationId.parse(id) is .Some(_) }
+    for id in ["", "-a", "a-", "A", "a.b", "a/b", "..", "a b", "é", "a\n", "constructor"] { assert domain.PresentationId.parse(id) is .None }
+    let label = "a"
+    while label.len() < domain.MAX_PRESENTATION_ID { label.push("a") }
+    assert domain.PresentationId.parse(label) is .Some(_)
+    label.push("a")
+    assert domain.PresentationId.parse(label) is .None
+    assert domain.is_item_id("Slide_1-a") && !domain.is_item_id("_x") && !domain.is_item_id("a&b")
+    // Names every JavaScript object has already.
+    for id in ["constructor", "prototype", "__proto__"] { assert !domain.is_item_id(id) }
+    assert domain.share_path(pid("q3-review")?, .Some("intro")) == "/p/q3-review?slide=intro"
+    assert domain.share_path(pid("q3-review")?, .None) == "/p/q3-review"
+}
+
+priv fn origin(generation: str) -> domain.Origin { domain.Origin { generation: generation.clone(), op_id: "create", title: "Deck" } }
+
+priv fn opens(text: str, name: str, at: domain.Pointer) -> bool fails { std.NotFound } {
+    let id = pid(name)?
+    match (try domain.Snapshot.open(text, id, at)) { .Ok(_) => true, .Err(_) => false }
+}
+
+test "a snapshot survives a round trip and refuses damage and mistaken identity" {
+    let k = domain.Kernel.load("g1", domain.State.create(review())?, domain.Ledger.new())
+    let snapshot = k.snapshot(pid("deck")?, origin("g1"))
+    let sealed = snapshot.seal()
+    assert sealed == snapshot.seal() && sealed.at.rev == 1 && sealed.at.generation == "g1"
+    assert domain.Snapshot.open(sealed.text, pid("deck")?, sealed.at)? == snapshot
+    let damaged: Vec<str> = [sealed.text[0..sealed.text.len() - 1].clone(), sealed.text.replace("Revenue", "revenue"), "", "{}"]
+    for d in damaged { assert !opens(d, "deck", sealed.at)? }
+    assert !opens(sealed.text, "other", sealed.at)?
+    assert !opens(sealed.text, "deck", domain.Pointer { rev: 2, ..sealed.at.clone() })?
+    assert !opens(sealed.text, "deck", domain.Pointer { generation: "g2", ..sealed.at.clone() })?
+    // The same content in another history has another name.
+    assert k.snapshot(pid("deck")?, origin("g2")).seal().at.checksum != sealed.at.checksum
+    // Whole, and named after its bytes, but not what sealing it would write.
+    for other in ["${sealed.text} ", sealed.text.replace("{\"format\":", "{\"more\":1,\"format\":")] {
+        assert other != sealed.text
+        let sum = "${std.hash.xxh64(std.bytes.of_str(other), 0)}"
+        assert !opens(other, "deck", domain.Pointer { checksum: sum, ..sealed.at.clone() })?
+    }
+    let long = repeated("x", domain.MAX_SNAPSHOT + 1)
+    assert (try domain.Snapshot.open(long, pid("deck")?, sealed.at)) is .Err(domain.BadSnapshot("the snapshot is too long"))
+}

@@ -1,0 +1,13 @@
+/// Live presentations: one single-writer actor each, with local acknowledgement, `slides.md`
+/// materialization, background replication, hibernation and cold starts.
+Package {
+    name: "actor"
+    src: "."
+    caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "domain" }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Stdio] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,159 @@
+namespace domain
+
+@derive(std.Json, Eq, Hash, Show, Copy)
+pub enum Theme {
+    @std.Json(rename_all: "kebab-case") Default,
+    Seriph,
+}
+
+@derive(std.Json, Eq, Hash, Show, Copy)
+pub enum Layout {
+    @std.Json(rename_all: "kebab-case") Default,
+    Cover,
+    TwoCols,
+}
+
+@derive(std.Json, Eq, Hash, Show, Copy)
+pub enum Slot {
+    @std.Json(rename_all: "kebab-case") Default,
+    Right,
+}
+
+pub fn Theme.name(t: Theme) -> str { match t { .Default => "default", .Seriph => "seriph" } }
+
+pub fn Layout.name(l: Layout) -> str {
+    match l { .Default => "default", .Cover => "cover", .TwoCols => "two-cols" }
+}
+
+pub fn Slot.name(s: Slot) -> str { match s { .Default => "default", .Right => "right" } }
+
+/// Whether `layout` renders `slot`.
+pub fn Layout.has_slot(layout: Layout, slot: Slot) -> bool {
+    match slot { .Default => true, .Right => layout is .TwoCols }
+}
+
+/// Deck-wide settings. `version` is the revision that last changed them.
+@derive(std.Json, Eq, Show)
+pub struct Deck {
+    pub title: str,
+    pub theme: Theme,
+    pub default_layout: Layout,
+    pub version: u64 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Bar {
+    pub label: str,
+    pub value: f64,
+}
+
+/// What an entry holds. An entry never changes its kind.
+@derive(std.Json, Eq, Show)
+pub enum Body {
+    @std.Json(rename_all: "kebab-case") Markdown { text: str },
+    LinkCard { title: str, href: str, description: str },
+    BarChart { title: str, items: Vec<Bar> },
+}
+
+/// Reusable content, placed on slides by ID.
+@derive(std.Json, Eq, Show)
+pub struct Entry {
+    pub id: str,
+    pub body: Body,
+    pub version: u64 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Placement {
+    pub id: str,
+    pub entry_id: str,
+    pub slot: Slot,
+}
+
+/// One slide. Its notes have their own version, so arranging a slide does not get in the way of
+/// somebody writing its presenter notes, and the other way round.
+@derive(std.Json, Eq, Show)
+pub struct Slide {
+    pub id: str,
+    pub layout: Option<Layout>,
+    pub notes: str,
+    pub placements: Vec<Placement>,
+    /// The revision that last changed the layout or the placements.
+    pub version: u64 = 0,
+    /// The revision that last changed the notes.
+    pub notes_version: u64 = 0,
+}
+
+/// The collaborative working draft. A version is the revision that last changed that item, so a
+/// deleted and recreated ID can never repeat an old version.
+@derive(std.Json, Eq, Show)
+pub struct Document {
+    pub deck: Deck,
+    pub entries: Vec<Entry>,
+    pub slides: Vec<Slide>,
+}
+
+/// What a lease or a version guard covers: text that one person types into at a time.
+@derive(std.Json, Eq, Hash, Show)
+pub enum Target {
+    @std.Json(rename_all: "kebab-case") Entry { id: str },
+    /// The presenter notes of slide `id`.
+    Notes { id: str },
+}
+
+/// A target's stable spelling, such as `entry:intro`.
+pub fn Target.key(t: Target) -> str {
+    match t { .Entry(id) => "entry:${id}", .Notes(id) => "notes:${id}" }
+}
+
+pub fn Document.entry_index(d: Document, id: str) -> Option<u64> {
+    for i in 0..d.entries.len() { if d.entries[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Document.slide_index(d: Document, id: str) -> Option<u64> {
+    for i in 0..d.slides.len() { if d.slides[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Slide and position of a placement.
+pub fn Document.placement_index(d: Document, id: str) -> Option<(u64, u64)> {
+    for i in 0..d.slides.len() {
+        for j in 0..d.slides[i].placements.len() {
+            if d.slides[i].placements[j].id == id { return .Some((i, j)) }
+        }
+    }
+    .None
+}
+
+/// The current version of `t`, or `.None` once it no longer exists.
+pub fn Document.version_of(d: Document, t: Target) -> Option<u64> {
+    match t {
+        .Entry(id) => if d.entry_index(id) is .Some(i) { .Some(d.entries[i].version) } else { .None },
+        .Notes(id) => if d.slide_index(id) is .Some(i) { .Some(d.slides[i].notes_version) } else { .None },
+    }
+}
+
+/// The layout a slide renders with.
+pub fn Document.layout_of(d: Document, s: Slide) -> Layout { s.layout ?? d.deck.default_layout }
+
+/// How many placements show entry `id`.
+pub fn Document.placement_count(d: Document, id: str) -> u64 {
+    let n: u64 = 0
+    for s in d.slides { for p in s.placements { if p.entry_id == id { n += 1 } } }
+    n
+}
+
+/// A new presentation: one cover slide showing its title.
+pub fn starter_document(title: str) -> Document {
+    Document {
+        deck: Deck { title: title.clone(), theme: .Default, default_layout: .Default },
+        entries: [Entry { id: "intro", body: .Markdown { text: "# New presentation" } }],
+        slides: [Slide {
+            id: "cover",
+            layout: .Some(.Cover),
+            notes: "",
+            placements: [Placement { id: "cover-intro", entry_id: "intro", slot: .Default }],
+        }],
+    }
+}

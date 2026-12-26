@@ -1,0 +1,238 @@
+namespace storage
+
+/// Why the remote store did not do what it was asked.
+@derive(Eq, Show)
+pub enum RemoteError {
+    /// It did not answer, or failed. Whether a write landed is unknown, and it may even land later.
+    Unavailable { reason: str },
+    /// It answered, and what it holds is unreadable. Asking again does not help until somebody
+    /// repairs the object. It says nothing about any other presentation.
+    Corrupt { reason: str },
+    /// The object is not what the caller expected it to be (HTTP 412). Nothing was written.
+    PreconditionFailed,
+}
+
+/// The remote pointer with the version of the object that holds it.
+@derive(Eq, Show)
+pub struct Latest { pub at: domain.Pointer, pub etag: str }
+
+/// Object storage for presentation snapshots, such as RustFS or S3.
+///
+/// Every call names one presentation. There is deliberately no way to list: a slow or huge bucket
+/// must never stand between a user and their deck. A snapshot is an immutable object named after
+/// its content, and one small pointer names the newest complete one.
+///
+/// **Both writes are conditional, and an implementation must have the store enforce that.** A
+/// request that timed out may still arrive after a newer one. Only the store can turn it away, by
+/// comparing the pointer's ETag at the moment of writing.
+///
+/// Calls may block for as long as the implementation's own timeout; nobody holds a lock while
+/// waiting for them except a cold start.
+pub shareable service RemoteStore {
+    /// Creates the snapshot object `at` names, with `If-None-Match: *`. If there already is one it
+    /// fails with [[RemoteError.PreconditionFailed]], and the caller checks what it holds.
+    fn put_snapshot(id: domain.PresentationId, at: domain.Pointer, bytes: [u8]) fails { RemoteError };
+    /// `.None` only if the store is sure there is no such object.
+    fn get_snapshot(id: domain.PresentationId, at: domain.Pointer) -> Option<Vec<u8>> fails { RemoteError };
+    /// Points at `to` and returns the pointer's new ETag. With `.None` the pointer must not exist
+    /// (`If-None-Match: *`), otherwise its ETag must still be `expected_etag` (`If-Match`). Call it
+    /// only after the snapshot is complete.
+    fn put_latest(id: domain.PresentationId, to: domain.Pointer, expected_etag: Option<str>) -> str fails { RemoteError };
+    /// `.None` only if the store is sure this presentation was never uploaded. A pointer that
+    /// [[parse_latest]] refuses is [[RemoteError.Corrupt]], not [[RemoteError.Unavailable]].
+    fn get_latest(id: domain.PresentationId) -> Option<Latest> fails { RemoteError };
+}
+
+/// The object key of one snapshot, for implementations of [[RemoteStore]].
+pub fn snapshot_key(id: domain.PresentationId, at: domain.Pointer) -> str {
+    "presentations/${id.text()}/${at.generation}/${at.rev}-${at.checksum}"
+}
+
+/// The object key of the newest-snapshot pointer.
+pub fn latest_key(id: domain.PresentationId) -> str { "presentations/${id.text()}/latest" }
+
+/// The contents of the pointer object.
+pub fn encode_latest(at: domain.Pointer) -> str { std.json.encode(at) }
+
+/// Reads the pointer object. Anything unexpected is refused.
+pub fn parse_latest(bytes: [u8]) -> Option<domain.Pointer> {
+    let source = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }
+    let at = std.json.decode<domain.Pointer>(source) catch { std.json.Bad { .. } => return .None }
+    if at.is_well_formed() { .Some(at) } else { .None }
+}
+
+// In memory ------------------------------------------------------------------------------------
+
+@derive(Eq, Copy, Show)
+pub enum RemoteOp { GetLatest, GetSnapshot, PutSnapshot, PutLatest }
+
+/// What happens to a request whose caller gets no answer.
+@derive(Eq, Copy, Show)
+pub enum RemoteFault {
+    /// It never arrives.
+    Lost,
+    /// It takes effect at once.
+    Stored,
+    /// It is still under way, and takes effect at [[RemoteControl.deliver]] if its condition holds then.
+    Delayed,
+}
+
+/// Calls a [[RemoteStore.Memory]] has seen, answered or not.
+@derive(Eq, Copy, Show)
+pub struct RemoteCounts {
+    pub get_latest: u64 = 0,
+    pub get_snapshot: u64 = 0,
+    pub put_snapshot: u64 = 0,
+    pub put_latest: u64 = 0,
+    /// Writes turned away because their condition did not hold, late ones included.
+    pub refused: u64 = 0,
+    /// Calls that got no answer.
+    pub failures: u64 = 0,
+}
+
+/// Steers [[RemoteStore.Memory]] in tests.
+pub shareable service RemoteControl {
+    /// While on, no call arrives.
+    fn set_outage(on: bool);
+    /// While on, no call about this presentation arrives.
+    fn cut_off(id: domain.PresentationId, on: bool);
+    /// Makes the `nth` call of `op` from now on, counting from 1, end without an answer.
+    fn fault(op: RemoteOp, nth: u64, how: RemoteFault);
+    /// Drops the faults that have not happened.
+    fn clear_faults();
+    /// Lets every delayed write arrive, in the order they were sent. Returns how many took effect.
+    fn deliver() -> u64;
+    fn counts() -> RemoteCounts;
+    /// Overwrites an object, to plant damage or somebody else's upload.
+    fn plant(key: str, bytes: [u8]);
+    fn object(key: str) -> Option<Vec<u8>>;
+    /// Loses an object.
+    fn erase(key: str);
+}
+
+priv struct Write { priv key: str, priv bytes: Vec<u8>, priv expected_etag: Option<str> }
+
+@derive(Copy)
+priv struct Planned { priv op: RemoteOp, priv nth: u64, priv how: RemoteFault }
+
+priv struct Bucket {
+    priv objects: Map<str, Vec<u8>>,
+    priv outage: bool,
+    /// Presentations whose objects cannot be reached, as key prefixes.
+    priv cut_off: Vec<str>,
+    priv planned: Vec<Planned>,
+    priv delayed: Vec<Write>,
+    priv counts: RemoteCounts,
+}
+
+/// Names a version of an object by its contents, as S3 does for small ones.
+priv fn etag_of(bytes: Vec<u8>) -> str { "\"${std.hash.xxh64(bytes, 0)}\"" }
+
+/// What the keys of all objects of a presentation start with.
+priv fn prefix_of(id: domain.PresentationId) -> str { "presentations/${id.text()}/" }
+
+/// Counts a call about object `key` and says how it fails, if it does.
+priv fn arrive(mut b: Bucket, op: RemoteOp, key: str) -> Option<RemoteFault> {
+    match op {
+        .GetLatest => b.counts.get_latest += 1,
+        .GetSnapshot => b.counts.get_snapshot += 1,
+        .PutSnapshot => b.counts.put_snapshot += 1,
+        .PutLatest => b.counts.put_latest += 1,
+    }
+    let fault: Option<RemoteFault> = if b.outage { .Some(.Lost) } else { .None }
+    for prefix in b.cut_off { if key.starts_with(prefix) { fault = .Some(.Lost) } }
+    for p in mut b.planned {
+        if p.op != op { continue }
+        p.nth -= 1
+        if p.nth == 0 && fault is .None { fault = .Some(p.how) }
+    }
+    b.planned.retain { p => p.nth > 0 }
+    if fault is .Some(_) { b.counts.failures += 1 }
+    fault
+}
+
+/// Applies a write if its condition holds now.
+priv fn apply_write(mut b: Bucket, w: Write) -> str fails { RemoteError } {
+    let current: Option<str> = if b.objects.get_view(w.key) is .Some(bytes) { .Some(etag_of(bytes)) } else { .None }
+    if current != w.expected_etag {
+        b.counts.refused += 1
+        fail RemoteError.PreconditionFailed
+    }
+    b.objects.insert(w.key.clone(), w.bytes.clone())
+    etag_of(w.bytes)
+}
+
+priv fn no_answer() -> RemoteError { RemoteError.Unavailable { reason: "injected" } }
+
+priv fn bucket_write(mut b: Bucket, op: RemoteOp, w: Write) -> str fails { RemoteError } {
+    match (arrive(mut b, op, w.key)) {
+        .None => apply_write(mut b, w)?,
+        .Some(how) => {
+            match how {
+                .Lost => (),
+                .Stored => match (try apply_write(mut b, w)) { .Ok(_) | .Err(_) => () },
+                .Delayed => b.delayed.push(w.clone()),
+            }
+            fail no_answer()
+        }
+    }
+}
+
+priv fn bucket_read(mut b: Bucket, op: RemoteOp, key: str) -> Option<Vec<u8>> fails { RemoteError } {
+    if arrive(mut b, op, key) is .Some(_) { fail no_answer() }
+    b.objects.get_cloned(key)
+}
+
+/// [[RemoteStore]] in memory, with an outage switch, faults that hit one chosen call, requests that
+/// arrive late, and call counters. Like a real bucket it outlives the actors that use it.
+pub layer RemoteStore.Memory: RemoteStore, RemoteControl {
+    let bucket: std.sync.Shared<std.sync.Mutex<Bucket>> =
+        std.sync.Shared.new_mutex<Bucket>(Bucket { objects: Map.new(), outage: false, cut_off: [], planned: [], delayed: [], counts: RemoteCounts {} })
+
+    fn put_snapshot(id: domain.PresentationId, at: domain.Pointer, bytes: [u8]) fails { RemoteError } {
+        std.tasks.fiber_yield()
+        let w = Write { key: snapshot_key(id, at), bytes: std.slice.to_vec(bytes), expected_etag: .None }
+        let _ = bucket.with_mutex { mut b => bucket_write(mut b, .PutSnapshot, w)? }
+        std.tasks.fiber_yield()
+    }
+    fn get_snapshot(id: domain.PresentationId, at: domain.Pointer) -> Option<Vec<u8>> fails { RemoteError } {
+        std.tasks.fiber_yield()
+        bucket.with_mutex { mut b => bucket_read(mut b, .GetSnapshot, snapshot_key(id, at))? }
+    }
+    fn put_latest(id: domain.PresentationId, to: domain.Pointer, expected_etag: Option<str>) -> str fails { RemoteError } {
+        std.tasks.fiber_yield()
+        let w = Write { key: latest_key(id), bytes: std.bytes.of_str(encode_latest(to)), expected_etag: expected_etag.clone() }
+        let etag = bucket.with_mutex { mut b => bucket_write(mut b, .PutLatest, w)? }
+        std.tasks.fiber_yield()
+        etag
+    }
+    fn get_latest(id: domain.PresentationId) -> Option<Latest> fails { RemoteError } {
+        std.tasks.fiber_yield()
+        let found = bucket.with_mutex { mut b => bucket_read(mut b, .GetLatest, latest_key(id))? }
+        let .Some(bytes) = found else { return .None }
+        match (parse_latest(bytes)) {
+            .Some(at) => .Some(Latest { at: at.clone(), etag: etag_of(bytes) }),
+            .None => fail RemoteError.Corrupt { reason: "the remote pointer is damaged" },
+        }
+    }
+    fn set_outage(on: bool) { bucket.with_mutex { mut b => b.outage = on } }
+    fn cut_off(id: domain.PresentationId, on: bool) {
+        bucket.with_mutex { mut b =>
+            b.cut_off.retain { x => x != prefix_of(id) }
+            if on { b.cut_off.push(prefix_of(id)) }
+        }
+    }
+    fn fault(op: RemoteOp, nth: u64, how: RemoteFault) { bucket.with_mutex { mut b => b.planned.push(Planned { op, nth, how }) } }
+    fn clear_faults() { bucket.with_mutex { mut b => b.planned = [] } }
+    fn deliver() -> u64 {
+        bucket.with_mutex { mut b =>
+            let landed: u64 = 0
+            for w in std.mem.take(mut b.delayed) { if (try apply_write(mut b, w)) is .Ok(_) { landed += 1 } }
+            landed
+        }
+    }
+    fn counts() -> RemoteCounts { bucket.with_mutex { mut b => b.counts } }
+    fn plant(key: str, bytes: [u8]) { bucket.with_mutex { mut b => b.objects.insert(key.clone(), std.slice.to_vec(bytes)) } }
+    fn object(key: str) -> Option<Vec<u8>> { bucket.with_mutex { mut b => b.objects.get_cloned(key) } }
+    fn erase(key: str) { bucket.with_mutex { mut b => { let _ = b.objects.remove(key) } } }
+}

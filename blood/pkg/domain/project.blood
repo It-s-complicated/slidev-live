@@ -1,0 +1,143 @@
+namespace domain
+
+/// Escapes text for a double-quoted Vue attribute.
+priv fn attribute(s: str) -> str {
+    s.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&#39;")
+}
+
+/// Escapes text for an HTML comment.
+priv fn comment(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+@derive(std.Json)
+priv struct LinkProps { title: str, href: str, description: str }
+
+/// JSON as JavaScript would write it, with no `.0` on whole numbers.
+priv fn chart_props(title: str, items: Vec<Bar>) -> str {
+    let out: str = "{\"title\":${std.json.encode(title)},\"items\":["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        let v = items[i].value
+        let whole = v.to_u64()
+        let number: str = if whole.to_f64() == v { "${whole}" } else { std.json.encode(v) }
+        out.push("{\"label\":${std.json.encode(items[i].label)},\"value\":${number}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn render_body(b: Body) -> str {
+    match b {
+        .Markdown(text) => normalize_fences(text),
+        .LinkCard { title, href, description } => {
+            let props = LinkProps { title: title.clone(), href: href.clone(), description: description.clone() }
+            "<LinkCard v-bind=\"${attribute(std.json.encode(props))}\" />"
+        }
+        .BarChart { title, items } => "<BarChart v-bind=\"${attribute(chart_props(title, items))}\" />",
+    }
+}
+
+/// Hands every piece of `d`'s Slidev source to `emit`, in order. Each entry is rendered once,
+/// however often it is placed.
+priv fn each_piece(d: Document, emit: (str) -> () from { emit }) {
+    let bodies: Vec<str> = []
+    for e in d.entries { bodies.push(render_body(e.body)) }
+    let entries = positions(d.entries) { e => e.id }
+    for i in 0..d.slides.len() {
+        let s = d.slides[i]
+        let layout = d.layout_of(s)
+        emit("---\n")
+        if i == 0 {
+            // Slidev ends the header at the first `---`, even inside a quoted YAML string.
+            let title = std.json.encode(d.deck.title).replace("-", "\\u002d")
+            emit("theme: ${d.deck.theme.name()}\ntitle: ${title}\n")
+        }
+        emit("layout: ${layout.name()}\nbackground: none\n---\n\n")
+        let slots: Vec<Slot> = [.Default, .Right]
+        for slot in slots {
+            if !layout.has_slot(slot) { continue }
+            if !(slot is .Default) { emit("::${slot.name()}::\n\n") }
+            for p in s.placements {
+                if p.slot != slot { continue }
+                if entries.get_cloned(p.entry_id) is .Some(at) {
+                    emit(bodies[at])
+                    emit("\n\n")
+                }
+            }
+        }
+        if s.notes.len() > 0 { emit("<!--\n${comment(s.notes)}\n-->\n\n") }
+    }
+}
+
+/// How long the source of `d` is, give or take the blank lines at its end. This builds no more
+/// than one copy of each entry, so it is safe to ask about a document of any reuse.
+pub fn rendered_size(d: Document) -> u64 {
+    let n: u64 = 0
+    each_piece(d) { piece => n += piece.len() }
+    n
+}
+
+/// Renders `d` as Slidev source. The same document always gives the same bytes.
+pub fn render(d: Document) -> str {
+    let out: str = ""
+    each_piece(d) { piece => out.push(piece) }
+    let end = out.len()
+    while end > 0 && (out.byte(end - 1) == '\n' || out.byte(end - 1) == ' ') { end -= 1 }
+    let done: str = out[0..end].clone()
+    done.push("\n")
+    done
+}
+
+/// What a new `slides.md` asks of a running Slidev preview.
+@derive(std.Json, Eq, Show, Copy)
+pub enum PreviewImpact {
+    /// Same bytes: do not touch the file, so nothing reloads.
+    @std.Json(rename_all: "kebab-case") Unchanged,
+    /// Vite can update the running preview.
+    HotReload,
+    /// Slidev resolves this at startup, so the preview server has to restart.
+    Restart,
+}
+
+/// Header fields Slidev 53 restarts for (`CONFIG_RESTART_FIELDS` in `@slidev/cli`).
+priv fn restart_fields() -> Vec<str> { ["theme", "monaco", "routerMode", "fonts", "css", "mdc", "editor", "seoMeta"] }
+
+/// The value of a top-level header field with any indented lines under it, or `""`.
+priv fn header_field(source: str, name: str) -> str {
+    let out: str = ""
+    let inside = false
+    let lines = source.split("\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.starts_with("---") { break }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if inside { out.push("\n${line}") }
+        } else {
+            inside = line.starts_with("${name}:")
+            if inside { out.push(line) }
+        }
+    }
+    out
+}
+
+/// Whether Slidev would load its math support for `source`.
+priv fn uses_math(source: str) -> bool {
+    for line in source.split("\n") {
+        let first = line.find("$") ?? line.len()
+        if first < line.len() && line[first + 1..].contains("$") { return true }
+    }
+    false
+}
+
+/// Compares the file a preview is running with the one about to replace it. `before` is `.None`
+/// when there was no file, which a preview cannot have been running.
+pub fn preview_impact(before: Option<str>, after: str) -> PreviewImpact {
+    let .Some(old) = before else { return .Restart }
+    if old == after { return .Unchanged }
+    for name in restart_fields() { if header_field(old, name) != header_field(after, name) { return .Restart } }
+    if uses_math(after) && !uses_math(old) { return .Restart }
+    .HotReload
+}
+
+pub fn requires_preview_restart(before: Option<str>, after: str) -> bool {
+    preview_impact(before, after) is .Restart
+}

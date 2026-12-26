@@ -1,0 +1,61 @@
+namespace domain
+
+/// Longest presentation ID: a DNS label, so an ID can also become a subdomain later.
+pub const MAX_PRESENTATION_ID: u64 = 63
+
+/// Longest slide, entry, placement, proposal, session or operation ID.
+pub const MAX_ITEM_ID: u64 = 80
+
+priv fn is_lower_alnum(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') }
+
+priv fn is_alnum(c: u8) -> bool { is_lower_alnum(c) || (c >= 'A' && c <= 'Z') }
+
+/// Names JavaScript objects already have. Editors keep items in plain objects by ID, so an item
+/// called `constructor` would find a function there. `__proto__` is no ID anyway: it starts with `_`.
+priv fn is_reserved(id: str) -> bool { id == "constructor" || id == "prototype" }
+
+/// The checked name of a presentation: a lowercase slug such as `q3-review`.
+///
+/// It is a URL segment, a file name, a directory name and an object-store key prefix, so it is one
+/// case-insensitive-safe spelling with no dots or separators. Everything that builds a path or a
+/// key takes this type, and [[PresentationId.parse]] is the only way to get one.
+@derive(Eq, Hash, Show)
+pub struct PresentationId { priv slug: str }
+
+/// Checks `text`. `.None` if it is not a presentation ID.
+pub fn PresentationId.parse(text: str) -> Option<PresentationId> {
+    if is_slug(text) { .Some(PresentationId { slug: text.clone() }) } else { .None }
+}
+
+pub fn PresentationId.text(id: PresentationId) -> view str from { id } { id.slug }
+
+priv fn is_slug(id: str) -> bool {
+    let n = id.len()
+    if n == 0 || n > MAX_PRESENTATION_ID { return false }
+    for i in 0..n {
+        let c = id.byte(i)
+        if !is_lower_alnum(c) && c != '-' { return false }
+    }
+    is_lower_alnum(id.byte(0)) && is_lower_alnum(id.byte(n - 1)) && !is_reserved(id)
+}
+
+/// Whether `id` is a stable item ID: alphanumeric first, then alphanumerics, `_` and `-`.
+/// Every character is unreserved in a URL query, so IDs never need escaping in links.
+pub fn is_item_id(id: str) -> bool {
+    let n = id.len()
+    if n == 0 || n > MAX_ITEM_ID || !is_alnum(id.byte(0)) || is_reserved(id) { return false }
+    for i in 0..n {
+        let c = id.byte(i)
+        if !is_alnum(c) && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+/// The shareable link for a presentation, optionally focused on one slide by its stable ID.
+/// Links name IDs, not positions, so they survive reordering.
+pub fn share_path(presentation: PresentationId, slide: Option<str>) -> str {
+    match slide {
+        .Some(s) => "/p/${presentation.slug}?slide=${s}",
+        .None => "/p/${presentation.slug}",
+    }
+}

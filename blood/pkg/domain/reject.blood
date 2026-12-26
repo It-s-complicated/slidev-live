@@ -1,0 +1,31 @@
+namespace domain
+
+/// Why an operation was refused. A refusal changes nothing, in memory or on disk.
+@derive(std.Json, Eq, Show)
+pub enum Reject {
+    @std.Json(rename_all: "kebab-case") Invalid { field: str, reason: str },
+    Missing { kind: str, id: str },
+    AlreadyExists { kind: str, id: str },
+    /// The document changed since revision `expected`.
+    RevisionConflict { expected: u64, actual: u64 },
+    /// `target` changed since version `expected`.
+    VersionConflict { target: str, expected: u64, actual: u64 },
+    /// Another session is editing `target`.
+    LeaseHeld { target: str, owner: str },
+    /// The caller's lease on `target` expired, was released or belongs to an earlier activation.
+    LeaseLost { target: str },
+    /// `op_id` already names a different operation.
+    OpIdReused { op_id: str },
+    /// The content a proposal was written against has changed.
+    ProposalStale { id: str },
+    /// The proposal with this ID is not the one the caller reviewed. That was discarded, or went
+    /// with its history or its volume, and another was written under the same ID.
+    ProposalReplaced { expected: ProposalRef, actual: ProposalRef },
+    /// Another proposal arrived first, or this is a very late retry of one that did.
+    ProposalConflict { expected: u64, actual: u64 },
+    Limit { what: str, max: u64 },
+}
+
+priv fn invalid(field: str, reason: str) -> Reject {
+    Reject.Invalid { field: field.clone(), reason: reason.clone() }
+}

@@ -1,0 +1,94 @@
+namespace domain
+
+/// The version of the snapshot encoding. A reader refuses any other.
+pub const SNAPSHOT_FORMAT: u64 = 3
+
+/// The longest encoded snapshot. Every valid presentation fits: its state is at most
+/// [[MAX_STATE]], and quoting its ledger at most doubles [[LEDGER_MAX_BYTES]]. Longer input is
+/// refused before it is parsed.
+pub const MAX_SNAPSHOT: u64 = 4_194_304
+
+/// Where a presentation comes from. It is written once and never changes.
+@derive(std.Json, Eq, Show)
+pub struct Origin {
+    /// A random name for this history. Two presentations created under the same ID, for example on
+    /// two machines during an outage, differ in it even where their revisions are equal.
+    pub generation: str,
+    /// The request that created it, so that a retry of that request finds its own work.
+    pub op_id: str,
+    pub title: str,
+}
+
+/// Everything needed to bring a presentation back on an empty volume.
+@derive(std.Json, Eq, Show)
+pub struct Snapshot {
+    pub format: u64,
+    pub presentation: str,
+    pub origin: Origin,
+    pub state: State,
+    pub ledger: Ledger,
+}
+
+/// Names one snapshot exactly: which history, which revision, and which bytes.
+///
+/// The checksum tells apart two versions of one revision, which exist after a volume was lost
+/// before its newest edits were uploaded. It guards against accidents, not against tampering:
+/// whoever can write the remote store is trusted.
+@derive(std.Json, Eq, Hash, Show)
+pub struct Pointer {
+    pub generation: str,
+    pub rev: u64,
+    pub checksum: str,
+}
+
+/// Whether `p` can name a snapshot at all: its parts end up in object keys, and the checksum is one
+/// that [[Snapshot.seal]] could have written.
+pub fn Pointer.is_well_formed(p: Pointer) -> bool {
+    let sum = std.num.parse_u64(p.checksum) ?? 0
+    is_item_id(p.generation) && p.rev > 0 && p.checksum == "${sum}"
+}
+
+/// A snapshot as it is uploaded.
+@derive(Eq, Show)
+pub struct Sealed { pub at: Pointer, pub text: str }
+
+/// A snapshot that cannot be trusted.
+@derive(Eq, Show)
+pub struct BadSnapshot { pub reason: str }
+
+/// Fails unless `state` and `ledger` can be the durable half of one [[Kernel]]. Everything read
+/// from a disk or a remote store passes through here.
+pub fn check_aggregate(origin: Origin, state: State, ledger: Ledger) fails { Reject } {
+    check_id(origin.generation, "generation")?
+    check_id(origin.op_id, "op_id")?
+    check_line(origin.title, "title", MAX_TITLE)?
+    state.validate()?
+    ledger.validate(state, origin.generation)?
+}
+
+/// Encodes a snapshot and names it. The same snapshot always gives the same bytes.
+///
+/// Volumes compare these names with the ones they stored, so a change to the encoding needs a new
+/// [[SNAPSHOT_FORMAT]] and a new version of the local files.
+pub fn Snapshot.seal(s: Snapshot) -> Sealed {
+    let text = std.json.encode(s)
+    Sealed { at: Pointer { generation: s.origin.generation.clone(), rev: s.state.rev, checksum: checksum(text) }, text }
+}
+
+priv fn checksum(text: str) -> str { "${std.hash.xxh64(std.bytes.of_str(text), 0)}" }
+
+/// Decodes the snapshot of `presentation` that `at` names, and validates all of it.
+pub fn Snapshot.open(bytes: [u8], presentation: PresentationId, at: Pointer) -> Snapshot fails { BadSnapshot } {
+    if bytes.len() > MAX_SNAPSHOT { fail BadSnapshot { reason: "the snapshot is too long" } }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail BadSnapshot { reason: "the snapshot is not text" } }
+    if checksum(text) != at.checksum { fail BadSnapshot { reason: "the checksum does not match" } }
+    let s = std.json.decode<Snapshot>(text) catch { std.json.Bad { .. } => fail BadSnapshot { reason: "the snapshot is not valid JSON" } }
+    if s.format != SNAPSHOT_FORMAT { fail BadSnapshot { reason: "unsupported snapshot format ${s.format}" } }
+    if s.presentation != presentation.text() { fail BadSnapshot { reason: "the snapshot belongs to another presentation" } }
+    if s.origin.generation != at.generation || s.state.rev != at.rev { fail BadSnapshot { reason: "the snapshot is not the one its pointer names" } }
+    try { check_aggregate(s.origin, s.state, s.ledger)? } catch { r => fail BadSnapshot { reason: "$r" } }
+    // Sealed again it has to get the same name, or a volume that takes it over would not believe
+    // that this is what the remote store has.
+    if s.seal().text != text { fail BadSnapshot { reason: "the snapshot is not in the form it is written in" } }
+    s
+}

@@ -1,0 +1,238 @@
+namespace actor
+
+/// Something subscribers may want to know. Events carry revisions rather than content: a
+/// subscriber that missed some asks for the current view.
+@derive(std.Json, Eq, Show)
+pub enum Event {
+    @std.Json(rename_all: "kebab-case") Committed { rev: u64, session: str, op_id: str, document_changed: bool },
+    /// The presentation is back after a disk error, at `rev`. It may contain an operation whose
+    /// sender was told that its fate is unknown, and which nobody was told about. Read the view.
+    Recovered { rev: u64 },
+    /// Somebody took or gave up a lease, or one expired.
+    LeasesChanged,
+    /// The holder of `target` extended its lease.
+    LeaseRenewed { target: str, session: str, expires_in_ns: u64 },
+    PresenceChanged,
+    /// `slides.md` now shows `rev`.
+    Materialized { rev: u64, impact: domain.PreviewImpact },
+    MaterializeFailed { reason: str },
+    /// The remote store now has `rev`.
+    Replicated { rev: u64 },
+    ReplicateFailed { reason: str },
+    /// The remote store holds a history this volume did not write. Uploading has stopped until
+    /// [[Runtime.reconcile]].
+    Diverged { at: domain.Pointer },
+    /// Somebody decided which history to keep. The presentation is now at `rev`.
+    Reconciled { rev: u64 },
+    /// The presentation left memory. Leases and presence are gone.
+    Hibernated,
+    /// Events were dropped here because they were not taken quickly enough. Read the view.
+    Lagged,
+}
+
+/// An event with its place in the presentation's life.
+///
+/// Within one activation `seq` counts up by one. To follow a presentation, subscribe first and read
+/// the view second: skip notices of the view's `epoch` up to its `seq`, and read the view again
+/// after a gap, a new `epoch`, or a lost subscription.
+@derive(std.Json, Eq, Show)
+pub struct Notice {
+    pub presentation: str,
+    /// Names one activation. A later one, also of a later process, has a higher number unless the
+    /// wall clock was set back in between.
+    pub epoch: u64,
+    pub seq: u64,
+    pub event: Event,
+}
+
+/// Receives every event of every presentation.
+///
+/// Calls for one presentation arrive one at a time and in order, after the change is durable, and
+/// with no lock held. A slow implementation delays the request that delivers, and nothing else:
+/// other requests go on, and what they have to tell waits in a bounded queue.
+pub shareable service Events { fn publish(notice: Notice); }
+
+pub layer Events.Ignore: Events { fn publish(_notice: Notice) {} }
+
+// Subscribers ----------------------------------------------------------------------------------
+
+/// Why [[Subscription.next]] has nothing.
+@derive(Eq, Copy, Show)
+pub enum Silence {
+    /// Nothing happened in time.
+    Quiet,
+    /// The subscription is over, because its owner fell too far behind or the hub is gone.
+    /// Everything before that was delivered. Subscribe again and read the view.
+    Disconnected,
+}
+
+/// One subscriber's inbox. It has to be closed, and is forgotten by the hub at that moment.
+pub linear struct Subscription {
+    priv inbox: std.sync.Channel<Notice>,
+    priv topics: std.sync.Shared<std.sync.Mutex<Topics>>,
+    priv presentation: str,
+    priv key: u64,
+}
+
+/// The next notice, waiting up to `wait_ns` for it.
+pub fn Subscription.next(s: Subscription, wait_ns: u64) -> Result<Notice, Silence> {
+    match (if wait_ns == 0 { poll(s) } else { s.inbox.recv_timeout(wait_ns) }) {
+        .Ok(notice) => .Ok(notice.clone()),
+        .Err(.Closed) => .Err(.Disconnected),
+        .Err(_) => .Err(.Quiet),
+    }
+}
+
+priv fn poll(s: Subscription) -> Result<Notice, std.sync.RecvTimeoutError> {
+    match (s.inbox.try_recv()) {
+        .Ok(notice) => .Ok(notice.clone()),
+        .Err(.Closed) => .Err(.Closed),
+        .Err(.Empty) => .Err(.Timeout),
+    }
+}
+
+pub fn Subscription.close(move s: Subscription) {
+    let Subscription { inbox, topics, presentation, key } = move s
+    topics.with_mutex { mut t =>
+        let topic = take_topic(mut t, presentation)
+        put_topic(mut t, presentation, sift(move topic) { f => f.key != key })
+    }
+    release_topics(move topics)
+    std.sync.Channel.release(move inbox)
+}
+
+/// What a hub keeps in memory.
+@derive(Eq, Copy, Show)
+pub struct Following {
+    /// Presentations somebody follows.
+    pub presentations: u64,
+    pub subscriptions: u64,
+}
+
+pub shareable service Subscriptions {
+    /// Follows one presentation from now on.
+    fn subscribe(id: domain.PresentationId) -> Subscription;
+    /// Subscriptions that are neither closed nor cut off.
+    fn following() -> Following;
+}
+
+priv linear struct Follower { priv key: u64, priv sink: std.sync.Sink<Notice> }
+
+/// The subscribers of one presentation.
+priv struct Topic { priv followers: Vec<Follower> }
+
+/// Presentations with at least one subscriber.
+priv struct Topics { priv table: storage.Table<Topic>, priv next_key: u64 }
+
+priv fn no_topics() -> Topics { Topics { table: storage.Table.new(), next_key: 0 } }
+
+priv fn take_topic(mut t: Topics, name: str) -> Topic {
+    match move t.table.take(name) {
+        .Some(topic) => move topic,
+        .None => Topic { followers: Vec.new_linear<Follower>() },
+    }
+}
+
+priv fn put_topic(mut t: Topics, name: str, move topic: Topic) {
+    if topic.followers.len_linear() > 0 { t.table.put(name, move topic) } else { end_topic(move topic) }
+}
+
+priv fn end_topic(move topic: Topic) {
+    let Topic { followers } = move topic
+    Vec.drain_with(move followers) { move f => cut_off(move f) }
+}
+
+/// The inbox still hands out what it holds, and then says that it is closed.
+priv fn cut_off(move f: Follower) {
+    let Follower { sink, .. } = move f
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+}
+
+/// Keeps the followers `keep` approves of and cuts off the others.
+priv fn sift(move topic: Topic, keep: (Follower) -> bool from { keep }) -> Topic {
+    let Topic { followers } = move topic
+    let kept: Vec<Follower> = Vec.new_linear<Follower>()
+    Vec.drain_with(move followers) { move f => if keep(f) { kept.push_linear(move f) } else { cut_off(move f) } }
+    Topic { followers: move kept }
+}
+
+/// Ends the hub. Subscriptions may outlive it, but nothing comes any more.
+priv fn close_topics(move topics: std.sync.Shared<std.sync.Mutex<Topics>>) {
+    topics.with_mutex { mut t => for name in t.table.names() { end_topic(take_topic(mut t, name)) } }
+    release_topics(move topics)
+}
+
+priv fn release_topics(move topics: std.sync.Shared<std.sync.Mutex<Topics>>) {
+    std.sync.Shared.release_mutex_with(move topics) { move t =>
+        let Topics { table, .. } = move t
+        storage.Table.drain(move table) { move topic => end_topic(move topic) }
+    }
+}
+
+/// Hands events to any number of subscribers, each with an inbox of `capacity` notices, or of one if
+/// that is zero. Publishing never waits: a subscriber whose inbox is full is disconnected and has to
+/// start over from the view, so a stalled browser costs a bounded amount of memory and nobody
+/// else's time.
+pub layer Events.Hub(capacity: u64): Events, Subscriptions {
+    let topics: std.sync.Shared<std.sync.Mutex<Topics>> = std.sync.Shared.new_mutex<Topics>(no_topics())
+    defer close_topics(move topics)
+
+    fn publish(notice: Notice) {
+        topics.with_mutex { mut t =>
+            let topic = take_topic(mut t, notice.presentation)
+            put_topic(mut t, notice.presentation, sift(move topic) { f => f.sink.try_send(notice.clone()).is_ok() })
+        }
+    }
+    fn subscribe(id: domain.PresentationId) -> Subscription {
+        // A channel of capacity zero would have no limit at all.
+        let inbox: std.sync.Channel<Notice> = std.sync.Channel.new<Notice>(if capacity > 0 { capacity } else { 1 })
+        let sink = inbox.sink()
+        let name = id.text().to_owned()
+        let key = topics.with_mutex { mut t =>
+            let key = t.next_key
+            t.next_key += 1
+            let topic = take_topic(mut t, name)
+            topic.followers.push_linear(Follower { key, sink: move sink })
+            put_topic(mut t, name, move topic)
+            key
+        }
+        Subscription { inbox: move inbox, topics: topics.share(), presentation: move name, key }
+    }
+    fn following() -> Following {
+        topics.with_mutex { mut t =>
+            let n: u64 = 0
+            for name in t.table.names() { n += t.table.with(name) { topic => topic.followers.len_linear() } ?? 0 }
+            Following { presentations: t.table.len(), subscriptions: n }
+        }
+    }
+}
+
+// In memory ------------------------------------------------------------------------------------
+
+/// Reads what [[Events.Record]] has seen.
+pub shareable service EventLog {
+    /// Returns and clears the notices of one presentation, oldest first.
+    fn notices(id: str) -> Vec<Notice>;
+}
+
+/// The events of one presentation since the last call, oldest first.
+pub fn EventLog.take(id: str) -> Vec<Event> needs { EventLog } {
+    let out: Vec<Event> = []
+    for n in EventLog.notices(id) { out.push(n.event.clone()) }
+    out
+}
+
+/// Keeps every event in memory, for tests.
+pub layer Events.Record: Events, EventLog {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<Notice>>> = std.sync.Shared.new_mutex<Vec<Notice>>([])
+    fn publish(notice: Notice) { seen.with_mutex { mut v => v.push(notice.clone()) } }
+    fn notices(id: str) -> Vec<Notice> {
+        seen.with_mutex { mut v =>
+            let out: Vec<Notice> = []
+            for x in v { if x.presentation == id { out.push(x.clone()) } }
+            v.retain { x => x.presentation != id }
+            out
+        }
+    }
+}

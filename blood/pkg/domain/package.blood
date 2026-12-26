@@ -1,0 +1,8 @@
+/// Pure presentation authority: documents, versions, leases, op dedup, proposals and the
+/// deterministic `slides.md` projection. No I/O; callers pass the clock and lease tokens in.
+Package {
+    name: "domain"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,12 @@
+/// Durable storage for presentations: one local SQLite file each, and the object-store interface
+/// their snapshots are replicated to.
+Package {
+    name: "storage"
+    src: "."
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Env, .Scheduler]
+    deps: [
+        Dep { name: "domain" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

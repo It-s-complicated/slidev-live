@@ -1,0 +1,658 @@
+/// The authority protocol as a small state machine, checked exhaustively, and a proof that the
+/// real [[domain.Kernel]] behaves like it on every reachable step.
+///
+/// Two people and an AI work on one entry, the deck settings and one proposal ID. Every action a
+/// client could send is offered in every state, legal or not. The machine says exactly what each
+/// one is answered, so the real kernel has to refuse for the right reason and with the right
+/// names and numbers, not merely refuse, and to report exactly what an operation removed.
+namespace domain.authority_spec_tests
+
+/// How far to explore: the last revision, and how many operations the ledger remembers. That is few
+/// enough that forgetting is part of the exploration.
+@derive(Eq, Copy)
+priv struct Bounds { priv max_rev: u8, priv ledger: u8 }
+
+/// The proof. Four accepted operations with two receipts tell apart a retry of the newest
+/// operation, of one before it, and of a forgotten one.
+priv const FULL: Bounds = Bounds { max_rev: 5, ledger: 2 }
+
+/// The real kernel. Three operations with one receipt still cover: read, be overtaken, be
+/// forgotten, retry.
+priv const SMALL: Bounds = Bounds { max_rev: 4, ledger: 1 }
+
+/// Clock ticks a lease lasts.
+priv const TTL: u8 = 2
+
+priv const AI: u8 = 2
+
+@derive(Eq, Copy)
+priv enum Bug {
+    None,
+    /// Accepts a content edit without comparing versions.
+    SkipVersion,
+    /// Accepts a content edit from whoever read the entry, lease or not.
+    SkipLease,
+    /// Accepts a structural edit without comparing revisions.
+    SkipRevision,
+    /// Runs a retried operation again.
+    ReapplyRetry,
+    /// Answers a different operation that reuses an ID with the first one's outcome.
+    IgnorePayload,
+    /// Accepts a proposal written against older content.
+    SkipProposalVersion,
+    /// Accepts whatever now waits under the reviewed proposal's ID.
+    SkipGeneration,
+    /// Accepts a proposal whatever generation its sender expected.
+    SkipProposalGuard,
+    /// Grants a lease that somebody else holds.
+    StealLease,
+    /// Grants the holder's session a second lease, which breaks the first tab's token.
+    ReplaceToken,
+    /// Keeps leases across hibernation.
+    KeepLeases,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Kind { Nothing, Write, Restyle, Same, Propose, Accept, Discard }
+
+/// Somebody's most recent accepted operation, which they may retry: what it was, the version,
+/// revision or generation it named, the revision it became, and whether it removed the side slot.
+@derive(Eq, Hash, Copy)
+priv struct Sent { priv kind: Kind, priv guard: u8, priv rev: u8, priv removed: bool }
+
+/// What a person last read.
+@derive(Eq, Hash, Copy)
+priv struct Seen { priv version: u8, priv rev: u8, priv generation: u8 }
+
+@derive(Eq, Hash, Copy)
+priv struct World {
+    priv rev: u8,
+    priv document_rev: u8,
+    priv entry_version: u8,
+    priv seen: [Seen; 2],
+    /// 0 when free, else the holder plus one, with the ticks left.
+    priv holder: u8,
+    priv ttl: u8,
+    /// Whether the lease was granted before the last hibernation.
+    priv old_lease: bool,
+    /// Ada's, Bo's and the AI's.
+    priv last: [Sent; 3],
+    /// The generation of the waiting proposal, 0 when there is none, and the entry version it was
+    /// written against.
+    priv proposal: u8,
+    priv proposal_version: u8,
+    priv next_proposal: u8,
+    /// Whether the placement in the side slot is still there. The first new deck style removes the
+    /// slot and everything in it.
+    priv side: bool,
+    /// Something the protocol must never do has happened. Named by [[AuthorityModel.check]].
+    priv harm: Harm,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Harm { None, LostUpdate, LostStructure, UnleasedEdit, DoubleApply, WrongReceipt, StaleProposal, WrongProposal, TwoHolders, BrokenToken }
+
+@derive(Eq, Copy, Show)
+priv enum Act {
+    Read { who: u8 },
+    Acquire { who: u8 },
+    Renew { who: u8 },
+    /// Renews with the token of an earlier lease.
+    RenewOld { who: u8 },
+    Release { who: u8 },
+    Tick,
+    Write { who: u8 },
+    /// Writes with the token of an earlier lease.
+    WriteOld { who: u8 },
+    Restyle { who: u8 },
+    /// Saves the deck settings unchanged.
+    Same { who: u8 },
+    Retry { who: u8 },
+    /// Sends a different operation, valid in every other way, under an ID that was accepted.
+    Reuse { who: u8 },
+    Propose,
+    Accept { who: u8 },
+    Discard { who: u8 },
+    Hibernate,
+}
+
+/// Everything a client learns from a call. What is always the same is not written out: the real
+/// answer counts as one of these only if every other name in it is right too, see [[reason]].
+@derive(Eq, Copy, Show)
+priv enum Answer {
+    /// It worked and there is no outcome.
+    Done,
+    /// `removed` says that the outcome names the side placement and its entry. Otherwise both of
+    /// its lists are empty.
+    Accepted { rev: u8, changed: bool, removed: bool },
+    /// There was nothing to retry, so nothing was sent.
+    Idle,
+    /// `owner` holds the lease.
+    LeaseHeld { owner: u8 },
+    LeaseLost,
+    Version { expected: u8, actual: u8 },
+    Revision { expected: u8, actual: u8 },
+    OpIdReused,
+    Stale,
+    Replaced { expected: u8, actual: u8 },
+    Conflict { expected: u8, actual: u8 },
+    Missing,
+    Exists,
+    /// Something the protocol never says here.
+    Other,
+}
+
+@derive(Copy)
+priv struct AuthorityModel { priv bug: Bug, priv bounds: Bounds }
+
+priv fn holds(s: World, who: u8) -> bool { s.holder == who + 1 && s.ttl > 0 }
+
+/// Whether the ledger still has `x`: it keeps one receipt for each of the newest revisions.
+priv fn remembered(m: AuthorityModel, s: World, x: Sent) -> bool { x.rev + m.bounds.ledger > s.rev }
+
+/// Accepts an operation as the next revision.
+priv fn accept(mut s: World, who: u8, kind: Kind, guard: u8) -> Answer {
+    let changed = kind is .Write | .Restyle | .Accept
+    s.rev += 1
+    if changed { s.document_rev = s.rev }
+    if kind is .Write | .Accept { s.entry_version = s.rev }
+    let removed = kind is .Restyle && s.side
+    if removed { s.side = false }
+    s.last[who.to_u64()] = Sent { kind, guard, rev: s.rev, removed }
+    .Accepted { rev: s.rev, changed, removed }
+}
+
+/// Runs an operation the ledger does not know.
+priv fn attempt(m: AuthorityModel, mut s: World, who: u8, kind: Kind, guard: u8, has_token: bool) -> Answer {
+    match kind {
+        .Nothing => .Idle,
+        .Write => {
+            let leased = has_token && holds(s, who)
+            if !leased && !(m.bug is .SkipLease) { return .LeaseLost }
+            if guard != s.entry_version && !(m.bug is .SkipVersion) { return .Version { expected: guard, actual: s.entry_version } }
+            if !leased || s.old_lease { s.harm = .UnleasedEdit }
+            if guard != s.entry_version { s.harm = .LostUpdate }
+            accept(mut s, who, kind, guard)
+        }
+        .Restyle | .Same => {
+            if guard < s.document_rev {
+                if !(m.bug is .SkipRevision) { return .Revision { expected: guard, actual: s.rev } }
+                s.harm = .LostStructure
+            }
+            accept(mut s, who, kind, guard)
+        }
+        .Propose => {
+            if guard != s.next_proposal && !(m.bug is .SkipProposalGuard) { return .Conflict { expected: guard, actual: s.next_proposal } }
+            if s.proposal != 0 { return .Exists }
+            s.proposal = s.next_proposal
+            s.proposal_version = s.entry_version
+            s.next_proposal += 1
+            accept(mut s, who, kind, guard)
+        }
+        .Accept | .Discard => {
+            if s.proposal == 0 { return .Missing }
+            if guard != s.proposal {
+                if !(m.bug is .SkipGeneration) { return .Replaced { expected: guard, actual: s.proposal } }
+                s.harm = .WrongProposal
+            }
+            if kind is .Accept {
+                if s.proposal_version != s.entry_version {
+                    if !(m.bug is .SkipProposalVersion) { return .Stale }
+                    s.harm = .StaleProposal
+                }
+                if s.holder != 0 && !holds(s, who) { return .LeaseHeld { owner: s.holder - 1 } }
+            }
+            s.proposal = 0
+            s.proposal_version = 0
+            accept(mut s, who, kind, guard)
+        }
+    }
+}
+
+/// What `a` is answered, and what it does to `s`. A refusal does nothing.
+priv fn respond(m: AuthorityModel, mut s: World, a: Act) -> Answer {
+    match a {
+        .Read(who) => {
+            s.seen[who.to_u64()] = Seen { version: s.entry_version, rev: s.rev, generation: s.proposal }
+            .Done
+        }
+        .Acquire(who) => {
+            if s.holder != 0 {
+                let mine = holds(s, who)
+                if if mine { !(m.bug is .ReplaceToken) } else { !(m.bug is .StealLease) } { return .LeaseHeld { owner: s.holder - 1 } }
+                s.harm = if mine { .BrokenToken } else { .TwoHolders }
+            }
+            s.holder = who + 1
+            s.ttl = TTL
+            s.old_lease = false
+            .Done
+        }
+        .Renew(who) => {
+            if !holds(s, who) { return .LeaseLost }
+            s.ttl = TTL
+            .Done
+        }
+        .RenewOld(_) => .LeaseLost,
+        .Release(who) => {
+            if !holds(s, who) { return .LeaseLost }
+            s.holder = 0
+            s.ttl = 0
+            s.old_lease = false
+            .Done
+        }
+        .Tick => {
+            if s.ttl > 0 { s.ttl -= 1 }
+            if s.ttl == 0 { s.holder = 0; s.old_lease = false }
+            .Done
+        }
+        .Write(who) => attempt(m, mut s, who, .Write, s.seen[who.to_u64()].version, true),
+        .WriteOld(who) => attempt(m, mut s, who, .Write, s.seen[who.to_u64()].version, false),
+        .Restyle(who) => attempt(m, mut s, who, .Restyle, s.seen[who.to_u64()].rev, true),
+        .Same(who) => attempt(m, mut s, who, .Same, s.seen[who.to_u64()].rev, true),
+        .Accept(who) => attempt(m, mut s, who, .Accept, s.seen[who.to_u64()].generation, true),
+        .Discard(who) => attempt(m, mut s, who, .Discard, s.seen[who.to_u64()].generation, true),
+        .Propose => attempt(m, mut s, AI, .Propose, s.next_proposal, true),
+        .Retry(who) => {
+            let x = s.last[who.to_u64()]
+            if x.kind is .Nothing { return .Idle }
+            if remembered(m, s, x) && !(m.bug is .ReapplyRetry) {
+                return .Accepted { rev: x.rev, changed: x.kind is .Write | .Restyle | .Accept, removed: x.removed }
+            }
+            let again = attempt(if m.bug is .ReapplyRetry { AuthorityModel { bug: .SkipRevision, ..m } } else { m }, mut s, who, x.kind, x.guard, true)
+            // Only an operation that changed nothing may run twice.
+            if again is .Accepted { .. } && !(x.kind is .Same) { s.harm = .DoubleApply }
+            again
+        }
+        .Reuse(who) => {
+            let x = s.last[who.to_u64()]
+            if x.kind is .Nothing { return .Idle }
+            if remembered(m, s, x) {
+                if !(m.bug is .IgnorePayload) { return .OpIdReused }
+                s.harm = .WrongReceipt
+                return .Accepted { rev: x.rev, changed: true, removed: x.removed }
+            }
+            // Beyond what the ledger remembers, it is an operation like any other.
+            attempt(m, mut s, who, .Restyle, s.rev, true)
+        }
+        .Hibernate => {
+            if m.bug is .KeepLeases { s.old_lease = s.holder != 0 } else { s.holder = 0; s.ttl = 0 }
+            .Done
+        }
+    }
+}
+
+impl verify.Model<World, Act> for AuthorityModel {
+    fn init(_m: Self, mut out: Vec<World>) {
+        let seen = Seen { version: 1, rev: 1, generation: 0 }
+        let none = Sent { kind: .Nothing, guard: 0, rev: 0, removed: false }
+        out.push(World {
+            rev: 1, document_rev: 1, entry_version: 1, seen: [seen, seen], holder: 0, ttl: 0, old_lease: false,
+            last: [none, none, none], proposal: 0, proposal_version: 0, next_proposal: 1, side: true, harm: .None,
+        })
+    }
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        if !(s.harm is .None) { return }
+        let all: Vec<Act> = [.Tick, .Propose, .Hibernate, .Retry(AI)]
+        for who in 0..2u8 {
+            all.append_move([
+                .Read(who), .Acquire(who), .Renew(who), .RenewOld(who), .Release(who), .Write(who), .WriteOld(who),
+                .Restyle(who), .Same(who), .Retry(who), .Reuse(who), .Accept(who), .Discard(who),
+            ])
+        }
+        // The bound is not a refusal, so whatever would cross it is not offered.
+        for a in all {
+            let next = s
+            let _ = respond(m, mut next, a)
+            if next.rev <= m.bounds.max_rev { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: World, a: Act) -> Option<World> {
+        let next = s
+        let _ = respond(m, mut next, a)
+        .Some(next)
+    }
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        let name = match s.harm {
+            .None => "",
+            .LostUpdate => "lost-update",
+            .LostStructure => "lost-structure",
+            .UnleasedEdit => "unleased-edit",
+            .DoubleApply => "double-apply",
+            .WrongReceipt => "wrong-receipt",
+            .StaleProposal => "stale-proposal",
+            .WrongProposal => "wrong-proposal",
+            .TwoHolders => "two-holders",
+            .BrokenToken => "broken-token",
+        }
+        if name.len() > 0 { broken.push(verify.FailureId.invariant("authority", .Custom(name))) }
+        if s.document_rev > s.rev || s.entry_version > s.document_rev || s.proposal >= s.next_proposal || s.next_proposal > s.rev {
+            broken.push(verify.FailureId.invariant("authority", .Custom("version-order")))
+        }
+    }
+}
+
+impl verify.Named<Act> for AuthorityModel {
+    fn action_name(_m: Self, a: Act) -> str { "$a" }
+}
+
+// The kernel under test ------------------------------------------------------------------------
+
+/// A mistake planted in the harness's use of the kernel, to show that conformance notices.
+@derive(Eq, Copy)
+priv enum Slip { None, InstallTwice, ForgetReceipt, RememberAll, KeepLeases, FreezeClock, CurrentGeneration, CurrentToken, HideRemoval, NameNobody }
+
+/// The real kernel, driven by the same actions. It keeps only what clients would remember.
+priv struct KernelSut {
+    priv slip: Slip,
+    priv kernel: domain.Kernel,
+    priv now: u64,
+    /// Each person's lease token, and the one before it.
+    priv tokens: [str; 2],
+    priv old_tokens: [str; 2],
+    priv issued: u64,
+    priv seen: [Seen; 2],
+    /// The proposal each person last read.
+    priv reviewed: [domain.ProposalRef; 2],
+    priv sent: [Sent; 3],
+    priv requests: Vec<domain.Request>,
+    /// The request sent last, accepted or not.
+    priv attempt: domain.Request,
+    priv count: u64,
+}
+
+priv const TICK: u64 = 7_500_000_000
+
+priv fn starting_kernel(slip: Slip) -> domain.Kernel {
+    let document = domain.starter_document("Deck")
+    document.deck.default_layout = .TwoCols
+    document.entries.push(domain.Entry { id: "aside", body: .Markdown("Aside") })
+    document.slides.push(domain.Slide { id: "s2", layout: .None, notes: "", placements: [domain.Placement { id: "side", entry_id: "aside", slot: .Right }] })
+    document.deck.version = 1
+    for e in mut document.entries { e.version = 1 }
+    for x in mut document.slides { x.version = 1; x.notes_version = 1 }
+    let k = domain.Kernel.load("g", domain.State { rev: 1, document_rev: 1, document, proposals: [], next_proposal: 1 }, domain.Ledger.new())
+    if !(slip is .RememberAll) { k.limits.ops = SMALL.ledger.to_u64() }
+    k
+}
+
+priv fn new_sut(slip: Slip) -> KernelSut {
+    let nothing = domain.Request { op_id: "", session: "", op: .DiscardProposal(unread()) }
+    let seen = Seen { version: 1, rev: 1, generation: 0 }
+    let none = Sent { kind: .Nothing, guard: 0, rev: 0, removed: false }
+    KernelSut {
+        slip, kernel: starting_kernel(slip), now: 0, tokens: ["", ""], old_tokens: ["", ""], issued: 0,
+        seen: [seen, seen], reviewed: [unread(), unread()], sent: [none, none, none], requests: [nothing.clone(), nothing.clone(), nothing.clone()], attempt: nothing, count: 0,
+    }
+}
+
+priv fn name_of(who: u8) -> str { if who == 0 { "ada" } else if who == 1 { "bo" } else { "ai" } }
+
+priv fn entry() -> domain.Target { .Entry("intro") }
+
+/// What somebody would answer who saw no proposal.
+priv fn unread() -> domain.ProposalRef { domain.ProposalRef { history: "g", id: "p", generation: 0, checksum: "0" } }
+
+/// The proposal that waits now.
+priv fn waiting(k: domain.Kernel) -> domain.ProposalRef { if k.state.proposal("p") is .Some(p) { p.name_in(k.history) } else { unread() } }
+
+/// Sends a request, exactly as the actor would when storage succeeds.
+priv fn send(mut sut: KernelSut, r: domain.Request, token: str) -> domain.Outcome fails { domain.Reject } {
+    sut.attempt = r.clone()
+    match sut.kernel.decide(r, .Some(token.clone()), sut.now)? {
+        .Replay(outcome) => outcome.clone(),
+        .Store(commit) => {
+            let outcome = commit.receipt.outcome.clone()
+            let c = commit.clone()
+            if sut.slip is .InstallTwice { c.state.rev += 1 }
+            sut.kernel.install(move c)
+            if sut.slip is .ForgetReceipt { sut.kernel.ledger = domain.Ledger.new() }
+            if sut.slip is .HideRemoval { outcome.removed_placements = [] }
+            outcome
+        }
+    }
+}
+
+/// The outcome as the model would write it.
+priv fn result(o: domain.Outcome) -> Answer {
+    let removed = o.removed_placements == ["side"] && o.unplaced_entries == ["aside"]
+    if !removed && (o.removed_placements.len() > 0 || o.unplaced_entries.len() > 0) { return .Other }
+    .Accepted { rev: o.rev.to_u8(), changed: o.document_changed, removed }
+}
+
+/// The operation `kind` as a client writes it, always with new content.
+priv fn write_op(sut: KernelSut, who: u8, kind: Kind, guard: u8) -> domain.Op {
+    let deck = sut.kernel.state.document.deck
+    match kind {
+        .Nothing => .DiscardProposal(unread()),
+        .Write => .Edit { guard: .Version(guard.to_u64()), edit: .UpdateEntry { id: "intro", body: .Markdown("# edit ${sut.count}") } },
+        .Restyle => .Edit { guard: .Revision(guard.to_u64()), edit: .SetDeck { title: "title ${sut.count}", theme: .Default, default_layout: .Default } },
+        .Same => .Edit { guard: .Revision(guard.to_u64()), edit: .SetDeck { title: deck.title.clone(), theme: deck.theme, default_layout: deck.default_layout } },
+        .Propose => {
+            let version = sut.kernel.state.document.version_of(entry()) ?? 0
+            let edit: domain.Edit = .UpdateEntry { id: "intro", body: .Markdown("# proposal ${sut.count}") }
+            let draft = domain.Draft { id: "p", author: "assistant", note: "", base_rev: sut.kernel.state.rev, guard: .Version(version), edit }
+            .Propose { generation: guard.to_u64(), draft }
+        }
+        .Accept => .AcceptProposal(sut.reviewed[who.to_u64()].clone()),
+        .Discard => .DiscardProposal(sut.reviewed[who.to_u64()].clone()),
+    }
+}
+
+/// Sends a new operation and remembers it once it is accepted.
+priv fn send_new(mut sut: KernelSut, who: u8, kind: Kind, guard: u8, op_id: str, token: str) -> Answer fails { domain.Reject } {
+    let r = domain.Request { op_id: op_id.clone(), session: name_of(who), op: write_op(sut, who, kind, guard) }
+    let outcome = send(mut sut, r, token)?
+    sut.count += 1
+    sut.requests[who.to_u64()] = r
+    sut.sent[who.to_u64()] = Sent { kind, guard, rev: outcome.rev.to_u8(), removed: outcome.removed_placements.len() > 0 }
+    result(outcome)
+}
+
+/// Sends the first request again, byte for byte.
+priv fn retry(mut sut: KernelSut, who: u8) -> Answer fails { domain.Reject } {
+    let r = sut.requests[who.to_u64()].clone()
+    if r.op_id == "" { return .Idle }
+    let token: str = if who < 2 { sut.tokens[who.to_u64()].clone() } else { "" }
+    let outcome = send(mut sut, r, token)?
+    // The ledger may have forgotten it, and then it ran again.
+    sut.sent[who.to_u64()].rev = outcome.rev.to_u8()
+    result(outcome)
+}
+
+priv fn act(mut sut: KernelSut, a: Act) -> Answer fails { domain.Reject } {
+    match a {
+        .Read(who) => {
+            let k = sut.kernel
+            let there = waiting(k)
+            let generation = there.generation
+            sut.reviewed[who.to_u64()] = there
+            sut.seen[who.to_u64()] = Seen { version: (k.state.document.version_of(entry()) ?? 0).to_u8(), rev: k.state.rev.to_u8(), generation: generation.to_u8() }
+        }
+        .Acquire(who) => {
+            let token = "t${sut.issued}"
+            let _ = sut.kernel.acquire(entry(), name_of(who), if sut.slip is .NameNobody { "nobody" } else { name_of(who) }, token, sut.now)?
+            sut.issued += 1
+            sut.old_tokens[who.to_u64()] = sut.tokens[who.to_u64()].clone()
+            sut.tokens[who.to_u64()] = token
+        }
+        .Renew(who) => { let _ = sut.kernel.renew(entry(), name_of(who), sut.tokens[who.to_u64()], sut.now)? }
+        .RenewOld(who) => { let _ = sut.kernel.renew(entry(), name_of(who), sut.old_tokens[who.to_u64()], sut.now)? }
+        .Release(who) => sut.kernel.release(entry(), name_of(who), sut.tokens[who.to_u64()], sut.now)?,
+        .Tick => if !(sut.slip is .FreezeClock) { sut.now += TICK },
+        .Write(who) => return send_new(mut sut, who, .Write, sut.seen[who.to_u64()].version, "op${sut.count}", sut.tokens[who.to_u64()])?,
+        .WriteOld(who) => {
+            let token = if sut.slip is .CurrentToken { sut.tokens[who.to_u64()].clone() } else { sut.old_tokens[who.to_u64()].clone() }
+            return send_new(mut sut, who, .Write, sut.seen[who.to_u64()].version, "op${sut.count}", token)?
+        }
+        .Restyle(who) => return send_new(mut sut, who, .Restyle, sut.seen[who.to_u64()].rev, "op${sut.count}", "")?,
+        .Same(who) => return send_new(mut sut, who, .Same, sut.seen[who.to_u64()].rev, "op${sut.count}", "")?,
+        .Accept(who) | .Discard(who) => {
+            let generation = sut.seen[who.to_u64()].generation
+            if sut.slip is .CurrentGeneration && sut.kernel.state.proposal("p") is .Some(p) {
+                generation = p.generation.to_u8()
+                sut.reviewed[who.to_u64()] = waiting(sut.kernel)
+            }
+            return send_new(mut sut, who, if a is .Accept(_) { .Accept } else { .Discard }, generation, "op${sut.count}", "")?
+        }
+        .Propose => return send_new(mut sut, AI, .Propose, sut.kernel.state.next_proposal.to_u8(), "op${sut.count}", "")?,
+        .Retry(who) => return retry(mut sut, who)?,
+        .Reuse(who) => {
+            let op_id = sut.requests[who.to_u64()].op_id.clone()
+            if op_id == "" { return .Idle }
+            return send_new(mut sut, who, .Restyle, sut.kernel.state.rev.to_u8(), op_id, "")?
+        }
+        .Hibernate => {
+            let kept = sut.kernel.leases.clone()
+            let limits = sut.kernel.limits
+            sut.kernel = reopened(sut.kernel)
+            sut.kernel.limits = limits
+            if sut.slip is .KeepLeases { sut.kernel.leases = kept }
+        }
+    }
+    .Done
+}
+
+/// Sends everything durable through the same bytes a cold start reads. If they are refused, the
+/// empty kernel that comes back matches nothing.
+priv fn reopened(k: domain.Kernel) -> domain.Kernel {
+    let .Some(id) = domain.PresentationId.parse("deck") else { return starting_kernel(.None) }
+    let sealed = k.snapshot(id, domain.Origin { generation: "g", op_id: "create", title: "Deck" }).seal()
+    match (try domain.Snapshot.open(sealed.text, id, sealed.at)) {
+        .Ok(back) => domain.Kernel.load("g", back.state.clone(), back.ledger.clone()),
+        .Err(_) => starting_kernel(.None),
+    }
+}
+
+/// The refusal as the model would write it, if everything the model leaves out is right as well.
+priv fn reason(sut: KernelSut, r: domain.Reject) -> Answer {
+    let intro = entry().key()
+    match r {
+        .LeaseHeld { target, owner } if target == intro && owner == name_of(0) => .LeaseHeld { owner: 0 },
+        .LeaseHeld { target, owner } if target == intro && owner == name_of(1) => .LeaseHeld { owner: 1 },
+        .LeaseLost(target) if target == intro => .LeaseLost,
+        .VersionConflict { target, expected, actual } if target == intro => .Version { expected: expected.to_u8(), actual: actual.to_u8() },
+        .RevisionConflict { expected, actual } => .Revision { expected: expected.to_u8(), actual: actual.to_u8() },
+        .OpIdReused(op_id) if op_id == sut.attempt.op_id => .OpIdReused,
+        .ProposalStale(id) if id == "p" => .Stale,
+        .ProposalReplaced { expected, actual } if sut.attempt.op is .AcceptProposal(sent) | .DiscardProposal(sent) && expected == sent && actual == waiting(sut.kernel) =>
+            .Replaced { expected: expected.generation.to_u8(), actual: actual.generation.to_u8() },
+        .ProposalConflict { expected, actual } => .Conflict { expected: expected.to_u8(), actual: actual.to_u8() },
+        .Missing { kind, id } if kind == "proposal" && id == "p" => .Missing,
+        .AlreadyExists { kind, id } if kind == "proposal" && id == "p" => .Exists,
+        _ => .Other,
+    }
+}
+
+priv fn observe(sut: KernelSut) -> World {
+    let k = sut.kernel
+    let holder: u8 = 0
+    let ttl: u8 = 0
+    if k.leases.holder(entry(), sut.now) is .Some(l) {
+        holder = if l.session == "ada" { 1 } else { 2 }
+        ttl = ((l.expires_ns - sut.now) / TICK).to_u8()
+    }
+    let proposal: u8 = 0
+    let proposal_version: u8 = 0
+    if k.state.proposal("p") is .Some(p) && p.draft.guard is .Version(v) { proposal = p.generation.to_u8(); proposal_version = v.to_u8() }
+    World {
+        rev: k.state.rev.to_u8(),
+        document_rev: k.state.document_rev.to_u8(),
+        entry_version: (k.state.document.version_of(entry()) ?? 0).to_u8(),
+        seen: sut.seen, holder, ttl, old_lease: false, last: sut.sent, proposal, proposal_version,
+        next_proposal: k.state.next_proposal.to_u8(), side: k.state.document.placement_index("side") is .Some(_), harm: .None,
+    }
+}
+
+/// Takes one step. Refuses, in the sense of the check, when the kernel's answer is not the protocol's.
+priv fn checked_step(mut sut: KernelSut, a: Act) fails { verify.Refused } {
+    let before = observe(sut)
+    let expected = respond(AuthorityModel { bug: .None, bounds: SMALL }, mut before, a)
+    let actual = match (try act(mut sut, a)) { .Ok(answer) => answer, .Err(r) => reason(sut, r) }
+    if actual != expected { fail verify.Refused {} }
+}
+
+/// Drives a kernel along the paths the check asks for. The check starts over for every edge, but
+/// all edges out of one state share a path, so this keeps the kernel after each step of the last
+/// one and only runs the steps that differ.
+priv struct Driver { priv states: Vec<KernelSut>, priv path: Vec<Act>, priv at: u64 }
+
+priv fn drive(slip: Slip) -> Driver { Driver { states: [new_sut(slip)], path: [], at: 0 } }
+
+impl verify.Sut<World, Act> for Driver {
+    fn reset(mut sut: Self) { sut.at = 0 }
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        if sut.at < sut.path.len() && sut.path[sut.at] == a { sut.at += 1; return }
+        let next = sut.states[sut.at].clone()
+        checked_step(mut next, a)?
+        sut.path.truncate(sut.at)
+        sut.states.truncate(sut.at + 1)
+        sut.path.push(a)
+        sut.states.push(next)
+        sut.at += 1
+    }
+    fn observe(sut: Self) -> World { observe(sut.states[sut.at]) }
+}
+
+priv fn options(name: str) -> verify.ExploreOptions { .{ name: name.clone(), max_states: .Some(2_000_000), deadlock: true } }
+
+priv fn spec(bug: Bug, bounds: Bounds) -> verify.Spec<AuthorityModel, World, Act, verify.Exact<AuthorityModel, World>> {
+    verify.spec<AuthorityModel, World, Act>(AuthorityModel { bug, bounds })
+}
+
+test "the authority protocol is safe in every reachable state" {
+    let explored = spec(.None, FULL).try_explore(options("authority"))
+    explored.verdict.assert_proved()
+    if explored.verdict is .Proved { stats: .Graph { states, edges, .. } } {
+        assert states == 177455
+        assert edges == 4626862
+    }
+}
+
+priv fn mutant(name: str, bug: Bug, harm: str) -> verify.BreakVerdict {
+    verify.breaks(name, spec(bug, FULL).try_explore(options("authority")).verdict, op: .Some("authority"), kind: .Some(.Custom(harm.clone())))
+}
+
+test "every planted protocol bug is caught" {
+    verify.assert_all_break([
+        mutant("skip_version", .SkipVersion, "lost-update"),
+        mutant("skip_lease", .SkipLease, "unleased-edit"),
+        mutant("skip_revision", .SkipRevision, "lost-structure"),
+        mutant("reapply_retry", .ReapplyRetry, "double-apply"),
+        mutant("ignore_payload", .IgnorePayload, "wrong-receipt"),
+        mutant("skip_proposal_version", .SkipProposalVersion, "stale-proposal"),
+        mutant("skip_generation", .SkipGeneration, "wrong-proposal"),
+        mutant("skip_proposal_guard", .SkipProposalGuard, "double-apply"),
+        mutant("steal_lease", .StealLease, "two-holders"),
+        mutant("replace_token", .ReplaceToken, "broken-token"),
+        mutant("keep_leases", .KeepLeases, "unleased-edit"),
+    ])
+}
+
+test "the real kernel answers like the authority protocol on every edge" {
+    let sp = spec(.None, SMALL)
+    let explored = sp.try_explore(options("authority"))
+    let driver = drive(.None)
+    sp.conform(explored.space, mut driver, .{ name: "kernel" })
+}
+
+/// Runs the refinement with a mistake in how the kernel is used.
+priv fn slipped(name: str, slip: Slip, kind: verify.FailureKind) -> verify.BreakVerdict {
+    let sp = spec(.None, SMALL)
+    let explored = sp.try_explore(options("authority"))
+    let driver = drive(slip)
+    verify.breaks(name, sp.try_conform(explored.space, mut driver, .{ name: "kernel" }), op: .None, kind: .Some(kind.clone()))
+}
+
+test "the conformance check notices a kernel used wrongly" {
+    verify.assert_all_break([
+        slipped("install_twice", .InstallTwice, .ConformDrift),
+        slipped("forget_receipt", .ForgetReceipt, .ConformDrift),
+        slipped("remember_all", .RememberAll, .ConformRefused),
+        slipped("keep_leases", .KeepLeases, .ConformDrift),
+        slipped("freeze_clock", .FreezeClock, .ConformDrift),
+        slipped("current_generation", .CurrentGeneration, .ConformRefused),
+        slipped("current_token", .CurrentToken, .ConformRefused),
+        slipped("hide_removal", .HideRemoval, .ConformRefused),
+        slipped("name_nobody", .NameNobody, .ConformRefused),
+    ])
+}

@@ -1,0 +1,158 @@
+namespace actor
+
+/// The next thing an upload needs done. Whoever runs it reports back with [[Transfer.answer]].
+@derive(Eq, Show)
+pub enum Call {
+    /// Ask the remote store what its pointer names.
+    ReadPointer,
+    /// Create the snapshot object of this upload.
+    PutSnapshot,
+    /// Fetch the snapshot of this upload, which already existed, and verify it.
+    CheckOwn,
+    /// Fetch and verify the snapshot of an earlier upload.
+    CheckPending { at: domain.Pointer },
+    /// Store the mark on the local volume before going on.
+    NoteIntent { mark: storage.RemoteMark },
+    NoteSynced { mark: storage.RemoteMark },
+    NoteForeign { mark: storage.RemoteMark },
+    /// Move the pointer from the version `expected_etag` names.
+    PublishPending { to: domain.Pointer, expected_etag: Option<str> },
+    PublishOwn { to: domain.Pointer, expected_etag: Option<str> },
+    End { ending: Ending },
+}
+
+/// What came of a [[Call]].
+@derive(Eq, Show)
+pub enum Answer {
+    Pointer { latest: Option<storage.Latest> },
+    /// The write, or the check, succeeded.
+    Done,
+    /// The remote store refused the condition, or the check found something else.
+    Refused,
+    Published { etag: str },
+    /// The local volume could not store the mark.
+    LocalFailure,
+    /// The remote store gave no answer.
+    NoAnswer { reason: str },
+    /// The remote store answered with something unreadable.
+    Unreadable { reason: str },
+}
+
+/// How an upload ended.
+@derive(Eq, Show)
+pub enum Ending {
+    /// The remote store has this snapshot complete, points at it, and this volume knows.
+    Synced { at: domain.Pointer },
+    /// The pointer names a history this volume did not write.
+    Foreign { at: domain.Pointer },
+    /// The remote store cannot be reached.
+    Unreachable { reason: str },
+    /// Something else failed. Trying again from the start sorts it out.
+    Failed { reason: str },
+}
+
+/// One upload, step by step: the whole publication protocol, without any I/O.
+///
+/// The order is what makes it safe. The snapshot is complete before a pointer may name it. The
+/// local volume notes a pointer before it is sent, so whatever turns up later is recognised. And
+/// the pointer only moves from the version read at the start, so a request from an earlier attempt
+/// that arrives late is turned away.
+///
+/// An earlier attempt may have got no answer. Its request can still land, so before a newer
+/// snapshot is noted, the pointer it wanted is published once more: then it either is in place, or
+/// can never land again.
+///
+/// No pointer is trusted for being where it should be. Before one of an earlier attempt counts as
+/// confirmed, or is published again, its snapshot is fetched and verified. If that is damaged the
+/// pointer is only remembered as one to overtake.
+@derive(Eq, Show)
+pub struct Transfer {
+    /// The snapshot to publish.
+    pub at: domain.Pointer,
+    pub next: Call,
+    priv mark: storage.RemoteMark,
+    /// The pointer as last seen or written by this upload. It is either [[storage.RemoteMark]]'s
+    /// `confirmed` or one of its `replaces` by the time the next one is noted.
+    pub latest: Option<storage.Latest>,
+}
+
+pub fn Transfer.new(at: domain.Pointer, mark: storage.RemoteMark) -> Transfer {
+    Transfer { at: at.clone(), next: .ReadPointer, mark: mark.clone(), latest: .None }
+}
+
+/// Reports the result of [[Transfer.next]] and moves on.
+pub fn Transfer.answer(mut t: Transfer, a: Answer) {
+    if a is .NoAnswer(reason) { t.next = .End(.Unreachable(reason.clone())); return }
+    // It works, so this is about one presentation. Nothing is written over what nobody can read.
+    if a is .Unreadable(reason) { t.next = .End(.Failed(reason.clone())); return }
+    if a is .LocalFailure { t.next = .End(.Failed("the local volume could not record the upload")); return }
+    let next: Call = match t.next {
+        .ReadPointer => {
+            if a is .Pointer(latest) { t.latest = latest.clone(); after_read(t) } else { moved() }
+        }
+        .PutSnapshot => if a is .Done { after_snapshot(t) } else { .CheckOwn },
+        .CheckOwn => if a is .Done { after_snapshot(t) } else { .End(.Failed("the remote snapshot of revision ${t.at.rev} is damaged")) },
+        .CheckPending(at) => {
+            if !(a is .Done) {
+                // Without its snapshot it must not be published, and may be in place or land all the
+                // same. Overtaking it is all that is left.
+                t.mark.replaces.push(at.clone())
+                intend(t)
+            } else if points_at(t, at) {
+                t.mark.confirmed = .Some(at.clone())
+                intend(t)
+            } else { .PublishPending { to: at.clone(), expected_etag: etag(t) } }
+        }
+        .PublishPending { to, .. } => {
+            if a is .Published(tag) {
+                t.latest = .Some(storage.Latest { at: to.clone(), etag: tag.clone() })
+                t.mark.confirmed = .Some(to.clone())
+                intend(t)
+            } else { moved() }
+        }
+        .NoteIntent(_) => .PublishOwn { to: t.at.clone(), expected_etag: etag(t) },
+        .PublishOwn { to, .. } => {
+            if a is .Published(tag) { t.latest = .Some(storage.Latest { at: to.clone(), etag: tag.clone() }); after_publish(t) } else { moved() }
+        }
+        .NoteSynced(_) => .End(.Synced(t.at.clone())),
+        .NoteForeign(mark) => match mark.diverged { .Some(at) => .End(.Foreign(at.clone())), .None => moved() },
+        .End(ending) => .End(ending.clone()),
+    }
+    t.next = next
+}
+
+/// The remote store is done. The local volume has to hear of it.
+priv fn after_publish(t: Transfer) -> Call { .NoteSynced(storage.RemoteMark.synced(t.at)) }
+
+/// Somebody else wrote the pointer in between, perhaps an earlier attempt of our own. The next try
+/// reads it and knows.
+priv fn moved() -> Call { .End(.Failed("the remote pointer moved")) }
+
+priv fn etag(t: Transfer) -> Option<str> { if t.latest is .Some(l) { .Some(l.etag.clone()) } else { .None } }
+
+priv fn points_at(t: Transfer, at: domain.Pointer) -> bool { if t.latest is .Some(l) { l.at == at } else { false } }
+
+priv fn after_read(t: Transfer) -> Call {
+    if t.latest is .Some(l) && l.at != t.at && !t.mark.explains(l.at) {
+        // What was confirmed is no longer what a new volume would get, so nothing is.
+        return .NoteForeign(storage.RemoteMark { diverged: .Some(l.at.clone()) })
+    }
+    // Even if the pointer is right already, this proves that its snapshot is there and whole.
+    .PutSnapshot
+}
+
+priv fn after_snapshot(t: Transfer) -> Call {
+    if points_at(t, t.at) { return after_publish(t) }
+    // Also if the pointer names it already: nobody has looked at its snapshot since.
+    if t.mark.intent is .Some(p) && t.mark.intent != t.mark.confirmed && p != t.at { return .CheckPending(p.clone()) }
+    intend(t)
+}
+
+/// Notes the new pointer, next to what is known about earlier ones.
+priv fn intend(t: Transfer) -> Call {
+    let mark = storage.RemoteMark { intent: .Some(t.at.clone()), ..t.mark.clone() }
+    mark.replaces.retain { p => p != t.at }
+    // A new volume would get what the pointer names. If that is no verified copy, there is none.
+    if t.mark.confirmed is .Some(at) && !points_at(t, at) { mark.confirmed = .None }
+    .NoteIntent(mark)
+}

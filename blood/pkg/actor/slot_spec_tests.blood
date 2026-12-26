@@ -1,0 +1,1402 @@
+/// One presentation's life as a state machine: edits, the file writer, the uploader, hibernation
+/// with and without unfinished work, disk errors, crashes, outages, requests that arrive long after
+/// their sender died, damaged snapshots, lost volumes and somebody else's history under the same ID,
+/// interleaved in every possible order.
+///
+/// The model proves that nothing acknowledged is lost, that no history is overwritten unasked, and
+/// that every copy catches up. The real [[actor.Slot]], [[actor.Transfer]] and [[domain.Kernel]]
+/// are then driven through every edge of it.
+namespace actor.slot_spec_tests
+
+/// How much the model explores.
+@derive(Eq, Copy)
+priv struct Bounds {
+    /// At most 3.
+    priv revs: u8,
+    priv outages: u8,
+    /// Crashes, and lost volumes.
+    priv crashes: u8,
+    /// Failed local writes, and remote calls that get no answer without an outage.
+    priv faults: u8,
+    /// Uploads by somebody else.
+    priv strangers: u8,
+    /// Remote snapshots that get lost or damaged before anybody could confirm them.
+    priv rots: u8 = 0,
+}
+
+@derive(Eq, Copy)
+priv enum Bug {
+    None,
+    /// Acknowledges an edit before storing it.
+    AckFirst,
+    /// Makes an edit current before storing it, and keeps it when that fails.
+    InstallFirst,
+    /// Treats a failed write as if it had certainly not landed.
+    AssumeAbsent,
+    /// Moves the remote pointer without uploading the snapshot.
+    NoSnapshot,
+    /// Moves the remote pointer without noting that locally first.
+    NoIntent,
+    /// Moves the remote pointer whatever it is by now.
+    NoCondition,
+    /// Notes a new pointer while an unanswered one may still land.
+    NoSettling,
+    /// Confirms the pointer of an earlier upload because it is in place, without its snapshot.
+    TrustPointer,
+    /// Forgets a pointer whose snapshot is damaged, although it is in place or may still land.
+    ForgetDoubt,
+    /// Takes the pointer for its own if just the revision is right.
+    RevisionOnly,
+    /// Uploads over a pointer it does not know.
+    Overwrite,
+    /// Keeps the "write running" flag in the cell, where a disk error forgets it.
+    FlagInCell,
+    /// Believes a write of `slides.md` that belongs to a history since replaced.
+    NoEpoch,
+    /// Hibernates with unfinished uploads and tells nobody.
+    SleepForgetful,
+    /// Does not pick up unfinished uploads after a crash or a disk error.
+    NoResume,
+    /// Gives up after a failed upload.
+    NoRetry,
+    /// Gives up after a failed write of `slides.md`.
+    NoRewrite,
+    /// Trusts a cold start to have left the right file, and never compares it.
+    TrustFile,
+}
+
+/// The next step of a running upload.
+@derive(Eq, Hash, Copy, Show)
+priv enum Stage { Idle, Read, Put, CheckOwn, CheckPending, PublishPending, NoteIntent, PublishOwn, NoteSynced, NoteForeign }
+
+priv fn is_remote(x: Stage) -> bool { x is .Read | .Put | .CheckOwn | .CheckPending | .PublishPending | .PublishOwn }
+
+priv fn is_note(x: Stage) -> bool { x is .NoteIntent | .NoteSynced | .NoteForeign }
+
+@derive(Eq, Hash, Copy)
+priv enum Harm { None, MemoryAhead, MemoryBehind, WentBack, Overwritten, FalseAlarm, FalseSync, LostSynced }
+
+/// Content, as history, branch and revision in one number: two snapshots are the same exactly if
+/// their numbers are. Zero is none. A branch begins where a volume was lost with edits on it.
+priv fn name(history: u8, branch: u8, rev: u8) -> u8 { history << 4 | branch << 2 | rev }
+
+priv fn rev(x: u8) -> u8 { x & 3 }
+
+priv fn history(x: u8) -> u8 { x >> 4 }
+
+/// What somebody else uploads.
+priv const THEIRS: u8 = 29
+
+priv const OURS: u8 = 1
+
+@derive(Eq, Hash, Copy)
+priv struct World {
+    /// The accepted content on the local volume. Zero after losing it.
+    priv disk: u8,
+    /// The content in memory. Zero while hibernating.
+    priv memory: u8,
+    /// The newest revision of this history a client was told is accepted.
+    priv acked: u8,
+    /// What `slides.md` shows, the revision the lane believes, and the write in flight.
+    priv file: u8,
+    priv file_done: u8,
+    priv file_job: u8,
+    /// The cell that claimed the write is gone.
+    priv file_old: bool,
+    /// A write that a buggy slot forgot about, still under way.
+    priv stray: u8,
+    /// Complete remote snapshots, one bit each, and the pointer. The pointer's content is also
+    /// its version.
+    priv objects: u32,
+    priv pointer: u8,
+    priv confirmed: u8,
+    priv intent: u8,
+    priv diverged: u8,
+    /// Pointers to overtake and not to trust, one bit each.
+    priv replaces: u32,
+    /// The upload in flight, and the pointer it last saw.
+    priv job: u8,
+    priv stage: Stage,
+    priv seen: u8,
+    /// It found the snapshot of `intent` damaged.
+    priv doubt: bool,
+    priv job_old: bool,
+    /// A pointer write still under way whose sender has given up on it or is gone.
+    priv wire: u8,
+    priv wire_if: u8,
+    priv orphaned: bool,
+    /// Known to wait for an upload while not in memory.
+    priv backlog: bool,
+    priv background: bool,
+    priv gave_up: bool,
+    priv gave_up_file: bool,
+    priv outage: bool,
+    /// The branch new edits belong to.
+    priv branch: u8,
+    /// The remote store may hold something this volume cannot know about.
+    priv strange: bool,
+    /// Somebody decided to replace the foreign history.
+    priv decided: bool,
+    /// What may still happen. Bounded, so that every run can settle.
+    priv outages: u8,
+    priv crashes: u8,
+    priv faults: u8,
+    priv strangers: u8,
+    priv rots: u8,
+    priv harm: Harm,
+}
+
+@derive(Eq, Copy, Show)
+priv enum How { Lost, Stored, Delayed }
+
+@derive(Eq, Copy, Show)
+priv enum Act {
+    Edit,
+    /// The write fails and stored nothing; reopening works.
+    EditLost,
+    /// The write fails but was stored; reopening works.
+    EditStored,
+    /// The write fails, stored or not, and so does reopening.
+    EditCutOff { stored: bool },
+    FileBegin,
+    FileEnd,
+    FileFail,
+    StrayFile,
+    /// A supervisor asks for a file it can start a preview from.
+    Ensure,
+    UploadBegin,
+    /// The next step of the upload gets its answer.
+    UploadStep,
+    /// The remote store gives none.
+    RemoteFail { how: How },
+    /// The volume fails to store a mark, and `cut` if it does not open again either.
+    NoteFail { stored: bool, cut: bool },
+    /// A pointer write arrives after its sender stopped waiting.
+    WireLands,
+    /// The remote store loses or damages the snapshot of an upload that was not confirmed.
+    Rot,
+    /// Somebody else uploads their history under this ID.
+    Stranger,
+    KeepLocal,
+    TakeRemote,
+    /// The presentation leaves memory to make room, whatever is unfinished.
+    Leave,
+    /// It is woken for its upload only.
+    CatchUp,
+    /// And leaves again afterwards.
+    Rest,
+    /// A request brings the presentation back.
+    Wake,
+    /// The reaper brings it back because work was cut off.
+    PickUp,
+    Crash,
+    /// The process dies and its volume is gone, perhaps with edits that were never uploaded. That
+    /// is the one loss the design allows, and the remote status says how much it would be.
+    LoseVolume,
+    OutageBegins,
+    OutageEnds,
+    /// Nobody does anything. Without it the proofs would assume that somebody always does.
+    Quiet,
+}
+
+@derive(Copy)
+priv struct SlotModel { priv bug: Bug, priv bounds: Bounds, priv supervised: bool }
+
+priv fn bit(x: u8) -> u32 { 1u32 << x }
+
+priv fn hot(s: World) -> bool { s.memory > 0 }
+
+priv fn behind(s: World) -> bool { s.disk > 0 && s.diverged == 0 && rev(s.confirmed) < rev(s.disk) }
+
+priv fn explained(s: World, x: u8) -> bool { x == 0 || x == s.confirmed || x == s.intent || s.replaces & bit(x) != 0 }
+
+priv fn next_edit(s: World) -> u8 { name(history(s.disk), s.branch, rev(s.disk) + 1) }
+
+/// The cell is gone but the slot, with its running work, is not.
+priv fn cut_off(m: SlotModel, mut s: World) {
+    s.memory = 0
+    s.file_done = 0
+    s.background = false
+    s.orphaned = !(m.bug is .NoResume)
+    s.file_old = s.file_job > 0
+    s.job_old = s.job > 0
+    if m.bug is .FlagInCell && s.file_job > 0 {
+        s.stray = s.file_job
+        s.file_job = 0
+        s.file_old = false
+    }
+}
+
+/// The process is gone, with everything that only it knew. Requests it sent are not.
+priv fn crash(m: SlotModel, mut s: World) {
+    s.memory = 0
+    s.file_done = 0
+    s.file_job = 0
+    s.file_old = false
+    s.stray = 0
+    s.background = false
+    s.orphaned = false
+    s.gave_up = false
+    s.gave_up_file = false
+    end_upload(mut s)
+    // The next process reads which presentations are behind from the volume.
+    s.backlog = behind(s) && !(m.bug is .NoResume)
+}
+
+/// Loads the presentation, from the remote store if this volume lost it. False if it cannot.
+priv fn load(m: SlotModel, mut s: World) -> bool {
+    if s.disk == 0 {
+        if s.outage || s.pointer == 0 || s.objects & bit(s.pointer) == 0 { return false }
+        s.disk = s.pointer
+        s.confirmed = s.pointer
+        s.intent = s.pointer
+        s.acked = rev(s.pointer)
+    }
+    s.memory = s.disk
+    s.orphaned = false
+    s.backlog = false
+    s.background = false
+    if m.bug is .TrustFile { s.file_done = rev(s.disk) }
+    true
+}
+
+priv fn end_upload(mut s: World) {
+    s.job = 0
+    s.stage = .Idle
+    s.seen = 0
+    s.doubt = false
+    s.job_old = false
+}
+
+/// A pointer write takes effect if the pointer is still what its sender saw.
+priv fn publish(m: SlotModel, mut s: World, to: u8, expected: u8) -> bool {
+    if s.pointer != expected && !(m.bug is .NoCondition) { return false }
+    let old = s.pointer
+    if old > 0 && history(old) != history(to) && !s.decided { s.harm = .Overwritten }
+    if history(old) == history(to) && rev(old) > rev(to) && !s.strange { s.harm = .WentBack }
+    s.pointer = to
+    true
+}
+
+/// Where an upload goes once its snapshot is there.
+priv fn after_snapshot(m: SlotModel, s: World) -> Stage {
+    if s.seen == s.job || (m.bug is .RevisionOnly && rev(s.seen) == rev(s.job)) { return .NoteSynced }
+    let taken = m.bug is .NoSettling || (m.bug is .TrustPointer && s.intent == s.seen)
+    if s.intent > 0 && s.intent != s.confirmed && s.intent != s.job && !taken { return .CheckPending }
+    if m.bug is .NoIntent { .PublishOwn } else { .NoteIntent }
+}
+
+/// Writes the mark a note stage is about.
+priv fn apply_note(m: SlotModel, mut s: World) {
+    match s.stage {
+        .NoteIntent => {
+            if s.doubt && !(m.bug is .ForgetDoubt) { s.replaces |= bit(s.intent) }
+            // What a new volume would get, if anything.
+            let verified = s.seen == s.confirmed || (s.seen == s.intent && !s.doubt)
+            s.confirmed = if verified && s.replaces & bit(s.seen) == 0 { s.seen } else { 0 }
+            if s.replaces & bit(s.job) != 0 { s.replaces ^= bit(s.job) }
+            s.intent = s.job
+            s.doubt = false
+        }
+        .NoteSynced => {
+            if s.seen != s.job { s.harm = .FalseSync }
+            s.confirmed = s.job
+            s.intent = s.job
+            s.replaces = 0
+        }
+        .NoteForeign => {
+            if !s.strange { s.harm = .FalseAlarm }
+            s.confirmed = 0
+            s.intent = 0
+            s.replaces = 0
+            s.diverged = s.seen
+        }
+        _ => (),
+    }
+}
+
+/// The step succeeds, or is refused by a condition.
+priv fn upload_step(m: SlotModel, mut s: World) -> bool {
+    if s.job == 0 || (is_remote(s.stage) && s.outage) { return false }
+    match s.stage {
+        .Idle => return false,
+        .Read => {
+            s.seen = s.pointer
+            let known = explained(s, s.seen) || s.seen == s.job || m.bug is .Overwrite || (m.bug is .RevisionOnly && rev(s.seen) == rev(s.job))
+            s.stage = if !known { .NoteForeign } else if m.bug is .NoSnapshot { .NoteIntent } else { .Put }
+        }
+        .Put => {
+            let there = s.objects & bit(s.job) != 0
+            s.objects |= bit(s.job)
+            s.stage = if there { .CheckOwn } else { after_snapshot(m, s) }
+        }
+        .CheckOwn => { if s.objects & bit(s.job) != 0 { s.stage = after_snapshot(m, s) } else { fail_upload(m, mut s) } }
+        .CheckPending => {
+            s.doubt = s.objects & bit(s.intent) == 0
+            s.stage = if s.doubt || s.seen == s.intent { .NoteIntent } else { .PublishPending }
+        }
+        .PublishPending => {
+            if publish(m, mut s, s.intent, s.seen) { s.seen = s.intent; s.stage = .NoteIntent } else { fail_upload(m, mut s) }
+        }
+        .PublishOwn => {
+            if publish(m, mut s, s.job, s.seen) { s.seen = s.job; s.stage = .NoteSynced } else { fail_upload(m, mut s) }
+        }
+        .NoteIntent | .NoteSynced | .NoteForeign => {
+            if !hot(s) || s.job_old { fail_upload(m, mut s); return true }
+            apply_note(m, mut s)
+            if s.stage is .NoteIntent { s.stage = .PublishOwn } else { end_upload(mut s) }
+        }
+    }
+    true
+}
+
+priv fn fail_upload(m: SlotModel, mut s: World) {
+    end_upload(mut s)
+    if m.bug is .NoRetry { s.gave_up = true }
+}
+
+priv fn remote_fail(m: SlotModel, mut s: World, how: How) -> bool {
+    if !is_remote(s.stage) { return false }
+    let writes = s.stage is .PublishPending | .PublishOwn
+    if s.outage { if !(how is .Lost) { return false } } else { s.faults -= 1 }
+    let to = if s.stage is .PublishPending { s.intent } else { s.job }
+    match how {
+        .Lost => (),
+        .Stored => {
+            if s.stage is .Put { s.objects |= bit(s.job) } else if writes { let _ = publish(m, mut s, to, s.seen) } else { return false }
+        }
+        .Delayed => {
+            // One late request at a time. A late snapshot changes nothing: it is what its name says.
+            if !writes || s.wire > 0 { return false }
+            s.wire = to
+            s.wire_if = s.seen
+        }
+    }
+    fail_upload(m, mut s)
+    true
+}
+
+priv fn leave(m: SlotModel, mut s: World) {
+    s.memory = 0
+    s.file_done = 0
+    s.background = false
+    s.backlog = behind(s) && !(m.bug is .SleepForgetful)
+}
+
+priv fn step(m: SlotModel, before: World, a: Act) -> Option<World> {
+    let s = before
+    let running = s.file_job > 0 || s.job > 0
+    let ok = match a {
+        .Edit => {
+            if !hot(s) { return .None }
+            s.disk = next_edit(s)
+            s.memory = s.disk
+            s.acked = rev(s.disk)
+            s.background = false
+            true
+        }
+        .EditLost => {
+            if !hot(s) { return .None }
+            s.faults -= 1
+            s.background = false
+            if m.bug is .AckFirst { s.acked = rev(s.disk) + 1 }
+            if m.bug is .InstallFirst { s.memory = next_edit(s) }
+            true
+        }
+        .EditStored => {
+            if !hot(s) { return .None }
+            s.faults -= 1
+            s.background = false
+            s.disk = next_edit(s)
+            if !(m.bug is .AssumeAbsent) { s.memory = s.disk; s.acked = rev(s.disk) }
+            true
+        }
+        .EditCutOff(stored) => {
+            if !hot(s) { return .None }
+            s.faults -= 1
+            if stored { s.disk = next_edit(s) }
+            cut_off(m, mut s)
+            true
+        }
+        .FileBegin => {
+            if !hot(s) || s.background || s.file_job > 0 || s.file_done >= rev(s.memory) || s.gave_up_file { return .None }
+            s.file_job = s.memory
+            true
+        }
+        .FileEnd => {
+            if s.file_job == 0 { return .None }
+            s.file = s.file_job
+            if hot(s) && (!s.file_old || m.bug is .NoEpoch) && rev(s.file_job) > s.file_done { s.file_done = rev(s.file_job) }
+            s.file_job = 0
+            s.file_old = false
+            true
+        }
+        .FileFail => {
+            if s.file_job == 0 { return .None }
+            s.faults -= 1
+            // It was compared first, and found to be something else than was believed.
+            if hot(s) && !s.file_old && s.file_done >= rev(s.file_job) { s.file_done = 0 }
+            s.file_job = 0
+            s.file_old = false
+            if m.bug is .NoRewrite { s.gave_up_file = true }
+            true
+        }
+        .StrayFile => {
+            if s.stray == 0 { return .None }
+            s.file = s.stray
+            s.stray = 0
+            true
+        }
+        .Ensure => {
+            if s.file_job > 0 || (!hot(s) && !load(m, mut s)) { return .None }
+            s.background = false
+            s.file_job = s.memory
+            true
+        }
+        .UploadBegin => {
+            if !hot(s) || s.job > 0 || !behind(s) || s.gave_up { return .None }
+            s.job = s.memory
+            s.stage = .Read
+            true
+        }
+        .UploadStep => upload_step(m, mut s),
+        .RemoteFail(how) => remote_fail(m, mut s, how),
+        .NoteFail { stored, cut } => {
+            if !is_note(s.stage) || !hot(s) || s.job_old { return .None }
+            s.faults -= 1
+            if stored { apply_note(m, mut s) }
+            if cut { cut_off(m, mut s) }
+            fail_upload(m, mut s)
+            true
+        }
+        .WireLands => {
+            if s.wire == 0 { return .None }
+            let _ = publish(m, mut s, s.wire, s.wire_if)
+            s.wire = 0
+            s.wire_if = 0
+            true
+        }
+        .Rot => {
+            // Between uploads, so that every upload can find out.
+            if s.job > 0 || s.intent == 0 || s.intent == s.confirmed || s.objects & bit(s.intent) == 0 { return .None }
+            s.rots -= 1
+            s.objects ^= bit(s.intent)
+            true
+        }
+        .Stranger => {
+            s.strangers -= 1
+            s.strange = true
+            s.pointer = THEIRS
+            s.objects |= bit(THEIRS)
+            true
+        }
+        .KeepLocal => {
+            if !hot(s) || s.diverged == 0 || s.job > 0 || s.outage { return .None }
+            s.background = false
+            // The decision was about another pointer. Now the right one is known.
+            if s.pointer != s.diverged && s.pointer > 0 { s.diverged = s.pointer; return .Some(s) }
+            s.replaces = bit(s.diverged)
+            s.diverged = 0
+            s.confirmed = 0
+            s.intent = 0
+            s.decided = true
+            true
+        }
+        .TakeRemote => {
+            if !hot(s) || s.diverged == 0 || s.job > 0 || s.outage || s.pointer == 0 { return .None }
+            s.background = false
+            if s.pointer != s.diverged { s.diverged = s.pointer; return .Some(s) }
+            if s.objects & bit(s.pointer) == 0 { return .None }
+            s.objects |= bit(s.memory)
+            s.disk = s.pointer
+            s.memory = s.pointer
+            s.confirmed = s.pointer
+            s.intent = s.pointer
+            s.diverged = 0
+            s.acked = rev(s.pointer)
+            s.file_done = 0
+            s.file_old = s.file_job > 0
+            s.branch += 1
+            true
+        }
+        .Leave => {
+            if !hot(s) || running { return .None }
+            leave(m, mut s)
+            true
+        }
+        .CatchUp => {
+            if hot(s) || !s.backlog || s.job > 0 || !behind(s) || !load(m, mut s) { return .None }
+            s.background = true
+            s.job = s.memory
+            s.stage = .Read
+            true
+        }
+        .Rest => {
+            if !s.background || running { return .None }
+            leave(m, mut s)
+            true
+        }
+        .Wake => {
+            if hot(s) && !s.background { return .None }
+            if !hot(s) && !load(m, mut s) { return .None }
+            s.background = false
+            true
+        }
+        .PickUp => s.orphaned && !hot(s) && load(m, mut s),
+        .Crash => { s.crashes -= 1; crash(m, mut s); true }
+        .LoseVolume => {
+            if s.disk == 0 { return .None }
+            s.crashes -= 1
+            // Damage to the newest snapshot is nothing the protocol could prevent.
+            if s.confirmed > 0 && !s.strange && s.rots == m.bounds.rots && (rev(s.pointer) < rev(s.confirmed) || s.objects & bit(s.pointer) == 0) { s.harm = .LostSynced }
+            // The next edits are not the ones that were lost, and a late pointer to those is nothing
+            // a new volume can recognise.
+            s.branch += 1
+            if s.wire > 0 { s.strange = true }
+            s.disk = 0
+            s.file = 0
+            s.acked = 0
+            s.confirmed = 0
+            s.intent = 0
+            s.diverged = 0
+            s.replaces = 0
+            crash(m, mut s)
+            true
+        }
+        .OutageBegins => {
+            if s.outage { return .None }
+            s.outages -= 1
+            s.outage = true
+            true
+        }
+        .OutageEnds => {
+            if !s.outage { return .None }
+            s.outage = false
+            true
+        }
+        .Quiet => true,
+    }
+    if hot(s) && s.memory != s.disk { s.harm = if rev(s.memory) > rev(s.disk) { .MemoryAhead } else { .MemoryBehind } }
+    if ok { .Some(s) } else { .None }
+}
+
+/// Whether the bounds allow offering `a` at all. A bound is not a refusal, so the real code is
+/// never asked to agree with it.
+priv fn affordable(m: SlotModel, s: World, a: Act) -> bool {
+    match a {
+        .Edit => rev(s.disk) < m.bounds.revs,
+        .EditLost | .EditStored | .EditCutOff(_) => rev(s.disk) < m.bounds.revs && s.faults > 0,
+        .FileFail | .NoteFail { .. } => s.faults > 0,
+        .RemoteFail(_) => s.faults > 0 || s.outage,
+        .Crash | .LoseVolume => s.crashes > 0,
+        .OutageBegins => s.outages > 0,
+        .Stranger => s.strangers > 0,
+        .Rot => s.rots > 0,
+        _ => true,
+    }
+}
+
+priv fn report(mut broken: Vec<verify.FailureId>, what: str) {
+    broken.push(verify.FailureId.invariant("slot", .Custom(what.clone())))
+}
+
+impl verify.Model<World, Act> for SlotModel {
+    fn init(m: Self, mut out: Vec<World>) {
+        out.push(World {
+            disk: OURS, memory: OURS, acked: 1, file: 0, file_done: 0, file_job: 0, file_old: false, stray: 0, objects: 0,
+            pointer: 0, confirmed: 0, intent: 0, diverged: 0, replaces: 0, job: 0, stage: .Idle, seen: 0, doubt: false, job_old: false,
+            wire: 0, wire_if: 0, orphaned: false, backlog: false, background: false, gave_up: false, gave_up_file: false,
+            outage: false, branch: 0, strange: false, decided: false, outages: m.bounds.outages, crashes: m.bounds.crashes,
+            faults: m.bounds.faults, strangers: m.bounds.strangers, rots: m.bounds.rots, harm: .None,
+        })
+    }
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        if !(s.harm is .None) { return }
+        let all: [Act; 33] = [
+            .Edit, .EditLost, .EditStored, .EditCutOff(false), .EditCutOff(true), .FileBegin, .FileEnd, .FileFail, .StrayFile,
+            .Ensure, .UploadBegin, .UploadStep, .RemoteFail(.Lost), .RemoteFail(.Stored), .RemoteFail(.Delayed),
+            .NoteFail { stored: false, cut: false }, .NoteFail { stored: false, cut: true }, .NoteFail { stored: true, cut: false },
+            .NoteFail { stored: true, cut: true }, .WireLands, .Rot, .Stranger, .KeepLocal, .TakeRemote, .Leave, .CatchUp, .Rest,
+            .Wake, .PickUp, .Crash, .LoseVolume, .OutageBegins, .OutageEnds,
+        ]
+        for a in all { if affordable(m, s, a) { out.push(a) } }
+        out.push(.Quiet)
+    }
+    fn step(m: Self, s: World, a: Act) -> Option<World> { step(m, s, a) }
+    fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        match s.harm {
+            .None => (),
+            .MemoryAhead => report(mut broken, "memory-ahead"),
+            .MemoryBehind => report(mut broken, "memory-behind"),
+            .WentBack => report(mut broken, "pointer-went-back"),
+            .Overwritten => report(mut broken, "overwritten"),
+            .FalseAlarm => report(mut broken, "false-alarm"),
+            .FalseSync => report(mut broken, "false-sync"),
+            .LostSynced => report(mut broken, "lost-synced"),
+        }
+        if s.disk > 0 && s.acked > rev(s.disk) { report(mut broken, "lost-edit") }
+        if s.pointer > 0 && s.objects & bit(s.pointer) == 0 && s.rots == m.bounds.rots { report(mut broken, "dangling-pointer") }
+        // Whatever else is damaged, what is confirmed was seen whole after it was last in doubt.
+        if s.confirmed > 0 && s.objects & bit(s.confirmed) == 0 { report(mut broken, "hollow-mark") }
+        if s.disk > 0 && s.diverged == 0 && !s.strange && !explained(s, s.pointer) { report(mut broken, "unknown-pointer") }
+        if rev(s.confirmed) > rev(s.disk) || rev(s.intent) > rev(s.disk) { report(mut broken, "mark-ahead") }
+        // What the lane believes is what the file shows. A write in flight may be newer.
+        if hot(s) && s.file_done > 0 && !(history(s.file) == history(s.memory) && rev(s.file) >= s.file_done) { report(mut broken, "false-file") }
+    }
+}
+
+impl verify.Named<Act> for SlotModel { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+
+/// What has to become true again and again, once nothing more goes wrong.
+@derive(Eq, Hash, Copy)
+priv enum Goal {
+    /// The remote store has the newest content, in memory or not, or the presentation says why not.
+    Replicated,
+    /// The file shows the newest content of a presentation somebody uses.
+    Written,
+    /// The file on disk shows the newest content, whether or not the presentation is in memory, so
+    /// a supervisor that asks gets its preview.
+    Ready,
+}
+
+/// Who promises to keep going: the file writer, the uploader, the reaper, the remote store, which
+/// comes back eventually, and a supervisor that wants to start a preview.
+@derive(Eq, Hash, Copy)
+priv enum Law { Files, Uploads, Reaper, Recovery, Supervisor }
+
+impl verify.Temporal<World, Act, Goal, Law> for SlotModel {
+    fn holds(_m: Self, p: Goal, s: World) -> bool {
+        match p {
+            // Somebody else's upload after ours is complete is noticed when there is something new to upload.
+            .Replicated => s.disk == 0 || s.diverged > 0 || s.pointer == s.disk || (s.strange && s.confirmed == s.disk),
+            .Written => !hot(s) || s.background || s.file == s.memory,
+            .Ready => s.file == s.disk,
+        }
+    }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .FileBegin | .FileEnd => .Some(.Files),
+            .UploadBegin | .UploadStep | .CatchUp | .Rest => .Some(.Uploads),
+            .PickUp => .Some(.Reaper),
+            .OutageEnds => .Some(.Recovery),
+            .Ensure => .Some(.Supervisor),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 { match law { .Files => 0, .Uploads => 1, .Reaper => 2, .Recovery => 3, .Supervisor => 4 } }
+    fn properties(m: Self, mut props: Vec<verify.Property<Goal>>, mut fair: Vec<verify.Fairness<Law>>) {
+        for law in [Law.Files, Law.Uploads, Law.Reaper, Law.Recovery] { fair.push(.Weak { law }) }
+        if m.supervised {
+            fair.push(.Weak { law: .Supervisor })
+            props.push(.AlwaysEventually { pred: .Ready })
+        } else {
+            props.push(.AlwaysEventually { pred: .Replicated })
+            props.push(.AlwaysEventually { pred: .Written })
+        }
+    }
+}
+
+// The slot under test --------------------------------------------------------------------------
+
+/// Mistakes in how the runtime could use the slot, to show that conformance notices them.
+@derive(Eq, Copy)
+priv enum Slip { None, SkipReload, ForgetFinish, SkipOrphan, StartSynced, ForgetBacklog, KeepEpoch, SkipNote, AnswerOld }
+
+/// Content that existed, and the model's name for it.
+@derive(Eq)
+priv struct Known { priv id: u8, priv at: domain.Pointer, priv state: domain.State }
+
+/// A pointer write on its way.
+@derive(Eq)
+priv struct Wire { priv to: domain.Pointer, priv expected_etag: Option<str> }
+
+/// The real slot, kernel and transfer between a pretend disk and a pretend remote store. It repeats
+/// the order of calls in `runtime.blood` and `workers.blood`; the rules all come from the real code.
+@derive(Eq)
+priv struct SlotSut {
+    priv slip: Slip,
+    priv config: actor.Config,
+    priv slot: actor.Slot,
+    priv disk: Option<storage.Loaded>,
+    priv now: u64,
+    priv sent: u64,
+    priv epoch: u64,
+    priv acked: u64,
+    /// The document `slides.md` shows.
+    priv file: Option<domain.Document>,
+    priv file_job: Option<actor.FileJob>,
+    priv objects: Vec<domain.Sealed>,
+    priv pointer: Option<domain.Pointer>,
+    priv upload: Option<(actor.UploadJob, actor.Transfer)>,
+    priv wire: Option<Wire>,
+    priv backlog: bool,
+    priv outage: bool,
+    // What the model keeps to itself, repeated here.
+    priv known: Vec<Known>,
+    priv theirs: domain.Sealed,
+    priv branch: u8,
+    priv strange: bool,
+    priv decided: bool,
+    priv left: Bounds,
+    /// A mark was stored that does not fit the presentation.
+    priv unreadable: bool,
+}
+
+/// Longer than every delay, back-off and idle limit, so that time never decides what is possible.
+priv const STEP_NS: u64 = 1_000_000_000_000
+
+priv fn deck() -> domain.PresentationId fails { std.NotFound } {
+    match domain.PresentationId.parse("deck") { .Some(id) => id.clone(), .None => fail std.NotFound {} }
+}
+
+priv fn first(generation: str) -> domain.Snapshot fails { domain.Reject, std.NotFound } {
+    let origin = domain.Origin { generation: generation.clone(), op_id: "create", title: generation.clone() }
+    domain.Kernel.load(generation, domain.State.create(domain.starter_document(generation))?, domain.Ledger.new()).snapshot(deck()?, origin)
+}
+
+priv fn new_sut(slip: Slip, bounds: Bounds) -> SlotSut fails { domain.Reject, std.NotFound } {
+    let ours = first("g0")?
+    let theirs = first("g1")?
+    let loaded = storage.Loaded.of(ours, .{})
+    let slot = actor.Slot.new()
+    slot.start(loaded, 1, 0)
+    SlotSut {
+        slip, config: actor.Config { workspace_dir: "/work" }, slot, disk: .Some(loaded), now: 0, sent: 0, epoch: 1, acked: 1,
+        file: .None, file_job: .None, objects: [], pointer: .None, upload: .None, wire: .None, backlog: false, outage: false,
+        known: [Known { id: OURS, at: ours.seal().at, state: ours.state.clone() }, Known { id: THEIRS, at: theirs.seal().at, state: theirs.state.clone() }],
+        theirs: theirs.seal(), branch: 0, strange: false, decided: false, left: bounds, unreadable: false,
+    }
+}
+
+priv fn refuse<T: std.Clone>(o: Option<T>) -> T fails { verify.Refused } { match o { .Some(x) => x.clone(), .None => fail verify.Refused {} } }
+
+priv fn seal(l: storage.Loaded) -> domain.Sealed fails { verify.Refused } {
+    let .Ok(id) = (try deck()) else { fail verify.Refused {} }
+    domain.Kernel.load(l.origin.generation, l.state.clone(), l.ledger.clone()).snapshot(id, l.origin).seal()
+}
+
+/// The model's name for a pointer, or one no model state has.
+priv fn name_of(sut: SlotSut, at: Option<domain.Pointer>) -> u8 {
+    let .Some(p) = at else { return 0 }
+    for k in sut.known { if k.at == p { return k.id } }
+    255
+}
+
+/// The next edit, decided by the live kernel.
+priv fn decide(mut sut: SlotSut) -> domain.Commit fails { verify.Refused } {
+    if !sut.slot.is_hot() { fail verify.Refused {} }
+    sut.slot.cells[0].background = false
+    let rev = sut.slot.cells[0].rev()
+    let edit: domain.Edit = .SetDeck { title: "edit ${sut.sent}", theme: .Default, default_layout: .Default }
+    let r = domain.Request { op_id: "op${sut.sent}", session: "ada", op: .Edit { guard: .Revision(rev), edit } }
+    sut.sent += 1
+    match (try sut.slot.cells[0].kernel.decide(r, .None, sut.now)) {
+        .Ok(.Store(commit)) => commit.clone(),
+        _ => fail verify.Refused {},
+    }
+}
+
+priv fn store(mut sut: SlotSut, c: domain.Commit) fails { verify.Refused } {
+    let next = refuse(sut.disk)?
+    if next.state.rev + 1 != c.state.rev { fail verify.Refused {} }
+    next.state = c.state.clone()
+    next.ledger.record(c.receipt.clone(), c.displaced)
+    let at = seal(next)?.at
+    let line: u8 = if at.generation == "g0" { 0 } else { 1 }
+    sut.known.push(Known { id: name(line, sut.branch, c.state.rev.to_u8()), at, state: c.state.clone() })
+    sut.disk = .Some(next)
+}
+
+/// Reopens the disk after a failed write.
+priv fn reopen(mut sut: SlotSut) {
+    if sut.slip is .SkipReload { return }
+    let .Some(l) = sut.disk else { return }
+    for cell in mut sut.slot.cells { let _ = cell.reload(l, sut.now, sut.config) }
+}
+
+priv fn orphan(mut sut: SlotSut) {
+    sut.slot.orphan()
+    if sut.slip is .SkipOrphan { sut.slot.orphaned = false }
+}
+
+priv fn restart(mut sut: SlotSut) {
+    sut.slot = actor.Slot.new()
+    sut.file_job = .None
+    sut.upload = .None
+    sut.backlog = if sut.disk is .Some(l) { l.remote.is_behind(l.state.rev) } else { false }
+}
+
+priv fn start(mut sut: SlotSut, l: storage.Loaded) {
+    if !(sut.slip is .KeepEpoch) { sut.epoch += 1 }
+    let seen = l.clone()
+    if sut.slip is .StartSynced { seen.remote = if sut.pointer is .Some(p) { storage.RemoteMark.synced(p) } else { seen.remote.clone() } }
+    sut.slot.start(seen, sut.epoch, sut.now)
+    sut.backlog = false
+}
+
+/// Brings the presentation back, from the remote store if the volume lost it.
+priv fn bring_back(mut sut: SlotSut) fails { verify.Refused } {
+    if sut.slot.is_hot() { fail verify.Refused {} }
+    if sut.disk is .None {
+        if sut.outage { fail verify.Refused {} }
+        let at = refuse(sut.pointer)?
+        let s = fetch(sut, at)?
+        sut.disk = .Some(storage.Loaded.of(s, storage.RemoteMark.synced(at)))
+        sut.acked = at.rev
+    }
+    let l = refuse(sut.disk)?
+    start(mut sut, l)
+}
+
+priv fn fetch(sut: SlotSut, at: domain.Pointer) -> domain.Snapshot fails { verify.Refused } {
+    let .Ok(id) = (try deck()) else { fail verify.Refused {} }
+    for o in sut.objects { if o.at == at && (try domain.Snapshot.open(std.bytes.of_str(o.text), id, at)) is .Ok(s) { return s.clone() } }
+    fail verify.Refused {}
+}
+
+priv fn has(sut: SlotSut, at: domain.Pointer) -> bool {
+    for o in sut.objects { if o.at == at { return true } }
+    false
+}
+
+priv fn etag(at: Option<domain.Pointer>) -> Option<str> { if at is .Some(p) { .Some("${p.generation}/${p.checksum}") } else { .None } }
+
+priv fn send_pointer(mut sut: SlotSut, w: Wire) -> actor.Answer {
+    if etag(sut.pointer) != w.expected_etag { return .Refused }
+    sut.pointer = .Some(w.to.clone())
+    .Published(etag(sut.pointer) ?? "")
+}
+
+priv fn write_mark(mut sut: SlotSut, mark: storage.RemoteMark) {
+    let .Some(l) = sut.disk else { return }
+    let .Ok(id) = (try deck()) else { return }
+    let next = storage.Loaded { remote: mark.clone(), ..l.clone() }
+    // The next process has to be able to read it.
+    if (try next.validate(id)) is .Err(_) { sut.unreadable = true }
+    sut.disk = .Some(next)
+}
+
+/// What the pretend remote store and disk make of a call.
+priv fn perform(mut sut: SlotSut, job: actor.UploadJob, call: actor.Call) -> actor.Answer {
+    match call {
+        .ReadPointer => {
+            let .Some(at) = sut.pointer else { return .Pointer(.None) }
+            .Pointer(.Some(storage.Latest { at: at.clone(), etag: etag(sut.pointer) ?? "" }))
+        }
+        .PutSnapshot => {
+            if has(sut, job.snapshot.at) { return .Refused }
+            sut.objects.push(job.snapshot.clone())
+            .Done
+        }
+        .CheckOwn => if has(sut, job.snapshot.at) { .Done } else { .Refused },
+        .CheckPending(at) => if has(sut, at) { .Done } else { .Refused },
+        .PublishPending { to, expected_etag } | .PublishOwn { to, expected_etag } => send_pointer(mut sut, Wire { to: to.clone(), expected_etag: expected_etag.clone() }),
+        .NoteIntent(mark) | .NoteSynced(mark) | .NoteForeign(mark) => {
+            if !sut.slot.may_note(job.epoch) { return .LocalFailure }
+            if !(sut.slip is .SkipNote) { write_mark(mut sut, mark) }
+            sut.slot.note(mark)
+            .Done
+        }
+        .End(_) => .Refused,
+    }
+}
+
+priv fn proceed(mut sut: SlotSut, job: actor.UploadJob, before: actor.Transfer, answer: actor.Answer) {
+    let t = before.clone()
+    t.answer(answer)
+    if t.next is .End(ending) {
+        if !(sut.slip is .ForgetFinish) { sut.slot.finish_upload(ending, sut.now, sut.config) }
+        sut.upload = .None
+    } else { sut.upload = .Some((job.clone(), t)) }
+}
+
+priv fn begin_upload(mut sut: SlotSut) fails { verify.Refused } {
+    let .Ok(id) = (try deck()) else { fail verify.Refused {} }
+    let job = refuse(sut.slot.begin_upload(id, sut.now))?
+    let t = actor.Transfer.new(job.snapshot.at, job.mark)
+    sut.upload = .Some((job, t))
+}
+
+priv fn lose_answer(mut sut: SlotSut, how: How) fails { verify.Refused } {
+    let (job, t) = refuse(sut.upload)?
+    if !is_remote(stage_of(t.next)) { fail verify.Refused {} }
+    if sut.outage { if !(how is .Lost) { fail verify.Refused {} } } else { sut.left.faults -= 1 }
+    let write: Option<Wire> = match t.next {
+        .PublishPending { to, expected_etag } | .PublishOwn { to, expected_etag } => .Some(Wire { to: to.clone(), expected_etag: expected_etag.clone() }),
+        _ => .None,
+    }
+    match how {
+        .Lost => (),
+        .Stored => {
+            if write is .None && !(t.next is .PutSnapshot) { fail verify.Refused {} }
+            let _ = perform(mut sut, job, t.next)
+        }
+        .Delayed => {
+            if write is .None || sut.wire is .Some(_) { fail verify.Refused {} }
+            sut.wire = write.clone()
+        }
+    }
+    proceed(mut sut, job, t, .NoAnswer("no answer"))
+}
+
+priv fn note_fail(mut sut: SlotSut, stored: bool, cut: bool) fails { verify.Refused } {
+    let (job, t) = refuse(sut.upload)?
+    let mark: storage.RemoteMark = match t.next {
+        .NoteIntent(mark) | .NoteSynced(mark) | .NoteForeign(mark) => mark.clone(),
+        _ => fail verify.Refused {},
+    }
+    if !sut.slot.may_note(job.epoch) { fail verify.Refused {} }
+    sut.left.faults -= 1
+    if stored { write_mark(mut sut, mark) }
+    if cut { orphan(mut sut) } else { reopen(mut sut) }
+    proceed(mut sut, job, t, .LocalFailure)
+}
+
+/// Gives up the memory, and remembers what is unfinished.
+priv fn rest(mut sut: SlotSut, r: actor.Rest) fails { verify.Refused } {
+    if r is .Stays { fail verify.Refused {} }
+    if r is .Behind && !(sut.slip is .ForgetBacklog) { sut.backlog = true }
+}
+
+/// The foreign pointer a decision is about.
+priv fn undecided(sut: SlotSut) -> domain.Pointer fails { verify.Refused } {
+    if !sut.slot.is_hot() || sut.slot.remote_running { fail verify.Refused {} }
+    refuse(sut.slot.cells[0].mark.diverged)?
+}
+
+priv fn take_remote(mut sut: SlotSut) fails { verify.Refused } {
+    let seen = undecided(sut)?
+    if sut.outage { fail verify.Refused {} }
+    sut.slot.cells[0].background = false
+    let there = refuse(sut.pointer)?
+    if has_moved(mut sut, seen) { return }
+    let theirs = fetch(sut, there)?
+    let ours = seal(refuse(sut.disk)?)?
+    if !has(sut, ours.at) { sut.objects.push(ours) }
+    let l = storage.Loaded.of(theirs, storage.RemoteMark.synced(there))
+    sut.disk = .Some(l.clone())
+    sut.slot.cells = []
+    start(mut sut, l)
+    sut.acked = there.rev
+    sut.branch += 1
+}
+
+/// Whether the remote pointer is not the one a decision is about. Then that is noted.
+priv fn has_moved(mut sut: SlotSut, seen: domain.Pointer) -> bool {
+    let .Some(there) = sut.pointer.clone() else { return false }
+    if there == seen { return false }
+    let mark = storage.RemoteMark { diverged: .Some(there) }
+    write_mark(mut sut, mark)
+    sut.slot.note(mark)
+    true
+}
+
+/// What a supervisor hears that asked for the write `job`, which is finished. It must be told to
+/// start exactly if the file shows what is accepted right now, and the status has to say the same.
+priv fn check_answer(sut: SlotSut, job: actor.FileJob) fails { verify.Refused } {
+    let here = sut.slot.is_hot() && sut.slot.epoch == job.epoch
+    let answer = sut.slot.readiness(job)
+    if sut.slip is .AnswerOld && here && sut.slot.cells[0].file.error is .None {
+        answer = .Ready { generation: "", epoch: job.epoch, rev: sut.slot.cells[0].file.done_rev, restart_rev: 0 }
+    }
+    if answer is .Pending(_) { if here && sut.slot.cells[0].is_ready() { fail verify.Refused {} }; return }
+    if !here || !sut.slot.cells[0].is_ready() { fail verify.Refused {} }
+    let state = sut.slot.cells[0].kernel.state
+    let current = answer is .Ready { rev, epoch, .. } && rev == state.rev && epoch == job.epoch
+    if !current || sut.file != .Some(state.document.clone()) { fail verify.Refused {} }
+}
+
+priv fn act(mut sut: SlotSut, a: Act) fails { verify.Refused } {
+    sut.now += STEP_NS
+    match a {
+        .Edit => {
+            let c = decide(mut sut)?
+            store(mut sut, c)?
+            sut.slot.cells[0].accept(c, sut.now, sut.config)
+            sut.acked = c.state.rev
+        }
+        .EditLost => {
+            let _ = decide(mut sut)?
+            sut.left.faults -= 1
+            reopen(mut sut)
+        }
+        .EditStored => {
+            let c = decide(mut sut)?
+            sut.left.faults -= 1
+            store(mut sut, c)?
+            reopen(mut sut)
+            // It is acknowledged because the reopened ledger has it.
+            for r in sut.slot.cells[0].kernel.ledger.receipts { if r.op_id == c.receipt.op_id { sut.acked = c.state.rev } }
+        }
+        .EditCutOff(stored) => {
+            let c = decide(mut sut)?
+            sut.left.faults -= 1
+            if stored { store(mut sut, c)? }
+            orphan(mut sut)
+        }
+        .FileBegin => sut.file_job = .Some(refuse(sut.slot.begin_file(sut.now))?),
+        .FileEnd => {
+            let job = refuse(sut.file_job)?
+            sut.file = .Some(job.document.clone())
+            let _ = sut.slot.finish_file(job, .HotReload, .None, sut.now, sut.config)
+            sut.file_job = .None
+            check_answer(sut, job)?
+        }
+        .FileFail => {
+            let job = refuse(sut.file_job)?
+            sut.left.faults -= 1
+            let _ = sut.slot.finish_file(job, .HotReload, .Some("disk full"), sut.now, sut.config)
+            sut.file_job = .None
+            check_answer(sut, job)?
+        }
+        // The real slot has no such thing: its running flag outlives the cell.
+        .StrayFile => fail verify.Refused {},
+        .Ensure => {
+            if sut.slot.file_running { fail verify.Refused {} }
+            if !sut.slot.is_hot() { bring_back(mut sut)? }
+            sut.slot.cells[0].background = false
+            sut.file_job = .Some(refuse(sut.slot.claim_file())?)
+        }
+        .UploadBegin => begin_upload(mut sut)?,
+        .UploadStep => {
+            let (job, t) = refuse(sut.upload)?
+            if sut.outage && is_remote(stage_of(t.next)) { fail verify.Refused {} }
+            let answer = perform(mut sut, job, t.next)
+            proceed(mut sut, job, t, answer)
+        }
+        .RemoteFail(how) => lose_answer(mut sut, how)?,
+        .NoteFail { stored, cut } => note_fail(mut sut, stored, cut)?,
+        .WireLands => {
+            let _ = send_pointer(mut sut, refuse(sut.wire)?)
+            sut.wire = .None
+        }
+        .Rot => {
+            let mark = refuse(sut.disk)?.remote
+            let at = refuse(mark.intent)?
+            if sut.upload is .Some(_) || mark.intent == mark.confirmed || !has(sut, at) { fail verify.Refused {} }
+            sut.left.rots -= 1
+            sut.objects.retain { o => o.at != at }
+        }
+        .Stranger => {
+            sut.left.strangers -= 1
+            sut.strange = true
+            sut.pointer = .Some(sut.theirs.at.clone())
+            if !has(sut, sut.theirs.at) { sut.objects.push(sut.theirs.clone()) }
+        }
+        .KeepLocal => {
+            let seen = undecided(sut)?
+            if sut.outage { fail verify.Refused {} }
+            sut.slot.cells[0].background = false
+            if !has_moved(mut sut, seen) {
+                let mark = storage.RemoteMark { replaces: [seen] }
+                write_mark(mut sut, mark)
+                sut.slot.note(mark)
+                for c in mut sut.slot.cells { c.remote = actor.Lane { done_rev: 0, due_ns: sut.now } }
+                sut.decided = true
+            }
+        }
+        .TakeRemote => take_remote(mut sut)?,
+        .Leave => rest(mut sut, sut.slot.evict(sut.now))?,
+        .CatchUp => {
+            if !sut.backlog || sut.disk is .None { fail verify.Refused {} }
+            bring_back(mut sut)?
+            sut.slot.cells[0].background = true
+            begin_upload(mut sut)?
+        }
+        .Rest => {
+            if !sut.slot.is_hot() || !sut.slot.cells[0].background { fail verify.Refused {} }
+            rest(mut sut, sut.slot.hibernate(sut.now, true, sut.config))?
+        }
+        .Wake => {
+            if sut.slot.is_hot() && !sut.slot.cells[0].background { fail verify.Refused {} }
+            if !sut.slot.is_hot() { bring_back(mut sut)? }
+            sut.slot.cells[0].background = false
+        }
+        .PickUp => {
+            if !sut.slot.orphaned { fail verify.Refused {} }
+            bring_back(mut sut)?
+        }
+        .Crash => { sut.left.crashes -= 1; restart(mut sut) }
+        .LoseVolume => {
+            if sut.disk is .None { fail verify.Refused {} }
+            sut.left.crashes -= 1
+            sut.disk = .None
+            sut.file = .None
+            sut.acked = 0
+            sut.branch += 1
+            if sut.wire is .Some(_) { sut.strange = true }
+            restart(mut sut)
+        }
+        .OutageBegins => {
+            if sut.outage { fail verify.Refused {} }
+            sut.left.outages -= 1
+            sut.outage = true
+        }
+        .OutageEnds => {
+            if !sut.outage { fail verify.Refused {} }
+            sut.outage = false
+        }
+        .Quiet => (),
+    }
+    sut.slot.outbox = []
+}
+
+priv fn stage_of(c: actor.Call) -> Stage {
+    match c {
+        .ReadPointer => .Read,
+        .PutSnapshot => .Put,
+        .CheckOwn => .CheckOwn,
+        .CheckPending(_) => .CheckPending,
+        .PublishPending { .. } => .PublishPending,
+        .NoteIntent(_) => .NoteIntent,
+        .PublishOwn { .. } => .PublishOwn,
+        .NoteSynced(_) => .NoteSynced,
+        .NoteForeign(_) => .NoteForeign,
+        .End(_) => .Idle,
+    }
+}
+
+priv fn name_document(sut: SlotSut, d: domain.Document) -> u8 {
+    for k in sut.known { if k.state.document == d { return k.id } }
+    255
+}
+
+priv fn name_state(sut: SlotSut, s: domain.State) -> u8 {
+    for k in sut.known { if k.state == s { return k.id } }
+    255
+}
+
+priv fn observe(sut: SlotSut) -> World {
+    let w = World {
+        disk: 0, memory: 0, acked: sut.acked.to_u8(), file: 0, file_done: 0, file_job: 0, file_old: false, stray: 0, objects: 0,
+        pointer: name_of(sut, sut.pointer), confirmed: 0, intent: 0, diverged: 0, replaces: 0, job: 0, stage: .Idle, seen: 0, doubt: false, job_old: false,
+        wire: 0, wire_if: 0, orphaned: sut.slot.orphaned, backlog: sut.backlog, background: false, gave_up: false, gave_up_file: false,
+        outage: sut.outage, branch: sut.branch, strange: sut.strange, decided: sut.decided, outages: sut.left.outages,
+        crashes: sut.left.crashes, faults: sut.left.faults, strangers: sut.left.strangers, rots: sut.left.rots, harm: .None,
+    }
+    if sut.file is .Some(d) { w.file = name_document(sut, d) }
+    if sut.disk is .Some(l) {
+        w.disk = name_state(sut, l.state)
+        w.confirmed = name_of(sut, l.remote.confirmed)
+        w.intent = name_of(sut, l.remote.intent)
+        w.diverged = name_of(sut, l.remote.diverged)
+        for p in l.remote.replaces { w.replaces |= bit(name_of(sut, .Some(p.clone())) % 32) }
+        if sut.unreadable { w.confirmed = 255 }
+        // The cell has to know exactly what the disk says.
+        for c in sut.slot.cells { if c.mark != l.remote { w.confirmed = 255 } }
+    }
+    for c in sut.slot.cells {
+        w.memory = name_state(sut, c.kernel.state)
+        w.file_done = c.file.done_rev.to_u8()
+        w.background = c.background
+    }
+    let here = sut.slot.is_hot()
+    if sut.file_job is .Some(j) && sut.slot.file_running {
+        w.file_job = name_document(sut, j.document)
+        w.file_old = !here || j.epoch != sut.slot.epoch
+    }
+    if sut.upload is .Some(u) && sut.slot.remote_running {
+        w.job = name_of(sut, .Some(u.0.snapshot.at.clone()))
+        w.job_old = !here || u.0.epoch != sut.slot.epoch
+        w.stage = stage_of(u.1.next)
+        if u.1.next is .NoteIntent(mark) && sut.disk is .Some(l) && l.remote.intent is .Some(p) { w.doubt = mark.replaces.contains(p) }
+        w.seen = name_of(sut, if u.1.latest is .Some(l) { .Some(l.at.clone()) } else { .None })
+    }
+    if sut.wire is .Some(x) {
+        w.wire = name_of(sut, .Some(x.to.clone()))
+        for k in sut.known { if etag(.Some(k.at.clone())) == x.expected_etag { w.wire_if = k.id } }
+    }
+    for o in sut.objects { w.objects |= bit(name_of(sut, .Some(o.at.clone())) % 32) }
+    w
+}
+
+/// Runs the slot along paths that mostly share their beginning, and keeps every state on the way.
+/// Every edge of the model is still a real step from a real state.
+priv struct Driver { priv states: Vec<SlotSut>, priv path: Vec<Act>, priv at: u64 }
+
+priv fn drive(slip: Slip, bounds: Bounds) -> Driver fails { domain.Reject, std.NotFound } { Driver { states: [new_sut(slip, bounds)?], path: [], at: 0 } }
+
+impl verify.Sut<World, Act> for Driver {
+    fn reset(mut sut: Self) { sut.at = 0 }
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        if sut.at < sut.path.len() && sut.path[sut.at] == a { sut.at += 1; return }
+        let next = sut.states[sut.at].clone()
+        act(mut next, a)?
+        sut.path.truncate(sut.at)
+        sut.states.truncate(sut.at + 1)
+        sut.path.push(a)
+        sut.states.push(next)
+        sut.at += 1
+    }
+    fn observe(sut: Self) -> World { observe(sut.states[sut.at]) }
+}
+
+// Proofs ---------------------------------------------------------------------------------------
+
+priv fn options() -> verify.ExploreOptions { .{ name: "slot", max_states: .Some(6_000_000) } }
+
+priv fn spec(bug: Bug, bounds: Bounds) -> verify.Spec<SlotModel, World, Act, verify.Exact<SlotModel, World>> {
+    verify.spec<SlotModel, World, Act>(SlotModel { bug, bounds, supervised: false })
+}
+
+priv fn supervised(bug: Bug, bounds: Bounds) -> verify.Spec<SlotModel, World, Act, verify.Exact<SlotModel, World>> {
+    verify.spec<SlotModel, World, Act>(SlotModel { bug, bounds, supervised: true })
+}
+
+/// Edits that overtake uploads twice, an outage, a crash or lost volume, and two more faults.
+priv const FAULTY: Bounds = Bounds { revs: 3, outages: 1, crashes: 1, faults: 2, strangers: 0 }
+
+/// One of everything, with somebody else's history as well.
+priv const SHARED: Bounds = Bounds { revs: 2, outages: 1, crashes: 1, faults: 1, strangers: 1 }
+
+/// Uploads whose snapshot is lost before they are confirmed, again and again overtaken.
+priv const ROTTEN: Bounds = Bounds { revs: 3, outages: 0, crashes: 1, faults: 2, strangers: 0, rots: 2 }
+
+priv fn check_safe(bounds: Bounds, expected: (u64, u64)) needs { std.test.Asserts } {
+    let explored = spec(.None, bounds).try_explore(options())
+    explored.verdict.assert_proved()
+    if explored.verdict is .Proved { stats: .Graph { states, edges, .. } } { assert (states, edges) == expected }
+}
+
+test "nothing acknowledged is ever lost, in any order of events" { check_safe(FAULTY, (1_198_105, 6_743_099)) }
+
+test "nothing counts as uploaded whose snapshot is damaged, and it raises no false alarm" { check_safe(ROTTEN, (1_258_372, 6_114_318)) }
+
+test "and nobody's history is overwritten unasked" { check_safe(SHARED, (266_990, 1_447_037)) }
+
+test "every copy catches up once the remote store is back, in memory or not" {
+    let sp = spec(.None, SHARED)
+    let explored = sp.try_explore(options())
+    sp.liveness(explored.space, .{ name: "slot" })
+}
+
+test "a damaged snapshot is overtaken by the next edit or uploaded again" {
+    let sp = spec(.None, ROTTING)
+    let explored = sp.try_explore(options())
+    sp.liveness(explored.space, .{ name: "slot" })
+}
+
+test "a supervisor that asks gets a current file, even for a presentation that is not in memory" {
+    let sp = supervised(.None, SHARED)
+    let explored = sp.try_explore(options())
+    sp.liveness(explored.space, .{ name: "slot" })
+}
+
+// Conformance runs a real edit or upload on every edge, so each run takes a part of the story.
+
+priv const LATE: Bounds = Bounds { revs: 2, outages: 0, crashes: 1, faults: 1, strangers: 0 }
+
+priv const FOREIGN: Bounds = Bounds { revs: 2, outages: 0, crashes: 0, faults: 1, strangers: 1 }
+
+priv const LOST: Bounds = Bounds { revs: 2, outages: 0, crashes: 1, faults: 0, strangers: 1 }
+
+priv const AWAY: Bounds = Bounds { revs: 2, outages: 1, crashes: 1, faults: 0, strangers: 0 }
+
+priv const ROTTING: Bounds = Bounds { revs: 2, outages: 0, crashes: 0, faults: 2, strangers: 0, rots: 1 }
+
+priv fn check_conforms(bounds: Bounds) needs { std.test.Asserts } fails { domain.Reject, std.NotFound } {
+    let sp = spec(.None, bounds)
+    let explored = sp.try_explore(options())
+    let sut = drive(.None, bounds)?
+    sp.conform(explored.space, mut sut, .{ name: "slot" })
+}
+
+test "the real slot conforms on every edge: faults and requests that outlive their process" { check_conforms(LATE)? }
+
+test "the real slot conforms on every edge: faults and somebody else's history" { check_conforms(FOREIGN)? }
+
+test "the real slot conforms on every edge: lost volumes and somebody else's history" { check_conforms(LOST)? }
+
+test "the real slot conforms on every edge: outages and lost volumes" { check_conforms(AWAY)? }
+
+test "the real slot conforms on every edge: faults and damaged snapshots" { check_conforms(ROTTING)? }
+
+/// Small bounds in which every planted bug shows.
+priv const TINY: Bounds = Bounds { revs: 3, outages: 0, crashes: 1, faults: 1, strangers: 0 }
+
+priv fn unsafe_with(name: str, bug: Bug, bounds: Bounds, harm: str) -> verify.BreakVerdict {
+    verify.breaks(name, spec(bug, bounds).try_explore(options()).verdict, op: .Some("slot"), kind: .Some(.Custom(harm.clone())))
+}
+
+priv fn stuck_with(name: str, sp: verify.Spec<SlotModel, World, Act, verify.Exact<SlotModel, World>>) -> verify.BreakVerdict {
+    let explored = sp.try_explore(options())
+    verify.breaks(name, sp.try_liveness(explored.space, .{ name: "slot" }), op: .None, kind: .Some(.Liveness))
+}
+
+test "every planted protocol bug is caught" {
+    verify.assert_all_break([
+        unsafe_with("ack_first", .AckFirst, TINY, "lost-edit"),
+        unsafe_with("install_first", .InstallFirst, TINY, "memory-ahead"),
+        unsafe_with("assume_absent", .AssumeAbsent, TINY, "memory-behind"),
+        unsafe_with("no_snapshot", .NoSnapshot, TINY, "dangling-pointer"),
+        unsafe_with("no_intent", .NoIntent, TINY, "unknown-pointer"),
+        unsafe_with("no_condition", .NoCondition, TINY, "pointer-went-back"),
+        unsafe_with("no_settling", .NoSettling, TINY, "unknown-pointer"),
+        unsafe_with("trust_pointer", .TrustPointer, ROTTEN, "hollow-mark"),
+        unsafe_with("forget_doubt", .ForgetDoubt, ROTTEN, "unknown-pointer"),
+        unsafe_with("revision_only", .RevisionOnly, SHARED, "false-sync"),
+        unsafe_with("overwrite", .Overwrite, SHARED, "overwritten"),
+        unsafe_with("flag_in_cell", .FlagInCell, TINY, "false-file"),
+        unsafe_with("no_epoch", .NoEpoch, SHARED, "false-file"),
+        unsafe_with("trust_file", .TrustFile, TINY, "false-file"),
+    ])
+}
+
+test "every planted bug that only stops progress is caught" {
+    verify.assert_all_break([
+        stuck_with("sleep_forgetful", spec(.SleepForgetful, TINY)),
+        stuck_with("no_resume", spec(.NoResume, TINY)),
+        stuck_with("no_retry", spec(.NoRetry, TINY)),
+        stuck_with("no_rewrite", spec(.NoRewrite, TINY)),
+    ])
+}
+
+/// The same presentation, with a supervisor's goal and nobody who asks. If this were provable, the
+/// goal would say nothing.
+@derive(Copy)
+priv struct Unasked { priv inner: SlotModel }
+
+impl verify.Model<World, Act> for Unasked {
+    fn init(m: Self, mut out: Vec<World>) { verify.Model.init(m.inner, mut out) }
+    fn actions(m: Self, s: World, mut out: Vec<Act>) { verify.Model.actions(m.inner, s, mut out) }
+    fn step(m: Self, s: World, a: Act) -> Option<World> { step(m.inner, s, a) }
+    fn check(_m: Self, _s: World, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<Act> for Unasked { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+
+impl verify.Temporal<World, Act, Goal, Law> for Unasked {
+    fn holds(m: Self, p: Goal, s: World) -> bool { verify.Temporal.holds(m.inner, p, s) }
+    fn law(m: Self, a: Act) -> Option<Law> { verify.Temporal.law(m.inner, a) }
+    fn law_bit(m: Self, law: Law) -> u8 { verify.Temporal.law_bit(m.inner, law) }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Goal>>, mut fair: Vec<verify.Fairness<Law>>) {
+        for law in [Law.Files, Law.Uploads, Law.Reaper, Law.Recovery] { fair.push(.Weak { law }) }
+        props.push(.AlwaysEventually { pred: .Ready })
+    }
+}
+
+test "a presentation that is not in memory can have an old file until somebody asks" {
+    let sp = verify.spec<Unasked, World, Act>(Unasked { inner: SlotModel { bug: .None, bounds: TINY, supervised: true } })
+    let explored = sp.try_explore(options())
+    verify.assert_all_break([verify.breaks("nobody_asks", sp.try_liveness(explored.space, .{ name: "slot" }), op: .None, kind: .Some(.Liveness))])
+}
+
+priv fn slipped(name: str, slip: Slip, bounds: Bounds) -> verify.BreakVerdict fails { domain.Reject, std.NotFound } {
+    let sp = spec(.None, bounds)
+    let explored = sp.try_explore(options())
+    let sut = drive(slip, bounds)?
+    verify.breaks(name, sp.try_conform(explored.space, mut sut, .{ name: "slot" }), .{})
+}
+
+test "the conformance check notices a runtime that uses the slot wrongly" {
+    verify.assert_all_break([
+        slipped("skip_reload", .SkipReload, LATE)?,
+        slipped("forget_finish", .ForgetFinish, LATE)?,
+        slipped("skip_orphan", .SkipOrphan, LATE)?,
+        slipped("start_synced", .StartSynced, LATE)?,
+        slipped("forget_backlog", .ForgetBacklog, LATE)?,
+        slipped("keep_epoch", .KeepEpoch, LATE)?,
+        slipped("skip_note", .SkipNote, LATE)?,
+        slipped("answer_old", .AnswerOld, LATE)?,
+    ])
+}

@@ -1,0 +1,290 @@
+namespace domain
+
+pub const MAX_PROPOSALS: u64 = 64
+/// Encoded bytes all waiting proposals may take together.
+pub const MAX_PROPOSAL_BYTES: u64 = 262_144
+/// Encoded bytes of one request. The largest valid edit fits several times.
+pub const MAX_REQUEST: u64 = 262_144
+/// Encoded bytes of a whole [[State]], which is stored again with every accepted operation.
+pub const MAX_STATE: u64 = 1_048_576
+
+/// What the caller saw when it wrote an operation.
+@derive(std.Json, Eq, Show, Copy)
+pub enum Guard {
+    /// The document has not changed since this revision. For structural edits.
+    @std.Json(rename_all: "kebab-case") Revision { rev: u64 },
+    /// The edited target is still at this version. For content edits.
+    Version { version: u64 },
+}
+
+/// A change somebody suggests, usually an AI.
+@derive(std.Json, Eq, Show)
+pub struct Draft {
+    pub id: str,
+    pub author: str,
+    pub note: str,
+    /// The revision the author read.
+    pub base_rev: u64,
+    pub guard: Guard,
+    pub edit: Edit,
+}
+
+/// A draft that waits, durably, until a person accepts or discards it. It never changes.
+@derive(std.Json, Eq, Show)
+pub struct Proposal {
+    pub generation: u64,
+    /// The request that brought it.
+    pub op_id: str,
+    /// Of `op_id` and `draft`.
+    pub checksum: str,
+    pub draft: Draft,
+}
+
+/// Names what a reviewer actually read: one proposal of one history, with its content.
+///
+/// IDs may be used again, generations are not, so within one life of a history the two would do.
+/// But a history can be replaced by another one, and a lost volume comes back with an older
+/// snapshot. Both count from there again, and may give another proposal the same two names.
+@derive(std.Json, Eq, Show)
+pub struct ProposalRef {
+    /// [[Origin.generation]] of the presentation.
+    pub history: str,
+    pub id: str,
+    pub generation: u64,
+    pub checksum: str,
+}
+
+/// The proposal that request `op_id` makes of `draft`.
+pub fn Proposal.new(generation: u64, op_id: str, draft: Draft) -> Proposal {
+    Proposal { generation, op_id: op_id.clone(), checksum: checksum("${op_id} ${std.json.encode(draft)}"), draft: draft.clone() }
+}
+
+/// The name of this proposal in `history`.
+pub fn Proposal.name_in(p: Proposal, history: str) -> ProposalRef {
+    ProposalRef { history: history.clone(), id: p.draft.id.clone(), generation: p.generation, checksum: p.checksum.clone() }
+}
+
+@derive(std.Json, Eq, Show)
+pub enum Op {
+    @std.Json(rename_all: "kebab-case") Edit { guard: Guard, edit: Edit },
+    /// `generation` is [[State.next_proposal]] as the sender saw it, and becomes the proposal's.
+    /// It lets one proposal in at a time, and makes a late retry fail instead of bringing a
+    /// discarded proposal back. After a [[Reject.ProposalConflict]], send it again as a new
+    /// operation with the current value.
+    Propose { generation: u64, draft: Draft },
+    /// Applies exactly the proposal its sender reviewed, or nothing.
+    AcceptProposal { proposal: ProposalRef },
+    DiscardProposal { proposal: ProposalRef },
+}
+
+/// A durable operation as a client sends it. `op_id` makes retries safe: the same ID with the
+/// same operation returns the first outcome, and with a different one it is refused.
+@derive(std.Json, Eq, Show)
+pub struct Request {
+    pub op_id: str,
+    pub session: str,
+    pub op: Op,
+}
+
+/// What an accepted operation did.
+@derive(std.Json, Eq, Show)
+pub struct Outcome {
+    /// The revision this operation became.
+    pub rev: u64,
+    pub document_changed: bool,
+    pub removed_placements: Vec<str>,
+    pub unplaced_entries: Vec<str>,
+}
+
+/// The durable state of one presentation.
+@derive(std.Json, Eq, Show)
+pub struct State {
+    /// Counts accepted operations.
+    pub rev: u64,
+    /// The last revision that changed the document. A proposal alone does not move it.
+    pub document_rev: u64,
+    pub document: Document,
+    /// Waiting proposals, oldest first.
+    pub proposals: Vec<Proposal>,
+    /// The generation the next proposal gets. It only ever grows.
+    pub next_proposal: u64,
+}
+
+/// A new presentation at revision 1, so revision 0 always means "nothing yet".
+pub fn State.create(move document: Document) -> State fails { Reject } {
+    check_document(document)?
+    let d = document
+    d.deck.version = 1
+    for e in mut d.entries { e.version = 1 }
+    for s in mut d.slides { s.version = 1; s.notes_version = 1 }
+    State { rev: 1, document_rev: 1, document: d, proposals: [], next_proposal: 1 }
+}
+
+priv fn check_version(version: u64, newest: u64) fails { Reject } {
+    if version == 0 || version > newest { fail invalid("version", "an item is newer than the document, or has no version") }
+}
+
+/// Fails when a loaded state breaks an invariant the kernel relies on.
+pub fn State.validate(s: State) fails { Reject } {
+    check_document(s.document)?
+    if s.document_rev == 0 || s.document_rev > s.rev { fail invalid("rev", "revisions are inconsistent") }
+    check_version(s.document.deck.version, s.document_rev)?
+    for e in s.document.entries { check_version(e.version, s.document_rev)? }
+    for x in s.document.slides {
+        check_version(x.version, s.document_rev)?
+        check_version(x.notes_version, s.document_rev)?
+    }
+    // Every proposal took a revision of its own after the first.
+    if s.next_proposal == 0 || s.next_proposal > s.rev { fail invalid("proposals", "generations are inconsistent") }
+    let last: u64 = 0
+    let ids: Set<str> = Set.new()
+    for p in s.proposals {
+        if p.generation <= last || p.generation >= s.next_proposal { fail invalid("proposals", "generations are inconsistent") }
+        last = p.generation
+        if !ids.insert(p.draft.id.clone()) { fail Reject.AlreadyExists { kind: "proposal", id: p.draft.id.clone() } }
+        check_draft(p.draft)?
+        check_id(p.op_id, "op_id")?
+        if p != Proposal.new(p.generation, p.op_id, p.draft) { fail invalid("proposals", "a proposal does not match its checksum") }
+        // Its author read a revision, and then it took one of its own.
+        if p.draft.base_rev >= s.rev { fail invalid("proposals", "a proposal is newer than the presentation") }
+    }
+    s.check_size()?
+}
+
+/// Fails when the state as a whole outgrew its bounds.
+priv fn State.check_size(s: State) fails { Reject } {
+    if s.proposals.len() > MAX_PROPOSALS { fail Reject.Limit { what: "proposals", max: MAX_PROPOSALS } }
+    if s.proposals.len() > 0 && std.json.encode(s.proposals).len() > MAX_PROPOSAL_BYTES {
+        fail Reject.Limit { what: "proposals", max: MAX_PROPOSAL_BYTES }
+    }
+    if std.json.encode(s).len() > MAX_STATE { fail Reject.Limit { what: "presentation", max: MAX_STATE } }
+}
+
+/// Checks what a draft says by itself, whatever the document.
+priv fn check_draft(d: Draft) fails { Reject } {
+    check_id(d.id, "proposal")?
+    check_text(d.note, "note", MAX_URL)?
+    check_line(d.author, "author", MAX_TITLE)?
+    match d.edit {
+        .CreateEntry { body, .. } | .UpdateEntry { body, .. } => check_body(body, "proposal")?,
+        .UpdateNotes { notes, .. } => check_text(notes, "proposal", MAX_TEXT)?,
+        _ => (),
+    }
+    if (d.guard is .Version(_)) != (d.edit.content_target() is .Some(_)) { fail wrong_guard(d.edit) }
+}
+
+pub fn State.proposal(s: State, id: str) -> Option<Proposal> {
+    for p in s.proposals { if p.draft.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+/// Whether a draft can no longer be accepted because its content moved on.
+pub fn State.is_stale(s: State, d: Draft) -> bool {
+    match (try check_guard(s, d.guard, d.edit)) { .Ok(_) => false, .Err(_) => true }
+}
+
+/// The waiting proposal that `name` names, if it is still the same one in every respect.
+priv fn reviewed(s: State, history: str, name: ProposalRef) -> Proposal fails { Reject } {
+    let .Some(p) = s.proposal(name.id) else { fail Reject.Missing { kind: "proposal", id: name.id.clone() } }
+    let actual = p.name_in(history)
+    if actual != name { fail Reject.ProposalReplaced { expected: name.clone(), actual } }
+    p
+}
+
+priv fn wrong_guard(edit: Edit) -> Reject {
+    if edit.content_target() is .Some(_) { invalid("guard", "a content edit needs the target's version") }
+    else { invalid("guard", "a structural edit needs the document revision") }
+}
+
+/// Checks that what the author saw still holds.
+priv fn check_guard(s: State, guard: Guard, edit: Edit) fails { Reject } {
+    match (edit.content_target()) {
+        .Some(target) => {
+            let .Version(expected) = guard else { fail wrong_guard(edit) }
+            let .Some(actual) = s.document.version_of(target) else {
+                match target {
+                    .Entry(id) => fail Reject.Missing { kind: "entry", id: id.clone() },
+                    .Notes(id) => fail Reject.Missing { kind: "slide", id: id.clone() },
+                }
+            }
+            if actual != expected { fail Reject.VersionConflict { target: target.key(), expected, actual } }
+        }
+        .None => {
+            let .Revision(expected) = guard else { fail wrong_guard(edit) }
+            if expected > s.rev || expected < s.document_rev {
+                fail Reject.RevisionConflict { expected, actual: s.rev }
+            }
+        }
+    }
+}
+
+/// Applies `edit` as revision `s.rev + 1`.
+priv fn commit_edit(s: State, edit: Edit) -> (State, Outcome) fails { Reject } {
+    let rev = s.rev + 1
+    let doc = edited(s.document, edit)?
+    let changed = doc != s.document
+    if changed { stamp_versions(s.document, mut doc, rev) }
+    let outcome = Outcome {
+        rev,
+        document_changed: changed,
+        removed_placements: removed_placements(s.document, doc),
+        unplaced_entries: unplaced_entries(s.document, doc),
+    }
+    let next = State { rev, document_rev: if changed { rev } else { s.document_rev }, document: move doc, proposals: s.proposals.clone(), next_proposal: s.next_proposal }
+    (move next, move outcome)
+}
+
+/// Accepts something that leaves the document alone as revision `s.rev + 1`.
+priv fn commit_aside(s: State) -> (State, Outcome) {
+    let next = State { rev: s.rev + 1, ..s.clone() }
+    let outcome = Outcome { rev: next.rev, document_changed: false, removed_placements: [], unplaced_entries: [] }
+    (move next, move outcome)
+}
+
+/// Runs a new operation against `s`, the state of `history`. Nothing is changed in place: the caller
+/// stores the returned state first and only then makes it current.
+pub fn State.apply(s: State, history: str, leases: Leases, now_ns: u64, r: Request, token: Option<str>) -> (State, Outcome) fails { Reject } {
+    let session = r.session
+    let (next, outcome) = match r.op {
+        .Edit { guard, edit } => {
+            match (edit.content_target()) {
+                .Some(target) => leases.check(target, session, token ?? "", now_ns)?,
+                .None => (),
+            }
+            check_guard(s, guard, edit)?
+            for t in destroyed_targets(s.document, edit) { leases.check_free(t, session, now_ns)? }
+            commit_edit(s, edit)?
+        }
+        .Propose { generation, draft } => {
+            check_draft(draft)?
+            if generation != s.next_proposal { fail Reject.ProposalConflict { expected: generation, actual: s.next_proposal } }
+            if s.proposal(draft.id) is .Some(_) { fail Reject.AlreadyExists { kind: "proposal", id: draft.id.clone() } }
+            if draft.base_rev > s.rev { fail Reject.RevisionConflict { expected: draft.base_rev, actual: s.rev } }
+            // A model may answer after the content moved on. Refuse work nobody could accept.
+            if s.is_stale(draft) { fail Reject.ProposalStale { id: draft.id.clone() } }
+            // An invalid edit is refused now, while its author can still repair it.
+            let _ = edited(s.document, draft.edit)?
+            let (after, done) = commit_aside(s)
+            after.proposals.push(Proposal.new(generation, r.op_id, draft))
+            after.next_proposal += 1
+            (move after, move done)
+        }
+        .AcceptProposal { proposal } => {
+            let p = reviewed(s, history, proposal)?
+            if s.is_stale(p.draft) { fail Reject.ProposalStale { id: p.draft.id.clone() } }
+            if p.draft.edit.content_target() is .Some(target) { leases.check_free(target, session, now_ns)? }
+            for t in destroyed_targets(s.document, p.draft.edit) { leases.check_free(t, session, now_ns)? }
+            let (after, done) = commit_edit(s, p.draft.edit)?
+            after.proposals.retain { x => x.generation != p.generation }
+            (move after, move done)
+        }
+        .DiscardProposal { proposal } => {
+            let p = reviewed(s, history, proposal)?
+            let (after, done) = commit_aside(s)
+            after.proposals.retain { x => x.generation != p.generation }
+            (move after, move done)
+        }
+    }
+    next.check_size()?
+    (move next, move outcome)
+}

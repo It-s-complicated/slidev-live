@@ -1,0 +1,36 @@
+namespace actor
+
+/// Background work that has to catch up with the accepted revision: writing `slides.md`, or
+/// uploading a snapshot. It skips intermediate revisions and remembers one failure streak.
+@derive(Eq, Hash, Show)
+pub struct Lane {
+    /// The newest revision this lane has finished.
+    pub done_rev: u64,
+    /// The next attempt starts no earlier than this.
+    pub due_ns: u64 = 0,
+    /// Failures since the last success.
+    pub failures: u64 = 0,
+    pub error: Option<str> = .None,
+}
+
+pub fn Lane.is_behind(l: Lane, rev: u64) -> bool { l.done_rev < rev }
+
+/// Notes that revision `rev` was accepted. The delay runs from the first unfinished edit, so
+/// steady typing cannot postpone the work forever, and a failure's back-off is never shortened.
+pub fn Lane.note_change(mut l: Lane, rev: u64, now_ns: u64, delay_ns: u64) {
+    if l.done_rev + 1 == rev && l.failures == 0 { l.due_ns = now_ns + delay_ns }
+}
+
+/// Records success for `rev` while `accepted` may already be newer.
+pub fn Lane.succeed(mut l: Lane, rev: u64, accepted: u64, now_ns: u64, delay_ns: u64) {
+    if rev > l.done_rev { l.done_rev = rev }
+    l.failures = 0
+    l.error = .None
+    if l.is_behind(accepted) { l.due_ns = now_ns + delay_ns }
+}
+
+pub fn Lane.fail(mut l: Lane, reason: str, now_ns: u64, c: Config) {
+    l.failures += 1
+    l.error = .Some(reason.clone())
+    l.due_ns = now_ns + c.backoff(l.failures)
+}

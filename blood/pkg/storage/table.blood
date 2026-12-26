@@ -1,0 +1,43 @@
+namespace storage
+
+/// Things found by name that have to be given back one by one, such as open files.
+///
+/// Lookup takes the same time however many there are. The names are presentation IDs, which only a
+/// presentation that exists keeps in a table for longer than one request.
+pub struct Table<T> { priv index: Map<str, u64>, priv names: Vec<str>, priv items: Vec<T> }
+
+pub fn Table.new<T: ?Discard>() -> Table<T> { Table<T> { index: Map.new(), names: [], items: Vec.new_linear<T>() } }
+
+pub fn Table.len<T: ?Discard>(t: Table<T>) -> u64 { t.names.len() }
+
+/// A copy of all names.
+pub fn Table.names<T: ?Discard>(t: Table<T>) -> Vec<str> { t.names.clone() }
+
+/// Adds `item` under a name that is not in use.
+pub fn Table.put<T: ?Discard>(mut t: Table<T>, name: str, move item: T) {
+    assert !t.index.contains(name)
+    t.index.insert(name.clone(), t.names.len())
+    t.names.push(name.clone())
+    t.items.push_linear(move item)
+}
+
+/// Runs `f` on the item called `name`, if there is one.
+pub fn Table.with<T: ?Discard, R: ?Discard>(t: Table<T>, name: str, f: (T) -> R from { f }) -> Option<R> {
+    match (t.index.get_cloned(name)) { .Some(i) => .Some(f(t.items[i])), .None => .None }
+}
+
+/// Takes the item called `name` out.
+pub fn Table.take<T: ?Discard>(mut t: Table<T>, name: str) -> Option<T> {
+    let .Some(i) = t.index.remove(name) else { return .None }
+    let last = t.names.len() - 1
+    // The last item moves into the gap.
+    if i < last { t.index.insert(t.names[last].clone(), i) }
+    if (try t.names.swap_remove(i)) is .Err(_) { return .None }
+    (try t.items.swap_remove(i)).ok()
+}
+
+/// Ends the table, handing every item to `f`.
+pub fn Table.drain<T: ?Discard>(move t: Table<T>, f: (move T) -> () from { f }) {
+    let Table { items, .. } = move t
+    Vec.drain_with(move items, f)
+}

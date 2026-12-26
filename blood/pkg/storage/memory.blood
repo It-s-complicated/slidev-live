@@ -1,0 +1,147 @@
+namespace storage
+
+/// How an injected local write failure behaves.
+@derive(Eq, Copy, Show)
+pub enum WriteFault {
+    None,
+    /// The write fails and stores nothing.
+    Lost,
+    /// The write is stored and still reports a failure, as a lost flush acknowledgement would.
+    Stored,
+}
+
+priv struct MemoryFile { priv id: domain.PresentationId, priv loaded: Loaded, priv open: bool }
+
+priv struct MemoryDisk { priv files: Vec<MemoryFile>, priv fault: WriteFault, priv writes: u64, priv readable: bool, priv blinding: bool, priv commits: u64 }
+
+/// Steers [[LocalStore.Memory]] in tests.
+pub shareable service LocalControl {
+    /// Makes the next write fail this way.
+    fn fail_next(fault: WriteFault);
+    /// Makes the `nth` write from now on, counting from 1, fail this way.
+    fn fail_nth(nth: u64, fault: WriteFault);
+    /// Alters what is stored, as damage or another program would.
+    fn tamper(id: domain.PresentationId, with: Loaded);
+    /// While off, nothing can be opened.
+    fn set_readable(on: bool);
+    /// After the next failed write nothing can be opened, so its fate stays unknown.
+    fn blind_after_fault();
+    /// Loses the volume.
+    fn wipe();
+    /// Commits acknowledged so far.
+    fn commits() -> u64;
+}
+
+priv fn memory_index(d: MemoryDisk, id: domain.PresentationId) -> Option<u64> {
+    for i in 0..d.files.len() { if d.files[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn take_fault(mut d: MemoryDisk) -> WriteFault {
+    if d.writes > 0 { d.writes -= 1 }
+    if d.writes > 0 { return .None }
+    let f = d.fault
+    d.fault = .None
+    if !(f is .None) && d.blinding { d.readable = false; d.blinding = false }
+    f
+}
+
+/// Applies one write with whatever fault is armed. A failure also closes the presentation.
+priv fn memory_write(mut d: MemoryDisk, id: domain.PresentationId, change: (mut Loaded) -> Result<(), StoreError> from {}) fails { StoreError } {
+    let .Some(i) = memory_index(d, id) else { fail StoreError.NotOpen }
+    if !d.files[i].open { fail StoreError.NotOpen }
+    let fault = take_fault(mut d)
+    if fault is .Lost {
+        d.files[i].open = false
+        fail StoreError.Unavailable { reason: "injected" }
+    }
+    let done = change(mut d.files[i].loaded)
+    if done is .Err(_) || fault is .Stored { d.files[i].open = false }
+    if done is .Err(e) { fail e.clone() }
+    if fault is .Stored { fail StoreError.Unavailable { reason: "injected" } }
+}
+
+/// [[LocalStore]] with the same contract in memory, for simulations. It keeps its contents when
+/// the actor registry is dropped, as a disk outlives a process. Pure Blood, so it also runs under
+/// the deterministic scheduler, where each call yields to let other tasks interleave.
+pub layer LocalStore.Memory: LocalStore, LocalControl {
+    let disk: std.sync.Shared<std.sync.Mutex<MemoryDisk>> =
+        std.sync.Shared.new_mutex<MemoryDisk>(MemoryDisk { files: [], fault: .None, writes: 0, readable: true, blinding: false, commits: 0 })
+
+    fn open(id: domain.PresentationId) -> Option<Loaded> fails { StoreError } {
+        std.tasks.fiber_yield()
+        disk.with_mutex { mut d =>
+            if !d.readable { fail StoreError.Unavailable { reason: "injected" } }
+            let .Some(i) = memory_index(d, id) else { return .None }
+            d.files[i].loaded.validate(id)?
+            d.files[i].open = true
+            .Some(d.files[i].loaded.clone())
+        }
+    }
+    fn seed(id: domain.PresentationId, snapshot: domain.Snapshot, remote: RemoteMark) fails { StoreError } {
+        std.tasks.fiber_yield()
+        disk.with_mutex { mut d =>
+            if memory_index(d, id) is .Some(_) { fail StoreError.Conflict { expected: 0 } }
+            let fault = take_fault(mut d)
+            if fault is .Lost { fail StoreError.Unavailable { reason: "injected" } }
+            d.files.push(MemoryFile { id: id.clone(), loaded: Loaded.of(snapshot, remote), open: fault is .None })
+            if fault is .Stored { fail StoreError.Unavailable { reason: "injected" } }
+        }
+        std.tasks.fiber_yield()
+    }
+    fn replace(id: domain.PresentationId, snapshot: domain.Snapshot, remote: RemoteMark) fails { StoreError } {
+        disk.with_mutex { mut d => memory_write(mut d, id) { mut l => l = Loaded.of(snapshot, remote); .Ok(()) }? }
+    }
+    fn commit(id: domain.PresentationId, commit: domain.Commit) fails { StoreError } {
+        std.tasks.fiber_yield()
+        disk.with_mutex { mut d =>
+            memory_write(mut d, id) { mut l =>
+                if l.state.rev + 1 != commit.state.rev { return .Err(.Conflict { expected: commit.state.rev - 1 }) }
+                l.state = commit.state.clone()
+                l.ledger.record(commit.receipt.clone(), commit.displaced)
+                .Ok(())
+            }?
+            d.commits += 1
+        }
+        std.tasks.fiber_yield()
+    }
+    fn mark_remote(id: domain.PresentationId, mark: RemoteMark) fails { StoreError } {
+        disk.with_mutex { mut d => memory_write(mut d, id) { mut l => l.remote = mark.clone(); .Ok(()) }? }
+    }
+    fn close(id: domain.PresentationId) {
+        disk.with_mutex { mut d => if memory_index(d, id) is .Some(i) { d.files[i].open = false } }
+    }
+    fn list(after: str, limit: u64) -> Vec<domain.PresentationId> fails { StoreError } {
+        disk.with_mutex { mut d =>
+            if !d.readable { fail StoreError.Unavailable { reason: "injected" } }
+            let ids: Vec<domain.PresentationId> = []
+            for f in d.files { ids.push(f.id.clone()) }
+            page(ids, after, limit)
+        }
+    }
+    fn list_behind(after: str, limit: u64) -> Vec<domain.PresentationId> fails { StoreError } {
+        disk.with_mutex { mut d =>
+            if !d.readable { fail StoreError.Unavailable { reason: "injected" } }
+            let ids: Vec<domain.PresentationId> = []
+            for f in d.files { if f.loaded.remote.is_behind(f.loaded.state.rev) { ids.push(f.id.clone()) } }
+            page(ids, after, limit)
+        }
+    }
+    fn is_behind(id: domain.PresentationId) -> bool fails { StoreError } {
+        disk.with_mutex { mut d =>
+            if !d.readable { fail StoreError.Unavailable { reason: "injected" } }
+            let .Some(i) = memory_index(d, id) else { return false }
+            d.files[i].open = false
+            d.files[i].loaded.remote.is_behind(d.files[i].loaded.state.rev)
+        }
+    }
+    fn fail_next(fault: WriteFault) { disk.with_mutex { mut d => d.fault = fault; d.writes = 1 } }
+    fn fail_nth(nth: u64, fault: WriteFault) { disk.with_mutex { mut d => d.fault = fault; d.writes = nth } }
+    fn tamper(id: domain.PresentationId, with: Loaded) {
+        disk.with_mutex { mut d => if memory_index(d, id) is .Some(i) { d.files[i].loaded = with.clone() } }
+    }
+    fn set_readable(on: bool) { disk.with_mutex { mut d => d.readable = on } }
+    fn blind_after_fault() { disk.with_mutex { mut d => d.blinding = true } }
+    fn wipe() { disk.with_mutex { mut d => d.files = [] } }
+    fn commits() -> u64 { disk.with_mutex { mut d => d.commits } }
+}

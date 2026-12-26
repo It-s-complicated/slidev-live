@@ -1,0 +1,171 @@
+namespace storage
+
+/// An open file, and whether the index is known to list it.
+priv linear struct File { priv db: Db, priv listed: bool }
+
+priv fn File.close(move f: File) needs { std.sys.Fs } {
+    let File { db, .. } = move f
+    Db.close(move db)
+}
+
+/// Open files, checked out one at a time. A presentation in use is absent.
+priv struct OpenFiles { priv table: Table<File> }
+
+priv fn no_files() -> OpenFiles { OpenFiles { table: Table.new() } }
+
+/// Takes the open file for `id` out of the table.
+priv fn check_out(files: std.sync.Shared<std.sync.Mutex<OpenFiles>>, id: domain.PresentationId) -> Option<File> {
+    files.with_mutex { mut f => f.table.take(id.text()) }
+}
+
+priv fn check_in(files: std.sync.Shared<std.sync.Mutex<OpenFiles>>, id: domain.PresentationId, move file: File) {
+    let name = id.text().to_owned()
+    files.with_mutex { mut f => f.table.put(name, move file) }
+}
+
+priv fn close_files(move f: OpenFiles) needs { std.sys.Fs } {
+    let OpenFiles { table } = move f
+    Table.drain(move table) { move file => File.close(move file) }
+}
+
+priv fn release_files(move files: std.sync.Shared<std.sync.Mutex<OpenFiles>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move files) { move f => close_files(move f) }
+}
+
+/// Returns `file` to the table after a success, or closes it after a failure so that nothing keeps
+/// using a connection whose last write is in doubt.
+priv fn settle(files: std.sync.Shared<std.sync.Mutex<OpenFiles>>, id: domain.PresentationId, move file: File, move result: Result<(), StoreError>) needs { std.sys.Fs } fails { StoreError } {
+    if result.is_ok() { check_in(files, id, move file) } else { File.close(move file) }
+    match move result { .Ok(_) => (), .Err(e) => fail e }
+}
+
+/// The file that holds presentation `id`.
+pub fn db_path(dir: str, id: domain.PresentationId) -> str { std.path.join(dir, "${id.text()}.db") }
+
+priv fn unreadable(e: std.sys.IoError) -> StoreError { .Unavailable { reason: "$e" } }
+
+// The index of presentations that may be behind is a directory with one empty file for each. It is
+// written before anything that puts one behind, and cleared after it caught up, so at worst it lists
+// too much. Nothing flushes it: [[LocalStore.is_behind]] corrects it, for every presentation, when
+// the next process starts.
+
+priv fn index_dir(dir: str) -> str { std.path.join(dir, ".behind") }
+
+priv fn enlist(dir: str, id: domain.PresentationId) needs { std.sys.Fs } fails { StoreError } {
+    let index = index_dir(dir)
+    std.sys.Fs.make_dir_all(index) catch { e => fail unreadable(e) }
+    std.sys.Fs.write(std.path.join(index, id.text().to_owned()), []) catch { e => fail unreadable(e) }
+}
+
+/// An entry that cannot be removed does no harm.
+priv fn delist(dir: str, id: domain.PresentationId) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(std.path.join(index_dir(dir), id.text().to_owned()))) { .Ok(_) | .Err(_) => () }
+}
+
+/// Runs a write that may leave the presentation behind, and keeps the index at least as pessimistic
+/// as the file throughout.
+priv fn write_listed(dir: str, id: domain.PresentationId, mut file: File, write: (mut Db) -> Result<(), StoreError> from { write }) needs { std.sys.Fs } fails { StoreError } {
+    if !file.listed { enlist(dir, id)?; file.listed = true }
+    write(mut file.db)?
+}
+
+/// Like [[write_listed]], for a write after which it may just as well be up to date.
+priv fn write_settling(dir: str, id: domain.PresentationId, mut file: File, write: (mut Db) -> Result<(), StoreError> from { write }) needs { std.sys.Fs } fails { StoreError } {
+    write_listed(dir, id, mut file, write)?
+    if !file.db.is_behind()? { delist(dir, id); file.listed = false }
+}
+
+/// The presentations that `dir` has a file for whose name ends in `suffix`.
+priv fn read_ids(dir: str, suffix: str) -> Vec<domain.PresentationId> needs { std.sys.Fs } fails { StoreError } {
+    let known = std.sys.Fs.exists(dir) catch { e => fail unreadable(e) }
+    if !known { return [] }
+    let entries = std.sys.Fs.list(dir) catch { e => fail unreadable(e) }
+    let ids: Vec<domain.PresentationId> = []
+    for entry in entries {
+        if !entry.name.ends_with(suffix) { continue }
+        if domain.PresentationId.parse(entry.name[0..entry.name.len() - suffix.len()].clone()) is .Some(id) { ids.push(id.clone()) }
+    }
+    ids
+}
+
+/// The first `limit` IDs after `after`, in order.
+priv fn page(move ids: Vec<domain.PresentationId>, after: str, limit: u64) -> Vec<domain.PresentationId> {
+    let out = ids
+    out.retain { id => id.text() > after }
+    out.sort_by { a, b => a.text().cmp(b.text()) }
+    out.truncate(limit)
+    out
+}
+
+/// [[LocalStore]] on SQLite files named `<dir>/<id>.db`.
+///
+/// Files are written with a write-ahead log and `synchronous = FULL`, so a commit that returns
+/// survives a power loss. The directory must be private to this process.
+pub layer LocalStore.Sqlite(dir: str): LocalStore needs { std.sys.Fs, std.sys.Clock } {
+    let files: std.sync.Shared<std.sync.Mutex<OpenFiles>> = std.sync.Shared.new_mutex<OpenFiles>(no_files())
+    defer release_files(move files)
+
+    fn open(id: domain.PresentationId) -> Option<Loaded> fails { StoreError } {
+        if check_out(files, id) is .Some(stale) { File.close(move stale) }
+        let path = db_path(dir, id)
+        // Looking up an unknown ID must not leave a file behind.
+        let known = std.sys.Fs.exists(path) catch { e => fail unreadable(e) }
+        if !known { return .None }
+        let db = Db.open(path, id)?
+        match (try db.load()) {
+            .Ok(.Some(loaded)) => {
+                let listed = loaded.remote.is_behind(loaded.state.rev)
+                settle(files, id, move File { db: move db, listed }, if listed { try enlist(dir, id) } else { .Ok(()) })?
+                .Some(loaded.clone())
+            }
+            // Created, but never filled. Nobody would ever close it.
+            .Ok(.None) => { Db.close(move db); .None }
+            .Err(e) => { Db.close(move db); fail e.clone() }
+        }
+    }
+
+    fn seed(id: domain.PresentationId, snapshot: domain.Snapshot, remote: RemoteMark) fails { StoreError } {
+        if check_out(files, id) is .Some(stale) { File.close(move stale) }
+        std.sys.Fs.make_dir_all(dir) catch { e => fail unreadable(e) }
+        let file = File { db: Db.open(db_path(dir, id), id)?, listed: false }
+        let done = try write_settling(dir, id, mut file) { mut db => try db.seed(snapshot, remote) }
+        settle(files, id, move file, move done)?
+    }
+
+    fn replace(id: domain.PresentationId, snapshot: domain.Snapshot, remote: RemoteMark) fails { StoreError } {
+        let .Some(file) = check_out(files, id) else { fail StoreError.NotOpen }
+        let done = try write_settling(dir, id, mut file) { mut db => try db.replace(snapshot, remote) }
+        settle(files, id, move file, move done)?
+    }
+
+    fn commit(id: domain.PresentationId, commit: domain.Commit) fails { StoreError } {
+        let .Some(file) = check_out(files, id) else { fail StoreError.NotOpen }
+        let done = try write_listed(dir, id, mut file) { mut db => try db.commit(commit, std.sys.Clock.wall().ns) }
+        settle(files, id, move file, move done)?
+    }
+
+    fn mark_remote(id: domain.PresentationId, mark: RemoteMark) fails { StoreError } {
+        let .Some(file) = check_out(files, id) else { fail StoreError.NotOpen }
+        let done = try write_settling(dir, id, mut file) { mut db => try db.mark_remote(mark) }
+        settle(files, id, move file, move done)?
+    }
+
+    fn close(id: domain.PresentationId) { if check_out(files, id) is .Some(file) { File.close(move file) } }
+
+    fn list(after: str, limit: u64) -> Vec<domain.PresentationId> fails { StoreError } { page(read_ids(dir, ".db")?, after, limit) }
+
+    fn list_behind(after: str, limit: u64) -> Vec<domain.PresentationId> fails { StoreError } { page(read_ids(index_dir(dir), "")?, after, limit) }
+
+    fn is_behind(id: domain.PresentationId) -> bool fails { StoreError } {
+        if check_out(files, id) is .Some(stale) { File.close(move stale) }
+        let path = db_path(dir, id)
+        let known = std.sys.Fs.exists(path) catch { e => fail unreadable(e) }
+        if !known { delist(dir, id); return false }
+        let db = Db.open(path, id)?
+        let answer = try db.is_behind()
+        Db.close(move db)
+        let behind = match answer { .Ok(yes) => yes, .Err(e) => fail e.clone() }
+        if behind { enlist(dir, id)? } else { delist(dir, id) }
+        behind
+    }
+}

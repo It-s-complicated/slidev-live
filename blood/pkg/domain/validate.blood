@@ -1,0 +1,124 @@
+namespace domain
+
+pub const MAX_TITLE: u64 = 300
+pub const MAX_TEXT: u64 = 20_000
+pub const MAX_URL: u64 = 2_000
+pub const MAX_ENTRIES: u64 = 500
+pub const MAX_SLIDES: u64 = 100
+/// Placements on one slide.
+pub const MAX_PLACEMENTS: u64 = 200
+/// Placements on all slides together. Reuse is cheap to store but not to render.
+pub const MAX_TOTAL_PLACEMENTS: u64 = 2_000
+pub const MAX_BARS: u64 = 100
+/// Total text a document may hold.
+pub const MAX_DOCUMENT: u64 = 200_000
+/// The longest `slides.md`. An entry counts once for every placement.
+pub const MAX_RENDERED: u64 = 2_097_152
+
+priv fn check_text(value: str, field: str, max: u64) fails { Reject } {
+    if value.len() > max { fail Reject.Limit { what: field.clone(), max } }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if (c < ' ' && c != '\n' && c != '\t') || c == 127 {
+            fail invalid(field, "control characters are not allowed")
+        }
+    }
+}
+
+priv fn check_line(value: str, field: str, max: u64) fails { Reject } {
+    check_text(value, field, max)?
+    if value.contains("\n") { fail invalid(field, "use a single line") }
+}
+
+/// Accepts absolute `http` and `https` URLs without credentials, spaces or quoting characters.
+priv fn check_url(url: str, field: str) fails { Reject } {
+    check_line(url, field, MAX_URL)?
+    let rest: str = if url.starts_with("https://") { url[8..] }
+        else if url.starts_with("http://") { url[7..] }
+        else { fail invalid(field, "use an absolute http or https URL") }
+    let host_end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c <= ' ' || c == '\\' || c == '<' || c == '>' || c == '"' || c == '`' {
+            fail invalid(field, "URLs cannot contain spaces, quotes or backslashes")
+        }
+        if host_end == rest.len() && (c == '/' || c == '?' || c == '#') { host_end = i }
+    }
+    if host_end == 0 { fail invalid(field, "the URL has no host") }
+    for i in 0..host_end { if rest.byte(i) == '@' { fail invalid(field, "URLs cannot contain credentials") } }
+}
+
+priv fn check_body(body: Body, field: str) fails { Reject } {
+    match body {
+        .Markdown(text) => check_markdown(text, field)?,
+        .LinkCard { title, href, description } => {
+            check_line(title, field, MAX_TITLE)?
+            check_url(href, field)?
+            check_text(description, field, MAX_URL)?
+        }
+        .BarChart { title, items } => {
+            check_line(title, field, MAX_TITLE)?
+            if items.len() > MAX_BARS { fail Reject.Limit { what: field.clone(), max: MAX_BARS } }
+            for item in items {
+                check_line(item.label, field, MAX_TITLE)?
+                // The negated form also refuses NaN.
+                if !(item.value >= 0.0 && item.value <= 1.0e15) {
+                    fail invalid(field, "use a finite, non-negative number")
+                }
+            }
+        }
+    }
+}
+
+priv fn check_id(id: str, field: str) fails { Reject } {
+    if !is_item_id(id) { fail invalid(field, "expected a stable alphanumeric ID") }
+}
+
+priv fn body_size(b: Body) -> u64 {
+    match b {
+        .Markdown(text) => text.len(),
+        .LinkCard { title, href, description } => title.len() + href.len() + description.len(),
+        .BarChart { title, items } => {
+            let n = title.len()
+            for item in items { n += item.label.len() + 16 }
+            n
+        }
+    }
+}
+
+/// Checks a whole document, including how much it renders to. Every accepted edit and every loaded snapshot passes through here.
+pub fn check_document(d: Document) fails { Reject } {
+    check_line(d.deck.title, "title", MAX_TITLE)?
+    if d.entries.len() > MAX_ENTRIES { fail Reject.Limit { what: "entries", max: MAX_ENTRIES } }
+    if d.slides.len() == 0 { fail invalid("slides", "keep at least one slide") }
+    if d.slides.len() > MAX_SLIDES { fail Reject.Limit { what: "slides", max: MAX_SLIDES } }
+    let size: u64 = d.deck.title.len()
+    let entries: Set<str> = Set.new()
+    for e in d.entries {
+        check_id(e.id, "entry")?
+        if !entries.insert(e.id.clone()) { fail Reject.AlreadyExists { kind: "entry", id: e.id.clone() } }
+        check_body(e.body, "entry:${e.id}")?
+        size += body_size(e.body)
+    }
+    let slides: Set<str> = Set.new()
+    let placements: Set<str> = Set.new()
+    let total: u64 = 0
+    for s in d.slides { total += s.placements.len() }
+    if total > MAX_TOTAL_PLACEMENTS { fail Reject.Limit { what: "placements", max: MAX_TOTAL_PLACEMENTS } }
+    for s in d.slides {
+        check_id(s.id, "slide")?
+        if !slides.insert(s.id.clone()) { fail Reject.AlreadyExists { kind: "slide", id: s.id.clone() } }
+        check_text(s.notes, "slide:${s.id}", MAX_TEXT)?
+        size += s.notes.len()
+        if s.placements.len() > MAX_PLACEMENTS { fail Reject.Limit { what: "placements", max: MAX_PLACEMENTS } }
+        let layout = d.layout_of(s)
+        for p in s.placements {
+            check_id(p.id, "placement")?
+            if !placements.insert(p.id.clone()) { fail Reject.AlreadyExists { kind: "placement", id: p.id.clone() } }
+            if !entries.contains(p.entry_id) { fail Reject.Missing { kind: "entry", id: p.entry_id.clone() } }
+            if !layout.has_slot(p.slot) { fail invalid("slot", "the slide's layout has no such slot") }
+        }
+    }
+    if size > MAX_DOCUMENT { fail Reject.Limit { what: "document", max: MAX_DOCUMENT } }
+    if rendered_size(d) > MAX_RENDERED { fail Reject.Limit { what: "slides.md", max: MAX_RENDERED } }
+}

@@ -1,0 +1,114 @@
+namespace actor
+
+/// Presentations with edits to upload that are not in memory, waiting for their turn.
+///
+/// The files on the local volume are the real list: each says whether it is behind. This is a
+/// bounded part of it, so any number of presentations can wait out an outage. Whatever does not
+/// fit is found again by going through those on the volume that may be behind, a page at a time.
+///
+/// Some may never succeed, for example because their remote snapshot or pointer is damaged, or
+/// because the remote store never answers for just them. They must not take up all the room: one
+/// that failed, for whatever reason, makes way for one that failed less often.
+@derive(Eq, Show)
+pub struct Backlog {
+    priv waiting: Vec<Waiting>,
+    /// Where to go on reading the volume, or `.None` if that is not needed.
+    priv cursor: Option<str>,
+    /// Something was turned away, so the volume has to be read again.
+    priv missed: bool,
+    /// The next reading for that reason starts no earlier than this.
+    priv reread_ns: u64,
+    /// Failures since the remote store last answered, for whichever presentation.
+    priv failures: u64,
+    priv due_ns: u64,
+}
+
+/// One presentation in the backlog.
+@derive(Eq, Show)
+pub struct Waiting {
+    pub id: domain.PresentationId,
+    /// Failures of this presentation, whatever the reason.
+    pub failures: u64 = 0,
+    pub due_ns: u64 = 0,
+}
+
+pub fn Backlog.new() -> Backlog {
+    Backlog { waiting: [], cursor: .None, missed: false, reread_ns: 0, failures: 0, due_ns: 0 }
+}
+
+pub fn Backlog.len(b: Backlog) -> u64 { b.waiting.len() }
+
+/// Adds a presentation at the end, if need be in place of the one that failed most often. False if
+/// there is no room. Either way whoever was left out is found again later.
+pub fn Backlog.add(mut b: Backlog, w: Waiting, c: Config) -> bool {
+    for x in b.waiting { if x.id == w.id { return true } }
+    if b.waiting.len() >= c.backlog {
+        b.missed = true
+        let worst: u64 = 0
+        for i in 1..b.waiting.len() { if b.waiting[i].failures > b.waiting[worst].failures { worst = i } }
+        if b.waiting[worst].failures <= w.failures { return false }
+        let gone = b.waiting[worst].id.clone()
+        b.waiting.retain { x => x.id != gone }
+    }
+    b.waiting.push(w.clone())
+    true
+}
+
+/// Takes the presentation that waited longest, of those that may be tried now.
+pub fn Backlog.take(mut b: Backlog, now_ns: u64) -> Option<Waiting> {
+    for i in 0..b.waiting.len() { if b.waiting[i].due_ns <= now_ns { return (try b.waiting.remove(i)).ok() } }
+    .None
+}
+
+/// Where to read the next page of the volume, if that is needed and nothing else can be tried that
+/// has not failed before.
+pub fn Backlog.page(mut b: Backlog, now_ns: u64, c: Config) -> Option<str> {
+    for w in b.waiting { if w.due_ns <= now_ns && w.failures == 0 { return .None } }
+    if b.cursor is .None && b.missed && now_ns >= b.reread_ns {
+        b.missed = false
+        b.reread_ns = now_ns + c.retry_max_ns
+        b.cursor = .Some("")
+    }
+    b.cursor.clone()
+}
+
+/// Notes how far the volume was read. `.None` at its end.
+pub fn Backlog.read_to(mut b: Backlog, last: Option<str>) { b.cursor = last.clone() }
+
+/// The remote store gave no answer. Presentations wait for each other instead of each trying alone.
+///
+/// `waited` says whether it was asked for one of the backlog. Others keep their own time, and while
+/// it is known to be down they change nothing: one in memory that never gets an answer would
+/// otherwise put off everybody's turn each time it tries.
+pub fn Backlog.fail(mut b: Backlog, now_ns: u64, waited: bool, c: Config) {
+    if !waited && b.is_down() { return }
+    b.failures += 1
+    b.due_ns = now_ns + c.backoff(b.failures)
+}
+
+/// The remote store answered.
+pub fn Backlog.succeed(mut b: Backlog) {
+    if b.failures == 0 { return }
+    b.failures = 0
+    b.due_ns = 0
+}
+
+/// Nothing can be done for the moment, for a reason that has nothing to do with the remote store.
+pub fn Backlog.pause(mut b: Backlog, until_ns: u64) { if b.due_ns < until_ns { b.due_ns = until_ns } }
+
+/// Whether the remote store did not answer the last time.
+pub fn Backlog.is_down(b: Backlog) -> bool { b.failures > 0 }
+
+/// How many presentations may be tried now. After a failure, one tries for all.
+pub fn Backlog.turn(b: Backlog, now_ns: u64, c: Config) -> u64 {
+    if now_ns < b.due_ns { 0 } else if b.is_down() { 1 } else { c.catch_up }
+}
+
+/// How long until there is something to do, or `.None` if nothing waits.
+pub fn Backlog.wait(b: Backlog, now_ns: u64) -> Option<u64> {
+    let due: Option<u64> = if b.cursor is .Some(_) { .Some(0) } else if b.missed { .Some(b.reread_ns) } else { .None }
+    for w in b.waiting { if (due ?? w.due_ns) >= w.due_ns { due = .Some(w.due_ns) } }
+    let .Some(at) = due else { return .None }
+    let start = if at > b.due_ns { at } else { b.due_ns }
+    .Some(if start > now_ns { start - now_ns } else { 0 })
+}

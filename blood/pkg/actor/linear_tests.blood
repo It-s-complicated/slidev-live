@@ -1,0 +1,591 @@
+/// Concurrent clients against the whole runtime, with its background loops running, checked for
+/// linearizability: every history must be explainable as one operation after another, across
+/// hibernation, disk errors, restarts, simulated power failures and volumes restored from the remote
+/// store.
+///
+/// A restart here is cooperative: the runtime is stopped and abandoned, and the test process lives
+/// on. No test kills a process of the operating system. What is left when everything ends at an
+/// arbitrary instant is checked in a simulated file system, under "Power loss" below and in the
+/// tests of `storage`.
+namespace actor.linear_tests
+
+// The sequential model -------------------------------------------------------------------------
+
+@derive(Eq, Hash, Copy)
+priv struct Applied { priv op: u64, priv rev: u64 }
+
+/// One presentation as clients see it: its revision, whose title it has, and what was applied.
+@derive(Eq, Hash)
+priv struct Deck { priv rev: u64, priv title: u64, priv applied: Vec<Applied> }
+
+@derive(Eq, Hash, Copy)
+priv enum Answer {
+    Accepted { rev: u64 },
+    Conflict { actual: u64 },
+    /// The caller got an error and does not know whether the write happened.
+    Unknown,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Call {
+    /// Sets the title if the deck is still at `base`. A retry repeats `op`.
+    Write { op: u64, base: u64, answer: Answer },
+    Read { rev: u64, title: u64 },
+}
+
+@derive(Eq, Copy)
+priv struct DeckModel {}
+
+priv fn accepted_as(d: Deck, op: u64) -> Option<u64> {
+    for a in d.applied { if a.op == op { return .Some(a.rev) } }
+    .None
+}
+
+impl verify.Model<Deck, Call> for DeckModel {
+    fn init(_m: Self, mut out: Vec<Deck>) { out.push(Deck { rev: 1, title: 0, applied: [] }) }
+    fn actions(_m: Self, d: Deck, mut out: Vec<Call>) { out.push(.Read { rev: d.rev, title: d.title }) }
+    fn step(_m: Self, d: Deck, c: Call) -> Option<Deck> {
+        match c {
+            .Read { rev, title } => if rev == d.rev && title == d.title { .Some(d.clone()) } else { .None },
+            .Write { op, base, answer } => {
+                if accepted_as(d, op) is .Some(rev) {
+                    return if answer == .Accepted(rev) || answer is .Unknown { .Some(d.clone()) } else { .None }
+                }
+                if base != d.rev {
+                    return if answer == .Conflict(d.rev) || answer is .Unknown { .Some(d.clone()) } else { .None }
+                }
+                if answer != .Accepted(d.rev + 1) && !(answer is .Unknown) { return .None }
+                let next = Deck { rev: d.rev + 1, title: op, applied: d.applied.clone() }
+                next.applied.push(Applied { op, rev: next.rev })
+                .Some(next)
+            }
+        }
+    }
+}
+
+impl verify.Named<Call> for DeckModel {
+    fn action_name(_m: Self, c: Call) -> str {
+        match c {
+            .Read { rev, title } => "read->${rev}/${title}",
+            .Write { op, base, answer } => match answer {
+                .Accepted(rev) => "write ${op}@${base}->${rev}",
+                .Conflict(actual) => "write ${op}@${base}->conflict ${actual}",
+                .Unknown => "write ${op}@${base}->unknown",
+            },
+        }
+    }
+}
+
+priv fn check(history: Vec<verify.Call<Call>>) -> verify.Proof<verify.Call<Call>> {
+    verify.spec<DeckModel, Deck, Call>(DeckModel {}).try_linearizable(history.clone(), .{ name: "runtime", max_configs: 400_000 })
+}
+
+// The clients ----------------------------------------------------------------------------------
+
+/// Timings short enough that presentations hibernate and copies catch up between requests.
+priv fn config(dir: str, resident: u64) -> actor.Config {
+    actor.Config {
+        workspace_dir: dir.clone(), materialize_delay_ns: 1_000_000, replicate_delay_ns: 2_000_000,
+        retry_min_ns: 1_000_000, retry_max_ns: 8_000_000, idle_ns: 300_000, max_resident: resident, backlog: 1,
+    }
+}
+
+priv fn deck_id(key: u64) -> str { if key == 0 { "deck-a" } else { "deck-b" } }
+
+priv fn tick(clock: std.sync.Atomic<u64>) -> u64 { clock.fetch_add(1, .SeqCst) }
+
+priv fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+/// Sets the title to the operation's number, so every accepted edit is recognisable in later reads.
+priv fn request(op_id: str, op: u64, base: u64) -> domain.Request {
+    let edit: domain.Edit = .SetDeck { title: "${op}", theme: .Default, default_layout: .Default }
+    domain.Request { op_id: op_id.clone(), session: "ada", op: .Edit { guard: .Revision(base), edit } }
+}
+
+/// What one client recorded.
+priv struct Log {
+    priv calls: Vec<verify.Call<Call>>,
+    /// Errors nothing in the test accounts for. The client stops at the first.
+    priv surprises: Vec<str>,
+}
+
+priv fn Log.new() -> Log { Log { calls: [], surprises: [] } }
+
+/// Whether `e` is a failure the test caused itself. Without storage faults, there is none.
+priv fn expected(e: actor.Error, faulty: bool) -> bool { e is .Overloaded || (faulty && e is .Unavailable { .. }) }
+
+/// Reads a deck and records what it saw. None if the presentation could not be opened.
+priv fn read(rt: actor.Runtime, who: u16, key: u64, faulty: bool, clock: std.sync.Atomic<u64>, mut log: Log) -> Option<u64> needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, actor.Events } {
+    let start = tick(clock)
+    match (try rt.view(deck_id(key))) {
+        .Ok(v) => {
+            let title = std.num.parse_u64(v.state.document.deck.title) ?? 999
+            log.calls.push(verify.Call.completed(who, start, tick(clock), key, .Read { rev: v.state.rev, title }))
+            .Some(v.state.rev)
+        }
+        .Err(e) => {
+            if !expected(e, faulty) { log.surprises.push("read: $e") }
+            .None
+        }
+    }
+}
+
+/// Sends one edit and records the answer. True once the answer is definite.
+priv fn write(rt: actor.Runtime, who: u16, key: u64, faulty: bool, op_id: str, op: u64, base: u64, clock: std.sync.Atomic<u64>, mut log: Log) -> bool needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, actor.Events } {
+    let start = tick(clock)
+    let answer: Answer = match (try rt.submit(deck_id(key), request(op_id, op, base), .None)) {
+        .Ok(outcome) => .Accepted(outcome.rev),
+        .Err(.Rejected(.RevisionConflict { actual, .. })) => .Conflict(actual),
+        // Nothing was tried.
+        .Err(.Overloaded) => return false,
+        .Err(e) => {
+            if !expected(e, faulty) { log.surprises.push("write: $e") }
+            .Unknown
+        }
+    }
+    let call: Call = .Write { op, base, answer }
+    if answer is .Unknown {
+        log.calls.push(verify.Call.indeterminate(who, start, key, call))
+        return false
+    }
+    log.calls.push(verify.Call.completed(who, start, tick(clock), key, call))
+    true
+}
+
+/// What the clients of one process do, and what is done to them.
+@derive(Copy)
+priv struct Plan {
+    priv round: u64,
+    priv edits: u64,
+    /// Storage may fail a request: the disk is flaky, or the volume is new and the remote store is.
+    priv faulty: bool = false,
+    /// Room for just one of the two decks.
+    priv tight: bool = false,
+    /// The background loops are stopped while the clients still work, and the runtime is abandoned
+    /// with uploads and files unfinished, instead of after everything is current.
+    priv interrupted: bool = false,
+    /// Shifts when clients act and when things fail.
+    priv seed: u64 = 0,
+    /// Clients wrongly take a new operation ID for each attempt.
+    priv forgetful: bool = false,
+}
+
+/// One browser: it reads, edits what it saw, and repeats an unanswered edit under the same
+/// operation ID.
+priv fn client(rt: actor.Runtime, me: u64, plan: Plan, clock: std.sync.Atomic<u64>) -> Log needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, actor.Events } {
+    let log = Log.new()
+    for i in 0..plan.edits {
+        // Two decks at once show that presentations do not disturb each other.
+        let key = (me + i) % 2
+        let op = plan.round * 1000 + me * 100 + i + 1
+        let base: Option<u64> = .None
+        // On a loaded machine the one deck there is room for can be busy for a while.
+        for _ in 0..2000 {
+            base = read(rt, me.to_u16(), key, plan.faulty, clock, mut log)
+            if base is .Some(_) || log.surprises.len() > 0 { break }
+            nap(1)
+        }
+        if base is .Some(rev) {
+            for attempt in 0..(if plan.forgetful { 8u64 } else { 2000 }) {
+                let op_id = if plan.forgetful { "op${op}-${attempt}" } else { "op${op}" }
+                if write(rt, me.to_u16(), key, plan.faulty, op_id, op, rev, clock, mut log) { break }
+                nap(1)
+            }
+        }
+        if log.surprises.len() > 0 { return log }
+        nap(1 + (me * 3 + i + plan.seed * (me + 1)) % 5)
+    }
+    log
+}
+
+/// Hibernates whatever is idle, again and again, while the clients work.
+priv fn sweep(rt: actor.Runtime, done: std.sync.Atomic<bool>) -> u64 needs { storage.LocalStore, std.sys.Clock, actor.Events } {
+    let slept: u64 = 0
+    while !done.load(.SeqCst) { nap(2); slept += rt.reap_once() }
+    slept
+}
+
+/// Waits until every copy of every deck is current. It asks for the files like a supervisor would,
+/// because with room for one deck, looking at one sends the other away before its file is due.
+priv fn settle(rt: actor.Runtime) -> bool needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, actor.Events } {
+    for _ in 0..2000 {
+        let behind = false
+        for key in 0..2u64 {
+            if !((try rt.ensure_materialized(deck_id(key))) is .Ok(.Ready { .. })) { behind = true }
+            match (try rt.view(deck_id(key))) {
+                .Ok(v) => if v.status.remote_synced_rev != v.status.accepted_rev { behind = true },
+                .Err(_) => behind = true,
+            }
+        }
+        if !behind { return true }
+        nap(5)
+    }
+    false
+}
+
+/// What the clients of one process got done on one deck.
+@derive(Copy, Show)
+priv struct Tally { priv accepted: u64, priv reads: u64 }
+
+/// What one or more rounds showed.
+priv struct Seen {
+    priv calls: Vec<verify.Call<Call>>,
+    priv surprises: Vec<str>,
+    /// One for each round and deck.
+    priv tallies: Vec<Tally>,
+    priv slept: u64,
+    priv settled: bool,
+    /// Decks read back after the last process ended.
+    priv recovered: u64,
+}
+
+priv fn Seen.new() -> Seen { Seen { calls: [], surprises: [], tallies: [], slept: 0, settled: true, recovered: 0 } }
+
+priv fn Seen.take(mut s: Seen, move log: Log) {
+    for c in log.calls { s.calls.push(c) }
+    for x in log.surprises { s.surprises.push(x.clone()) }
+}
+
+priv fn Seen.tally(mut s: Seen, from: u64) {
+    for key in 0..2u64 {
+        let t = Tally { accepted: 0, reads: 0 }
+        for c in s.calls[from..] {
+            if c.key != key { continue }
+            if c.op is .Read { .. } { t.reads += 1 }
+            if c.op is .Write { answer: .Accepted(_), .. } { t.accepted += 1 }
+        }
+        s.tallies.push(t)
+    }
+}
+
+priv fn Seen.unknown(s: Seen) -> u64 {
+    let n: u64 = 0
+    for c in s.calls { if c.op is .Write { answer: .Unknown, .. } { n += 1 } }
+    n
+}
+
+/// Fails unless every round got something done on every deck and nothing happened that the test
+/// did not cause. A history of errors would be linearizable too.
+priv fn check_work(s: Seen, rounds: u64, accepted: u64, reads: u64) needs { std.test.Asserts } {
+    let surprises: str = ""
+    for x in s.surprises { surprises.push("${x}; ") }
+    assert surprises == ""
+    assert s.tallies.len() == rounds * 2
+    for t in s.tallies { assert t.accepted >= accepted && t.reads >= reads }
+    assert s.settled && s.recovered == 2
+}
+
+/// The remote store comes and goes while the clients work. Some requests get no answer, and some
+/// of those arrive much later.
+priv fn flaky_remote() needs { storage.RemoteControl, std.sys.Clock } {
+    let hows = [storage.RemoteFault.Stored, storage.RemoteFault.Delayed, storage.RemoteFault.Lost]
+    for i in 0..6u64 {
+        nap(3)
+        storage.RemoteControl.set_outage(i % 3 == 0)
+        storage.RemoteControl.fault(.PutLatest, 1 + i % 2, hows[i % 3])
+        if i % 2 == 1 { storage.RemoteControl.fault(.PutSnapshot, 1, hows[(i + 1) % 3]) }
+        if i % 3 == 2 { let _ = storage.RemoteControl.deliver() }
+    }
+    storage.RemoteControl.clear_faults()
+    storage.RemoteControl.set_outage(false)
+    let _ = storage.RemoteControl.deliver()
+}
+
+/// Disk writes fail, some of them after storing the edit, and the disk is sometimes unreadable
+/// right after, so that the runtime cannot tell which it was.
+priv fn flaky_disk(seed: u64) needs { storage.LocalControl, std.sys.Clock } {
+    for i in 0..6u64 {
+        nap((seed / 5 + i * seed) % 3)
+        storage.LocalControl.fail_next(if i % 2 == 0 { .Lost } else { .Stored })
+        if i % 3 != 0 { storage.LocalControl.blind_after_fault() }
+        nap(2)
+        storage.LocalControl.set_readable(true)
+    }
+    storage.LocalControl.fail_next(.None)
+}
+
+/// Asks for both decks until they exist. Every process does, and only the first makes them.
+priv fn create_decks(rt: actor.Runtime, faulty: bool, mut seen: Seen) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events } {
+    for key in 0..2u64 {
+        for _ in 0..200 {
+            match (try rt.create(deck_id(key), "0", "create-${key}")) {
+                .Ok(_) => break,
+                .Err(e) => if !expected(e, faulty) { seen.surprises.push("create: $e"); break },
+            }
+            nap(1)
+        }
+    }
+}
+
+/// Follows a deck's events and complains about any gap, repetition or return to an earlier life.
+priv fn follow(s: actor.Subscription, mut seen: Seen) {
+    let last = (0u64, 0u64)
+    let n: u64 = 0
+    while s.next(0) is .Ok(x) {
+        n += 1
+        let follows = if x.epoch == last.0 { x.seq == last.1 + 1 } else { x.epoch > last.0 && (x.seq == 1 || last.0 == 0) }
+        if !follows { seen.surprises.push("event ${x.epoch}/${x.seq} after ${last.0}/${last.1}") }
+        last = (x.epoch, x.seq)
+    }
+    if n == 0 || !(s.next(0) is .Err(.Quiet)) { seen.surprises.push("lost the events after ${n}") }
+}
+
+/// With nobody else around, both decks open one after the other at the first try. A place in memory
+/// that was not given back, or work that is counted as running forever, would prevent that.
+priv fn check_room(rt: actor.Runtime, plan: Plan, clock: std.sync.Atomic<u64>, mut seen: Seen) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, actor.Events } {
+    let log = Log.new()
+    for key in [0u64, 1, 0] {
+        if read(rt, 8, key, false, clock, mut log) is .None { seen.surprises.push("no room for deck ${key}") }
+    }
+    if rt.resident() != (if plan.tight { 1 } else { 2 }) { seen.surprises.push("${rt.resident()} decks in memory") }
+    seen.take(move log)
+}
+
+/// Runs three clients against a new runtime with all its background loops, as a new process would
+/// have, and then abandons it: after the copies caught up, or with the loops stopped long before
+/// and their work unfinished. Every pass that has begun still ends, and every file is closed.
+priv fn process(dir: str, plan: Plan, clock: std.sync.Atomic<u64>, mut seen: Seen) needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, storage.RemoteControl, std.sys.Clock, std.sys.Random, std.tasks.Tasks, actor.Events, actor.Subscriptions } {
+    let (.Some(first), .Some(second)) = (domain.PresentationId.parse(deck_id(0)), domain.PresentationId.parse(deck_id(1))) else { return }
+    let rt = actor.Runtime.new(config(dir, if plan.tight { 1 } else { 256 }))
+    defer actor.Runtime.abandon(move rt)
+    let left = actor.Subscriptions.subscribe(first)
+    defer actor.Subscription.close(move left)
+    let right = actor.Subscriptions.subscribe(second)
+    defer actor.Subscription.close(move right)
+    if (try rt.resume()) is .Err(e) && !expected(e, plan.faulty) { seen.surprises.push("resume: $e") }
+    create_decks(rt, plan.faulty, mut seen)
+    let from = seen.calls.len()
+    let done = std.sync.Atomic.new<bool>(false)
+    scope {
+        let files = fork { rt.run_materializer() }
+        let uploads = fork { rt.run_replicator() }
+        let naps = fork { rt.run_reaper() }
+        scope {
+            let a = fork { client(rt, 0, plan, clock) }
+            let b = fork { client(rt, 1, plan, clock) }
+            let c = fork { client(rt, 2, plan, clock) }
+            let sweeps = fork { sweep(rt, done) }
+            let remote = fork { flaky_remote() }
+            // The loops end while the clients still work, so whatever they have not begun stays undone.
+            if plan.interrupted { nap(3); rt.stop() }
+            seen.take(std.tasks.Task.join_ok(move a))
+            seen.take(std.tasks.Task.join_ok(move b))
+            seen.take(std.tasks.Task.join_ok(move c))
+            done.store(true, .SeqCst)
+            seen.slept += std.tasks.Task.join_ok(move sweeps)
+            std.tasks.Task.join_ok(move remote)
+        }
+        if !plan.interrupted {
+            if !settle(rt) { seen.settled = false }
+            rt.stop()
+        }
+        std.tasks.Task.join_ok(move files)
+        std.tasks.Task.join_ok(move uploads)
+        std.tasks.Task.join_ok(move naps)
+    }
+    seen.tally(from)
+    check_room(rt, plan, clock, mut seen)
+    follow(left, mut seen)
+    follow(right, mut seen)
+}
+
+/// A last process without any faults reads both decks back. The reads are part of the history, so
+/// they have to show every edit that was ever acknowledged. Then it finishes all uploads.
+priv fn recover(dir: str, clock: std.sync.Atomic<u64>, mut seen: Seen) needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, actor.Events } {
+    let rt = actor.Runtime.new(config(dir, 256))
+    defer actor.Runtime.abandon(move rt)
+    if !((try rt.resume()) is .Ok(broken)) || broken.len() > 0 { seen.surprises.push("the volume does not resume") }
+    let log = Log.new()
+    for key in 0..2u64 { if read(rt, 9, key, false, clock, mut log) is .Some(_) { seen.recovered += 1 } }
+    seen.take(move log)
+    for key in 0..2u64 { if !((try rt.ensure_materialized(deck_id(key))) is .Ok(.Ready { .. })) { seen.surprises.push("no file for deck ${key}") } }
+    let current = false
+    for _ in 0..200 {
+        let _ = rt.replicate_once()
+        current = true
+        for key in 0..2u64 { if !((try rt.view(deck_id(key))) is .Ok(v)) || v.status.remote_synced_rev != v.state.rev || v.status.diverged is .Some(_) { current = false } }
+        if current { break }
+        nap(2)
+    }
+    if !current { seen.surprises.push("the last uploads do not finish") }
+}
+
+// Real threads ---------------------------------------------------------------------------------
+
+/// Enough for every notice of a round, so a gap can only be a bug.
+priv const INBOX: u64 = 20_000
+
+test "real threads on SQLite stay linearizable across hibernation, restarts and a lost volume" {
+    let clock = std.sync.Atomic.new<u64>(1)
+    let seen = Seen.new()
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, storage.RemoteStore.Memory, actor.Events.Hub(INBOX) } {
+        provide { storage.LocalStore.Sqlite("/one") } { for round in 0..3u64 { process("/work", Plan { round, edits: 6, interrupted: round == 1 }, clock, mut seen) } }
+        // A new machine that has only the remote store.
+        provide { storage.LocalStore.Sqlite("/two") } {
+            for round in 3..5u64 { process("/work", Plan { round, edits: 6, faulty: round == 3 }, clock, mut seen) }
+            recover("/work", clock, mut seen)
+        }
+    }
+    check_work(seen, 5, 1, 6)
+    assert seen.slept > 0
+    check(seen.calls).assert_proved()
+}
+
+/// The same on the files of the host instead of simulated ones: four cooperative restarts in a row,
+/// each with background work left over from the last. This says nothing about `SIGKILL`.
+test "real threads on host files stay linearizable when stopped with background work unfinished and restarted" {
+    let clock = std.sync.Atomic.new<u64>(1)
+    let seen = Seen.new()
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("slidev-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data = tmp.join("data")?
+        let work = tmp.join("work")?
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, storage.LocalStore.Sqlite(data), storage.RemoteStore.Memory, actor.Events.Hub(INBOX) } {
+            for round in 0..4u64 { process(work, Plan { round, edits: 4, interrupted: true, tight: round == 2 }, clock, mut seen) }
+            recover(work, clock, mut seen)
+            for key in 0..2u64 { assert std.sys.Fs.read_text("${work}/${deck_id(key)}/slides.md")?.contains("title:") }
+        }
+    }
+    check_work(seen, 4, 1, 4)
+    check(seen.calls).assert_proved()
+}
+
+// Seeded schedules -----------------------------------------------------------------------------
+
+/// The same processes under the deterministic scheduler, with a disk that also fails. The volume
+/// is lost between the two rounds.
+priv fn simulated(seed: u64, forgetful: bool) -> Seen needs { std.sys.Fs, storage.LocalStore, storage.LocalControl, storage.RemoteStore, storage.RemoteControl, std.sys.Clock, std.sys.Random, std.tasks.Tasks, actor.Events, actor.Subscriptions } {
+    std.tasks.fiber_seed(seed)
+    let shift = seed % 1000
+    let clock = std.sync.Atomic.new<u64>(1)
+    let seen = Seen.new()
+    for round in 0..2u64 {
+        scope {
+            let disk = fork { flaky_disk(shift) }
+            process("/work", Plan { round, edits: 2, faulty: true, tight: shift % 2 == 1, seed: shift, forgetful }, clock, mut seen)
+            std.tasks.Task.join_ok(move disk)
+        }
+        if round == 0 { storage.LocalControl.wipe() }
+    }
+    recover("/work", clock, mut seen)
+    seen
+}
+
+/// Everything simulated: file system, clock, randomness, scheduler and both stores.
+pub bundle Simulation = {
+    std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock, actor.runtime_tests.Draws, storage.LocalStore.Memory, storage.RemoteStore.Memory,
+}
+
+test "seeded schedules with disk faults stay linearizable" (seed: u64) {
+    let seen = provide { Simulation, actor.Events.Hub(400) } { simulated(seed, false) }
+    check_work(seen, 2, 1, 3)
+    check(seen.calls).assert_proved()
+}
+
+/// That a seed really hibernates presentations and leaves edits unanswered, so that the check above
+/// has something to check.
+priv fn check_eventful(seed: u64) needs { std.test.Asserts } {
+    let seen = provide { Simulation, actor.Events.Hub(400) } { simulated(seed, false) }
+    check_work(seen, 2, 1, 3)
+    assert seen.slept >= 2 && seen.unknown() >= 1
+    check(seen.calls).assert_proved()
+}
+
+test "a seeded schedule with room for both decks hibernates and leaves edits unanswered" { check_eventful(2) }
+
+test "a seeded schedule with room for one deck hibernates and leaves edits unanswered" { check_eventful(3) }
+
+// Power loss -----------------------------------------------------------------------------------
+
+/// Requests on real SQLite files, with the background work between them, until the power fails
+/// with every file still open.
+priv fn until_power_loss(seed: u64, life: u64, clock: std.sync.Atomic<u64>, mut seen: Seen) needs { std.sys.Fs, std.sim.Disk, storage.RemoteStore, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, actor.Events } {
+    provide { storage.LocalStore.Sqlite("/data") } {
+        let rt = actor.Runtime.new(config("/work", 256))
+        defer actor.Runtime.abandon(move rt)
+        let log = Log.new()
+        // The one planned fault may hit any request, but only one.
+        create_decks(rt, true, mut seen)
+        for i in 0..5 + (seed + life) % 4 {
+            let who = i % 3
+            let key = (seed + i) % 2
+            let op = life * 100 + i + 1
+            if read(rt, who.to_u16(), key, true, clock, mut log) is .Some(base) {
+                // Every third edit is based on an outdated revision.
+                let from = if i % 3 == 2 && base > 1 { base - 1 } else { base }
+                for _ in 0..2 { if write(rt, who.to_u16(), key, true, "op${op}", op, from, clock, mut log) { break } }
+            }
+            std.sys.Clock.Test.advance(std.time.millis(3))
+            if (seed + i) % 2 == 0 { let _ = rt.materialize_once(); let _ = rt.replicate_once(); seen.slept += rt.reap_once() }
+        }
+        seen.take(move log)
+        std.sim.Disk.crash(seed * 7 + life)
+    }
+}
+
+priv fn power_returns(clock: std.sync.Atomic<u64>, mut seen: Seen) needs { std.sys.Fs, storage.RemoteStore, std.sys.Clock, actor.Events } {
+    provide { storage.LocalStore.Sqlite("/data") } { recover("/work", clock, mut seen) }
+}
+
+priv fn check_power_loss(from: u64, to: u64) -> u64 needs { std.test.Asserts } {
+    let unknown: u64 = 0
+    for seed in from..to {
+        let clock = std.sync.Atomic.new<u64>(1)
+        let seen = Seen.new()
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, actor.runtime_tests.Draws, storage.RemoteStore.Memory, actor.Events.Ignore } {
+            for life in 0..4u64 {
+                // In each life one write fails somewhere, and the data it was to flush is dropped.
+                let at = 60 + life * 205 + seed * 37 % 180
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true, subsector_tear: true })
+                until_power_loss(seed, life, clock, mut seen)
+            }
+            // After the last crash both decks open again, with everything that was acknowledged.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            power_returns(clock, mut seen)
+        }
+        seen.tally(0)
+        assert seen.calls.len() >= 30 && seen.slept > 0
+        check_work(seen, 1, 4, 10)
+        check(seen.calls).assert_proved()
+        unknown += seen.unknown()
+    }
+    unknown
+}
+
+test "no acknowledged edit is lost to power failures and disk errors, seeds 0 to 9" { assert check_power_loss(0, 10) >= 1 }
+
+test "no acknowledged edit is lost to power failures and disk errors, seeds 10 to 19" { assert check_power_loss(10, 20) >= 1 }
+
+test "no acknowledged edit is lost to power failures and disk errors, seeds 20 to 29" { assert check_power_loss(20, 30) >= 1 }
+
+test "no acknowledged edit is lost to power failures and disk errors, seeds 30 to 39" { assert check_power_loss(30, 40) >= 1 }
+
+// Gates ----------------------------------------------------------------------------------------
+
+/// A volume lost before its newest edit was uploaded. Replication is asynchronous, so this is the
+/// one loss the design allows, and the history shows it.
+priv fn volume_lost_too_early() -> Vec<verify.Call<Call>> {
+    let clock = std.sync.Atomic.new<u64>(1)
+    let log = Log.new()
+    provide { std.sys.MemFs, std.sys.Clock.Test, actor.runtime_tests.Draws, storage.LocalStore.Memory, storage.RemoteStore.Memory, actor.Events.Ignore } {
+        let first = actor.Runtime.new(config("/work", 256))
+        let _ = try first.create(deck_id(0), "0", "create")
+        let _ = first.replicate_once()
+        let _ = write(first, 0, 0, false, "op1", 1, 1, clock, mut log)
+        actor.Runtime.abandon(move first)
+        storage.LocalControl.wipe()
+        let second = actor.Runtime.new(config("/work", 256))
+        let _ = read(second, 1, 0, false, clock, mut log)
+        actor.Runtime.abandon(move second)
+    }
+    log.calls.clone()
+}
+
+test "the check notices lost edits and edits retried under a new operation ID" {
+    let forgetful = provide { Simulation, actor.Events.Hub(400) } { simulated(7, true) }
+    verify.assert_all_break([
+        verify.breaks("new_op_id", check(forgetful.calls), kind: .Some(.Linearizability), op: .None),
+        verify.breaks("lost_volume", check(volume_lost_too_early()), kind: .Some(.Linearizability), op: .None),
+    ])
+}

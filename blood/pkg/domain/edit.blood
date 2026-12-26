@@ -1,0 +1,242 @@
+namespace domain
+
+/// One change to the document.
+///
+/// Copying an entry is a [[Edit.CreateEntry]] with the original's body. There is no undo: an editor
+/// that offers it sends the inverse edit, which is guarded like any other.
+@derive(std.Json, Eq, Show)
+pub enum Edit {
+    @std.Json(rename_all: "kebab-case") SetDeck { title: str, theme: Theme, default_layout: Layout },
+    InsertSlide { id: str, layout: Option<Layout>, before: Option<str> },
+    DeleteSlide { id: str },
+    MoveSlide { id: str, before: Option<str> },
+    SetLayout { slide: str, layout: Option<Layout> },
+    UpdateNotes { slide: str, notes: str },
+    CreateEntry { id: str, body: Body },
+    UpdateEntry { id: str, body: Body },
+    DeleteEntry { id: str },
+    InsertPlacement { id: str, entry: str, slide: str, slot: Slot, before: Option<str> },
+    MovePlacement { id: str, slide: str, slot: Slot, before: Option<str> },
+    RemovePlacement { id: str },
+}
+
+/// The content target an edit types into, which needs a lease and a version guard. Every other
+/// edit is structural and is guarded by the document revision.
+pub fn Edit.content_target(e: Edit) -> Option<Target> {
+    match e {
+        .UpdateEntry { id, .. } => .Some(.Entry(id.clone())),
+        .UpdateNotes { slide, .. } => .Some(.Notes(slide.clone())),
+        _ => .None,
+    }
+}
+
+/// Targets a structural edit would pull out from under somebody editing them.
+priv fn destroyed_targets(d: Document, e: Edit) -> Vec<Target> {
+    match e {
+        .DeleteSlide { id } => [.Notes(id.clone())],
+        .DeleteEntry { id } => [.Entry(id.clone())],
+        _ => { let _ = d; [] }
+    }
+}
+
+priv fn slide_at(d: Document, id: str) -> u64 fails { Reject } {
+    match d.slide_index(id) {
+        .Some(i) => i,
+        .None => fail Reject.Missing { kind: "slide", id: id.clone() },
+    }
+}
+
+priv fn entry_at(d: Document, id: str) -> u64 fails { Reject } {
+    match d.entry_index(id) {
+        .Some(i) => i,
+        .None => fail Reject.Missing { kind: "entry", id: id.clone() },
+    }
+}
+
+priv fn placement_at(d: Document, id: str) -> (u64, u64) fails { Reject } {
+    match d.placement_index(id) {
+        .Some(at) => at,
+        .None => fail Reject.Missing { kind: "placement", id: id.clone() },
+    }
+}
+
+/// Where a slide goes: before slide `before`, or at the end.
+priv fn slide_anchor(d: Document, before: Option<str>) -> u64 fails { Reject } {
+    match before { .Some(id) => slide_at(d, id)?, .None => d.slides.len() }
+}
+
+/// Where a placement goes in slide `s`: before a placement of the same slot, or at the end.
+priv fn placement_anchor(s: Slide, slot: Slot, before: Option<str>) -> u64 fails { Reject } {
+    let .Some(id) = before else { return s.placements.len() }
+    for i in 0..s.placements.len() {
+        if s.placements[i].id == id && s.placements[i].slot == slot { return i }
+    }
+    fail Reject.Missing { kind: "placement", id: id.clone() }
+}
+
+priv fn remove_at<T: std.Clone>(xs: Vec<T>, at: u64) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { if i != at { out.push(xs[i].clone()) } }
+    out
+}
+
+priv fn insert_at<T: std.Clone>(xs: Vec<T>, at: u64, move x: T) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(xs.len() + 1)
+    for i in 0..at { out.push(xs[i].clone()) }
+    out.push(x)
+    for i in at..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+/// Drops placements in slots their slide's layout no longer renders.
+priv fn reconcile_slots(mut d: Document) {
+    for i in 0..d.slides.len() {
+        let layout = d.layout_of(d.slides[i])
+        let kept: Vec<Placement> = []
+        for p in d.slides[i].placements { if layout.has_slot(p.slot) { kept.push(p.clone()) } }
+        d.slides[i].placements = kept
+    }
+}
+
+priv fn same_kind(a: Body, b: Body) -> bool {
+    (a is .Markdown(_) && b is .Markdown(_)) || (a is .LinkCard { .. } && b is .LinkCard { .. })
+        || (a is .BarChart { .. } && b is .BarChart { .. })
+}
+
+/// Text as stored: line endings are `\n`, whatever the browser or an AI sent.
+priv fn normalize(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n") }
+
+priv fn normalize_body(b: Body) -> Body {
+    match b {
+        .Markdown(text) => .Markdown(normalize(text)),
+        .LinkCard { title, href, description } =>
+            .LinkCard { title: title.clone(), href: href.clone(), description: normalize(description) },
+        .BarChart { title, items } => .BarChart { title: title.clone(), items: items.clone() },
+    }
+}
+
+/// Applies `e` to a copy of `d` and checks the result. Versions are left for [[stamp_versions]].
+priv fn edited(d: Document, e: Edit) -> Document fails { Reject } {
+    let out = d.clone()
+    match e {
+        .SetDeck { title, theme, default_layout } => {
+            out.deck.title = title.clone()
+            out.deck.theme = theme
+            out.deck.default_layout = default_layout
+            reconcile_slots(mut out)
+        }
+        .InsertSlide { id, layout, before } => {
+            if d.slide_index(id) is .Some(_) { fail Reject.AlreadyExists { kind: "slide", id: id.clone() } }
+            let at = slide_anchor(d, before)?
+            out.slides = insert_at(d.slides, at, Slide { id: id.clone(), layout, notes: "", placements: [] })
+        }
+        .DeleteSlide { id } => {
+            let at = slide_at(d, id)?
+            out.slides = remove_at(d.slides, at)
+        }
+        .MoveSlide { id, before } => {
+            if before is .Some(b) && b == id { fail invalid("before", "cannot move a slide before itself") }
+            let at = slide_at(d, id)?
+            let moved = d.slides[at].clone()
+            out.slides = remove_at(d.slides, at)
+            let to = slide_anchor(out, before)?
+            out.slides = insert_at(out.slides, to, move moved)
+        }
+        .SetLayout { slide, layout } => {
+            let at = slide_at(d, slide)?
+            out.slides[at].layout = layout
+            reconcile_slots(mut out)
+        }
+        .UpdateNotes { slide, notes } => {
+            let at = slide_at(d, slide)?
+            out.slides[at].notes = normalize(notes)
+        }
+        .CreateEntry { id, body } => {
+            if d.entry_index(id) is .Some(_) { fail Reject.AlreadyExists { kind: "entry", id: id.clone() } }
+            out.entries.push(Entry { id: id.clone(), body: normalize_body(body) })
+        }
+        .UpdateEntry { id, body } => {
+            let at = entry_at(d, id)?
+            if !same_kind(d.entries[at].body, body) { fail invalid("entry", "an entry cannot change its kind") }
+            out.entries[at].body = normalize_body(body)
+        }
+        .DeleteEntry { id } => {
+            let at = entry_at(d, id)?
+            if d.placement_count(id) > 0 { fail invalid("entry", "remove every placement before deleting content") }
+            out.entries = remove_at(d.entries, at)
+        }
+        .InsertPlacement { id, entry, slide, slot, before } => {
+            if d.placement_index(id) is .Some(_) {
+                fail Reject.AlreadyExists { kind: "placement", id: id.clone() }
+            }
+            let _ = entry_at(d, entry)?
+            let at = slide_at(d, slide)?
+            let to = placement_anchor(d.slides[at], slot, before)?
+            let placed = Placement { id: id.clone(), entry_id: entry.clone(), slot }
+            out.slides[at].placements = insert_at(d.slides[at].placements, to, move placed)
+        }
+        .MovePlacement { id, slide, slot, before } => {
+            if before is .Some(b) && b == id { fail invalid("before", "cannot move a placement before itself") }
+            let (from, index) = placement_at(d, id)?
+            let to_slide = slide_at(d, slide)?
+            let placed = Placement { id: id.clone(), entry_id: d.slides[from].placements[index].entry_id.clone(), slot }
+            out.slides[from].placements = remove_at(d.slides[from].placements, index)
+            let to = placement_anchor(out.slides[to_slide], slot, before)?
+            out.slides[to_slide].placements = insert_at(out.slides[to_slide].placements, to, move placed)
+        }
+        .RemovePlacement { id } => {
+            let (at, index) = placement_at(d, id)?
+            out.slides[at].placements = remove_at(d.slides[at].placements, index)
+        }
+    }
+    check_document(out)?
+    out
+}
+
+/// Where each ID is, for passes over a whole document that would otherwise search it per item.
+priv fn positions<T>(xs: Vec<T>, id_of: (T) -> view str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.with_capacity(xs.len())
+    for i in 0..xs.len() { out.insert(id_of(xs[i]).to_owned(), i) }
+    out
+}
+
+/// Sets the version of every item that differs from `before` to `rev`.
+priv fn stamp_versions(before: Document, mut after: Document, rev: u64) {
+    if after.deck != before.deck { after.deck.version = rev }
+    let entries = positions(before.entries) { e => e.id }
+    for e in mut after.entries {
+        let same = if entries.get_cloned(e.id) is .Some(j) { e == before.entries[j] } else { false }
+        if !same { e.version = rev }
+    }
+    let slides = positions(before.slides) { s => s.id }
+    for s in mut after.slides {
+        let old = slides.get_cloned(s.id)
+        let arranged = if old is .Some(j) { s.layout == before.slides[j].layout && s.placements == before.slides[j].placements } else { false }
+        let noted = if old is .Some(j) { s.notes == before.slides[j].notes } else { false }
+        if !arranged { s.version = rev }
+        if !noted { s.notes_version = rev }
+    }
+}
+
+/// Placements that `after` no longer has.
+priv fn removed_placements(before: Document, after: Document) -> Vec<str> {
+    let left: Set<str> = Set.new()
+    for s in after.slides { for p in s.placements { let _ = left.insert(p.id.clone()) } }
+    let out: Vec<str> = []
+    for s in before.slides { for p in s.placements { if !left.contains(p.id) { out.push(p.id.clone()) } } }
+    out
+}
+
+priv fn placed_entries(d: Document) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for s in d.slides { for p in s.placements { let _ = out.insert(p.entry_id.clone()) } }
+    out
+}
+
+/// Entries that were on a slide in `before` and are on none in `after`.
+priv fn unplaced_entries(before: Document, after: Document) -> Vec<str> {
+    let (was, is_now) = (placed_entries(before), placed_entries(after))
+    let out: Vec<str> = []
+    for e in after.entries { if was.contains(e.id) && !is_now.contains(e.id) { out.push(e.id.clone()) } }
+    out
+}

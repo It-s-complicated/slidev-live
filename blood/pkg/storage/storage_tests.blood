@@ -1,0 +1,702 @@
+namespace storage.storage_tests
+
+priv const DIR: str = "/data"
+
+priv fn pid(name: str) -> domain.PresentationId fails { std.NotFound } {
+    match domain.PresentationId.parse(name) { .Some(id) => id.clone(), .None => fail std.NotFound {} }
+}
+
+priv fn deck() -> domain.PresentationId fails { std.NotFound } { pid("deck")? }
+
+priv fn snapshot(name: str, generation: str) -> domain.Snapshot fails { domain.Reject, std.NotFound } {
+    let origin = domain.Origin { generation: generation.clone(), op_id: "create", title: "Deck" }
+    domain.Kernel.load(generation, domain.State.create(domain.starter_document("Deck"))?, domain.Ledger.new()).snapshot(pid(name)?, origin)
+}
+
+/// The request that retitles a deck at revision `rev`.
+priv fn retitle(op_id: str, rev: u64, title: str) -> domain.Request {
+    let edit: domain.Edit = .SetDeck { title: title.clone(), theme: .Default, default_layout: .Default }
+    domain.Request { op_id: op_id.clone(), session: "ada", op: .Edit { guard: .Revision(rev), edit } }
+}
+
+/// Receipts kept in these tests, few enough that a commit also displaces one.
+priv const KEEP: u64 = 2
+
+/// The commit that retitles the deck on top of `l`.
+priv fn commit_for(l: storage.Loaded, op_id: str, title: str) -> domain.Commit fails { domain.Reject } {
+    let k = domain.Kernel.load(l.origin.generation, l.state.clone(), l.ledger.clone())
+    k.limits.ops = KEEP
+    match k.decide(retitle(op_id, l.state.rev, title), .None, 0)? {
+        .Store(commit) => commit.clone(),
+        .Replay(_) => fail domain.Reject.OpIdReused { op_id: op_id.clone() },
+    }
+}
+
+/// What `l` has to look like once `c` is stored.
+priv fn after(l: storage.Loaded, c: domain.Commit) -> storage.Loaded {
+    let next = l.clone()
+    next.state = c.state.clone()
+    next.ledger.record(c.receipt.clone(), c.displaced)
+    next
+}
+
+/// A pointer to the presentation as `l` has it.
+priv fn pointer(l: storage.Loaded) -> domain.Pointer fails { std.NotFound } {
+    domain.Kernel.load(l.origin.generation, l.state.clone(), l.ledger.clone()).snapshot(deck()?, l.origin).seal().at
+}
+
+priv fn reopened() -> storage.Loaded needs { storage.LocalStore } fails { storage.StoreError, std.NotFound } {
+    match storage.LocalStore.open(deck()?)? { .Some(l) => l.clone(), .None => fail storage.StoreError.NotOpen }
+}
+
+/// The contract both layers keep.
+priv fn check_contract() needs { storage.LocalStore, std.test.Asserts } fails { storage.StoreError, domain.Reject, std.NotFound } {
+    let id = deck()?
+    let first = storage.Loaded.of(snapshot("deck", "g1")?, .{})
+    assert storage.LocalStore.open(id)? is .None && storage.LocalStore.list("", 10)? == []
+    assert (try storage.LocalStore.commit(id, commit_for(first, "x", "x")?)) is .Err(.NotOpen)
+    storage.LocalStore.seed(id, snapshot("deck", "g1")?, .{})?
+    assert (try storage.LocalStore.seed(id, snapshot("deck", "g2")?, .{})) is .Err(.Conflict { .. })
+    assert reopened()? == first
+    let commit = commit_for(first, "op1", "One — \"é\"")?
+    storage.LocalStore.commit(id, commit)?
+    // The same commit again builds on a revision that is no longer there.
+    assert (try storage.LocalStore.commit(id, commit)) is .Err(.Conflict { expected: 1 })
+    assert (try storage.LocalStore.commit(id, commit)) is .Err(.NotOpen)
+    let second = reopened()?
+    assert second == after(first, commit)
+    assert storage.LocalStore.is_behind(id)?
+    assert (try storage.LocalStore.mark_remote(id, .{})) is .Err(.NotOpen)
+    let _ = reopened()?
+    let mark = storage.RemoteMark.synced(pointer(second)?)
+    storage.LocalStore.mark_remote(id, mark)?
+    storage.LocalStore.close(id)
+    assert !storage.LocalStore.is_behind(id)?
+    assert reopened()? == storage.Loaded { remote: mark.clone(), ..second.clone() }
+    // Divergence is stored like everything else, and is nothing to upload.
+    let foreign = domain.Pointer { generation: "g9", rev: 7, checksum: "1" }
+    storage.LocalStore.mark_remote(id, .{ diverged: .Some(foreign.clone()) })?
+    assert reopened()?.remote.diverged == .Some(foreign)
+    assert !storage.LocalStore.is_behind(id)?
+    let _ = reopened()?
+    let other = snapshot("deck", "g2")?
+    storage.LocalStore.replace(id, other, .{})?
+    assert reopened()? == storage.Loaded.of(other, .{})
+    storage.LocalStore.close(id)
+    // Pages come in order and pick up where the last one ended.
+    for name in ["b", "a", "c"] { storage.LocalStore.seed(pid(name)?, snapshot(name, "g")?, .{})? }
+    assert storage.LocalStore.list("", 2)? == [pid("a")?, pid("b")?]
+    assert storage.LocalStore.list("b", 9)? == [pid("c")?, deck()?] && storage.LocalStore.list("deck", 9)? == []
+    // The same for those that are behind, whatever put them there or took them away.
+    assert storage.LocalStore.list_behind("", 3)? == [pid("a")?, pid("b")?, pid("c")?] && storage.LocalStore.list_behind("c", 3)? == [deck()?]
+    let latest = pointer(reopened()?)?
+    storage.LocalStore.mark_remote(id, storage.RemoteMark.synced(latest))?
+    assert storage.LocalStore.list_behind("b", 9)? == [pid("c")?]
+    storage.LocalStore.commit(id, commit_for(reopened()?, "op2", "Again")?)?
+    assert storage.LocalStore.list_behind("b", 9)? == [pid("c")?, deck()?]
+    storage.LocalStore.replace(id, other, storage.RemoteMark.synced(latest))?
+    assert storage.LocalStore.list_behind("b", 9)? == [pid("c")?]
+    // An upload that is over may have to be done again.
+    storage.LocalStore.mark_remote(id, .{ replaces: [latest] })?
+    storage.LocalStore.close(id)
+    assert storage.LocalStore.list_behind("b", 9)? == [pid("c")?, deck()?] && storage.LocalStore.is_behind(id)?
+}
+
+test "the SQLite store keeps the storage contract" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, storage.LocalStore.Sqlite(DIR) } { check_contract()? }
+}
+
+test "the in-memory store keeps the same contract" {
+    provide { storage.LocalStore.Memory } { check_contract()? }
+}
+
+test "a table finds, replaces and drains what it holds" {
+    let t = storage.Table.new<str>()
+    for name in ["a", "b", "c", "d"] { t.put(name, "item ${name}") }
+    assert t.take("b") == .Some("item b") && t.take("b") is .None && t.len() == 3
+    assert t.with("d") { x => x.clone() } == .Some("item d") && t.with("b") { x => x.clone() } is .None
+    t.put("b", "again")
+    assert t.take("a") == .Some("item a") && t.take("d") == .Some("item d") && t.take("b") == .Some("again")
+    assert t.names() == ["c"]
+    let left: Vec<str> = []
+    storage.Table.drain(move t) { move x => left.push(x) }
+    assert left == ["item c"]
+}
+
+test "a real file survives a restart, and looking up an unknown ID creates nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("slidev-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("data")?
+        provide { storage.LocalStore.Sqlite(dir) } {
+            assert storage.LocalStore.open(deck()?)? is .None
+            storage.LocalStore.seed(deck()?, snapshot("deck", "g1")?, .{})?
+            storage.LocalStore.commit(deck()?, commit_for(reopened()?, "op1", "Kept")?)?
+        }
+        provide { storage.LocalStore.Sqlite(dir) } {
+            assert storage.LocalStore.open(pid("other")?)? is .None
+            assert reopened()?.state.document.deck.title == "Kept"
+        }
+        assert std.sys.Fs.exists(storage.db_path(dir, deck()?))? && !std.sys.Fs.exists(storage.db_path(dir, pid("other")?))?
+    }
+}
+
+/// How many files under `dir` this process has open.
+priv fn open_under(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for fd in std.sys.Fs.list("/proc/self/fd")? {
+        // The one that lists the directory is gone by now.
+        if (try std.sys.Fs.read_link("/proc/self/fd/${fd.name}")) is .Ok(target) && target.starts_with(dir) { n += 1 }
+    }
+    n
+}
+
+@target(os: "linux")
+test "looking up a presentation whose creation was cut short keeps no file open" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("slidev-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        provide { storage.LocalStore.Sqlite(dir) } {
+            for i in 0..12u64 {
+                // The process stopped after creating the file and before filling it.
+                storage.Db.close(storage.Db.open(storage.db_path(dir, pid("lost-${i}")?), pid("lost-${i}")?)?)
+                for _ in 0..3 { assert storage.LocalStore.open(pid("lost-${i}")?)? is .None }
+            }
+            assert open_under(dir)? == 0
+            for i in 0..12u64 { assert !storage.LocalStore.is_behind(pid("lost-${i}")?)? }
+            assert open_under(dir)? == 0
+            // The count does see an open file, and the ID can still be used.
+            storage.LocalStore.seed(pid("lost-0")?, snapshot("lost-0", "g1")?, .{})?
+            assert open_under(dir)? > 0 && storage.LocalStore.open(pid("lost-0")?)? is .Some(_)
+            storage.LocalStore.close(pid("lost-0")?)
+            assert open_under(dir)? == 0
+        }
+    }
+}
+
+test "the index of unfinished uploads is its own directory, and asking about a presentation corrects it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, storage.LocalStore.Sqlite(DIR) } {
+        for i in 0..20u64 {
+            let s = snapshot("done-${i}", "g")?
+            storage.LocalStore.seed(pid("done-${i}")?, s, storage.RemoteMark.synced(s.seal().at))?
+        }
+        storage.LocalStore.seed(deck()?, snapshot("deck", "g1")?, .{})?
+        let entries = std.sys.Fs.list("/data/.behind")?
+        assert entries.len() == 1 && entries[0].name == "deck"
+        // What a power failure may do to it: an entry too few, and one too many.
+        std.sys.Fs.remove("/data/.behind/deck")?
+        std.sys.Fs.write("/data/.behind/done-3", [])?
+        assert storage.LocalStore.list_behind("", 9)? == [pid("done-3")?]
+        for id in storage.LocalStore.list("", 99)? { assert storage.LocalStore.is_behind(id)? == (id == deck()?) }
+        assert storage.LocalStore.list_behind("", 9)? == [deck()?]
+        // An entry without a presentation goes, and asking about it creates nothing.
+        std.sys.Fs.write("/data/.behind/gone", [])?
+        assert !storage.LocalStore.is_behind(pid("gone")?)? && storage.LocalStore.list_behind("", 9)? == [deck()?]
+        assert !std.sys.Fs.exists(storage.db_path(DIR, pid("gone")?))?
+        // Opening it is enough as well.
+        std.sys.Fs.remove_tree("/data/.behind")?
+        assert storage.LocalStore.list_behind("", 9)? == []
+        let _ = reopened()?
+        assert storage.LocalStore.list_behind("", 9)? == [deck()?]
+    }
+}
+
+test "displaced receipts leave the file with the commit that displaced them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, storage.LocalStore.Sqlite(DIR) } {
+        storage.LocalStore.seed(deck()?, snapshot("deck", "g1")?, .{})?
+        let l = reopened()?
+        for i in 0..KEEP + 3 {
+            let c = commit_for(l, "op${i}", "t${i}")?
+            storage.LocalStore.commit(deck()?, c)?
+            l = after(l, c)
+        }
+        assert l.ledger.receipts.len() == KEEP && reopened()? == l
+    }
+}
+
+test "a damaged file is reported and left alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, storage.LocalStore.Sqlite(DIR) } {
+        storage.LocalStore.seed(deck()?, snapshot("deck", "g1")?, .{})?
+        storage.LocalStore.close(deck()?)
+        let path = storage.db_path(DIR, deck()?)
+        let bytes = std.sys.Fs.read(path)?
+        // A copy under another name is not that presentation.
+        std.sys.Fs.write(storage.db_path(DIR, pid("copy")?), bytes)?
+        assert (try storage.LocalStore.open(pid("copy")?)) is .Err(.Corrupt { .. })
+        for i in 0..100u64 { bytes[i] = 0xAA }
+        std.sys.Fs.write(path, bytes)?
+        assert (try storage.LocalStore.open(deck()?)) is .Err(.Corrupt { .. })
+        assert (try storage.LocalStore.is_behind(deck()?)) is .Err(.Corrupt { .. })
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}
+
+test "rows that disagree with each other are refused" {
+    let damage: Vec<str> = [
+        // A mark ahead of the state would claim that edits are uploaded.
+        "UPDATE meta SET remote = replace(remote, '\"rev\":2', '\"rev\":9')",
+        // So would one that takes an older snapshot for this one.
+        "UPDATE meta SET remote = replace(remote, '\"rev\":2', '\"rev\":3')",
+        "UPDATE meta SET remote = replace(remote, 'g1', 'g2')",
+        "UPDATE meta SET origin = replace(origin, 'g1', 'g 1')",
+        "UPDATE snapshot SET rev = 4",
+        "UPDATE snapshot SET state = replace(state, '\"rev\":3', '\"rev\":4'), rev = 4",
+        "UPDATE snapshot SET state = replace(state, '\"next_proposal\":1', '\"next_proposal\":0')",
+        "DELETE FROM receipt WHERE rev = 3",
+        "DELETE FROM receipt",
+        "UPDATE receipt SET rev = 7 WHERE rev = 3",
+        "UPDATE receipt SET payload = '{}' WHERE rev = 3",
+        "DELETE FROM op_log WHERE rev = 3",
+        "UPDATE op_log SET op_id = 'other' WHERE rev = 3",
+        "UPDATE op_log SET op_id = 'other' WHERE rev = 2",
+        "DELETE FROM snapshot",
+    ]
+    for sql in damage {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, storage.LocalStore.Sqlite(DIR) } {
+            storage.LocalStore.seed(deck()?, snapshot("deck", "g1")?, .{})?
+            for i in 0..2u64 {
+                let l = reopened()?
+                storage.LocalStore.commit(deck()?, commit_for(l, "op${i}", "t${i}")?)?
+                if i == 0 { storage.LocalStore.mark_remote(deck()?, storage.RemoteMark.synced(pointer(reopened()?)?))? }
+            }
+            assert reopened()?.state.rev == 3
+            storage.LocalStore.close(deck()?)
+            let raw = bsqlite.Database.open_writer(storage.db_path(DIR, deck()?), "")?
+            let changed = try raw.exec(sql)
+            let hit = changed is .Ok(_) && raw.changes() > 0
+            bsqlite.Database.close(move raw)
+            std.test.assert_eq(sql, hit, true)
+            std.test.assert_eq(sql, (try storage.LocalStore.open(deck()?)) is .Err(.Corrupt { .. }), true)
+        }
+    }
+}
+
+priv fn at(generation: str, rev: u64, checksum: str) -> Option<domain.Pointer> {
+    .Some(domain.Pointer { generation: generation.clone(), rev, checksum: checksum.clone() })
+}
+
+/// A presentation of history `g1` at revision 3.
+priv fn third() -> storage.Loaded fails { domain.Reject, std.NotFound } {
+    let l = storage.Loaded.of(snapshot("deck", "g1")?, .{})
+    for i in 0..2u64 { l = after(l, commit_for(l, "op${i}", "t${i}")?) }
+    l
+}
+
+/// Whether [[third]] can be stored with `mark`.
+priv fn fits(mark: storage.RemoteMark) -> bool fails { domain.Reject, std.NotFound } {
+    match (try storage.Loaded { remote: mark.clone(), ..third()? }.validate(deck()?)) { .Ok(_) => true, .Err(_) => false }
+}
+
+test "a remote mark has to agree with itself and with the presentation" {
+    let theirs = point("g9", 7)
+    // What revision 3 really is. Of earlier ones nobody can say any more.
+    let now: Option<domain.Pointer> = .Some(pointer(third()?)?)
+    let good: Vec<storage.RemoteMark> = [
+        .{}, .{ intent: now.clone() }, .{ confirmed: at("g1", 2, "5"), intent: now.clone() }, .{ confirmed: now.clone(), intent: now.clone() },
+        .{ diverged: .Some(theirs.clone()) }, .{ replaces: [theirs.clone()] }, .{ intent: now.clone(), replaces: [theirs.clone(), point("g1", 2)] },
+        .{ confirmed: at("g1", 1, "0"), intent: at("g1", 2, "18446744073709551615"), replaces: [theirs.clone()] },
+        .{ confirmed: at("g1", 1, "0"), intent: now.clone(), replaces: [point("g1", 2)] },
+    ]
+    for i in 0..good.len() { std.test.assert_eq("good ${i}", fits(good[i])?, true) }
+    let bad: Vec<storage.RemoteMark> = [
+        // The revision that is here, with other content.
+        .{ intent: at("g1", 3, "5") }, .{ confirmed: at("g1", 3, "5"), intent: at("g1", 3, "5") }, .{ confirmed: at("g1", 2, "5"), intent: at("g1", 3, "5") },
+        // One revision with two contents, and other impossible orders.
+        .{ confirmed: at("g1", 3, "5"), intent: now.clone() }, .{ confirmed: now.clone(), intent: at("g1", 3, "5") },
+        .{ confirmed: at("g1", 2, "5"), intent: at("g1", 2, "6") }, .{ confirmed: now.clone(), intent: at("g1", 2, "5") },
+        .{ confirmed: at("g1", 2, "5") }, .{ intent: at("g1", 4, "5") }, .{ intent: at("g9", 2, "5") },
+        .{ confirmed: at("g9", 1, "5"), intent: at("g1", 2, "5") },
+        // Diverged, and yet something is known.
+        .{ diverged: .Some(theirs.clone()), intent: at("g1", 2, "5") }, .{ diverged: .Some(theirs.clone()), replaces: [theirs.clone()] },
+        .{ diverged: .Some(theirs.clone()), confirmed: at("g1", 2, "5"), intent: at("g1", 2, "5") },
+        // Trusted and to be replaced.
+        .{ intent: at("g1", 2, "2"), replaces: [point("g1", 2)] }, .{ confirmed: at("g1", 2, "2"), intent: now.clone(), replaces: [point("g1", 2)] },
+        // Not pointers, wherever they are.
+        .{ intent: at("g1", 0, "5") }, .{ intent: at("g1", 2, "") }, .{ intent: at("g1", 2, "05") }, .{ intent: at("g1", 2, "x5") },
+        .{ intent: at("g1", 2, "18446744073709551616") }, .{ confirmed: at("g1", 1, " 5"), intent: at("g1", 2, "5") },
+        .{ diverged: at("g9", 0, "5") }, .{ diverged: at("g/9", 7, "5") }, .{ diverged: at("g9", 7, "5/..") }, .{ diverged: at("", 7, "5") },
+        .{ replaces: [domain.Pointer { checksum: "-5", ..theirs.clone() }] }, .{ replaces: [theirs.clone(), domain.Pointer { rev: 0, ..theirs.clone() }] },
+    ]
+    for i in 0..bad.len() { std.test.assert_eq("bad ${i}", fits(bad[i])?, false) }
+}
+
+/// Runs `sql` on the closed file of the deck, as damage would. Every statement has to hit something.
+priv fn alter(sql: Vec<str>) needs { std.sys.Fs, std.test.Asserts } fails { std.NotFound, bsqlite.Error } {
+    let raw = bsqlite.Database.open_writer(storage.db_path(DIR, deck()?), "")?
+    let hits: u64 = 0
+    for one in sql { if (try raw.exec(one)) is .Ok(_) && raw.changes() > 0 { hits += 1 } }
+    bsqlite.Database.close(move raw)
+    assert hits == sql.len()
+}
+
+/// Why the deck cannot be opened, if it is damaged.
+priv fn damage() -> Option<str> needs { storage.LocalStore } fails { std.NotFound } {
+    match (try storage.LocalStore.open(deck()?)) { .Err(.Corrupt(reason)) => .Some(reason.clone()), _ => .None }
+}
+
+test "a stored mark cannot claim that other content of this revision is uploaded" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, storage.LocalStore.Sqlite(DIR) } {
+        storage.LocalStore.seed(deck()?, snapshot("deck", "g1")?, .{})?
+        storage.LocalStore.commit(deck()?, commit_for(reopened()?, "op1", "One")?)?
+        let right = storage.RemoteMark.synced(pointer(reopened()?)?)
+        storage.LocalStore.mark_remote(deck()?, right)?
+        assert reopened()?.remote == right
+        let .Some(real) = right.confirmed else { fail std.NotFound {} }
+        // As well-formed as the right one, and the same twice.
+        storage.LocalStore.mark_remote(deck()?, storage.RemoteMark.synced(domain.Pointer { checksum: "5", ..real.clone() }))?
+        assert damage()? == .Some("the remote mark does not fit: it names other content at this revision")
+        alter(["UPDATE meta SET remote = '${std.json.encode(right)}'"])?
+        assert reopened()?.remote == right
+        // Once the presentation has moved on, nothing here can tell what an older revision was.
+        storage.LocalStore.commit(deck()?, commit_for(reopened()?, "op2", "Two")?)?
+        assert reopened()?.remote == right
+    }
+    provide { storage.LocalStore.Memory } {
+        storage.LocalStore.seed(deck()?, snapshot("deck", "g1")?, storage.RemoteMark.synced(point("g1", 1)))?
+        assert damage()? is .Some(_)
+    }
+}
+
+test "a receipt altered on disk is not taken for the request that was sent" {
+    for rev in 2..4u64 {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, storage.LocalStore.Sqlite(DIR) } {
+            storage.LocalStore.seed(deck()?, snapshot("deck", "g1")?, .{})?
+            for i in 2..4u64 { storage.LocalStore.commit(deck()?, commit_for(reopened()?, "op${i}", "Title ${i}")?)? }
+            let l = reopened()?
+            assert l.ledger.find(retitle("op${rev}", rev - 1, "Title ${rev}"))? is .Some(_)
+            storage.LocalStore.close(deck()?)
+            // It stays a request that somebody could have sent, under the same operation ID.
+            alter(["UPDATE receipt SET payload = replace(payload, 'Title ${rev}', 'Other') WHERE rev = ${rev}"])?
+            assert damage()? == .Some("the operation log does not fit the receipts")
+            alter(["UPDATE receipt SET payload = replace(payload, 'Other', 'Title ${rev}') WHERE rev = ${rev}"])?
+            assert reopened()? == l
+            storage.LocalStore.close(deck()?)
+            alter(["UPDATE op_log SET payload = replace(payload, 'Title ${rev}', 'Other') WHERE rev = ${rev}"])?
+            assert damage()? == .Some("the operation log does not fit the receipts")
+        }
+    }
+}
+
+test "a restored volume opens with receipts older than its operation log" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, storage.LocalStore.Sqlite(DIR) } {
+        let l = third()?
+        storage.LocalStore.seed(deck()?, domain.Kernel.load("g1", l.state.clone(), l.ledger.clone()).snapshot(deck()?, l.origin), .{})?
+        assert reopened()? == l
+        let k = domain.Kernel.load("g1", l.state.clone(), l.ledger.clone())
+        let .Store(c) = k.decide(retitle("op2", 3, "t2"), .None, 0)? else { fail std.NotFound {} }
+        storage.LocalStore.commit(deck()?, c)?
+        assert reopened()? == after(l, c) && reopened()?.ledger.receipts.len() == 3
+    }
+}
+
+test "a stored proposal whose generation is the largest number is damage, not a trap" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, storage.LocalStore.Sqlite(DIR) } {
+        storage.LocalStore.seed(deck()?, snapshot("deck", "g1")?, .{})?
+        let l = reopened()?
+        let edit: domain.Edit = .UpdateEntry { id: "intro", body: .Markdown("Better") }
+        let draft = domain.Draft { id: "p", author: "assistant", note: "", base_rev: 1, guard: .Version(1), edit }
+        let r = domain.Request { op_id: "op1", session: "ai", op: .Propose { generation: 1, draft } }
+        let .Store(c) = domain.Kernel.load("g1", l.state.clone(), l.ledger.clone()).decide(r, .None, 0)? else { fail std.NotFound {} }
+        storage.LocalStore.commit(deck()?, c)?
+        assert reopened()?.state.proposals.len() == 1
+        storage.LocalStore.close(deck()?)
+        // In both places, so that they still agree with each other.
+        let change = "SET payload = replace(payload, '\"generation\":1', '\"generation\":${std.u64.MAX}')"
+        alter(["UPDATE receipt ${change}", "UPDATE op_log ${change}"])?
+        assert damage()? is .Some(why) && why.contains("the requests do not fit the proposals")
+    }
+}
+
+// Power loss and disk faults -------------------------------------------------------------------
+
+/// A write that can be cut short.
+@derive(Eq, Copy, Show)
+priv enum Write { Seed, Commit, Mark, Replace }
+
+/// Everything a file holds.
+@derive(Eq, Show)
+priv struct Contents { priv loaded: Option<storage.Loaded>, priv log: Vec<storage.LogEntry> }
+
+/// What a file holds before and after a write, worked out without a disk.
+priv struct Story {
+    priv id: domain.PresentationId,
+    priv before: Contents,
+    priv commit: domain.Commit,
+    priv mark: storage.RemoteMark,
+    priv first: domain.Snapshot,
+    priv other: domain.Snapshot,
+    priv after: Contents,
+}
+
+priv fn entry(c: domain.Commit) -> storage.LogEntry {
+    storage.LogEntry { rev: c.state.rev, op_id: c.receipt.op_id.clone(), session: c.session.clone(), payload: c.receipt.payload.clone() }
+}
+
+priv const EARLIER: u64 = 2
+
+/// The commits that lead up to the write, and the file they leave.
+priv fn earlier() -> (Vec<domain.Commit>, Contents) fails { domain.Reject, std.NotFound } {
+    let l = storage.Loaded.of(snapshot("deck", "g1")?, .{})
+    let commits: Vec<domain.Commit> = []
+    let log: Vec<storage.LogEntry> = []
+    for i in 0..EARLIER {
+        let c = commit_for(l, "op${i}", "t${i}")?
+        l = after(l, c)
+        log.push(entry(c))
+        commits.push(c)
+    }
+    (commits, Contents { loaded: .Some(l), log })
+}
+
+priv fn story(write: Write) -> Story fails { domain.Reject, std.NotFound } {
+    let (_, before) = earlier()?
+    let .Some(l) = before.loaded.clone() else { fail std.NotFound {} }
+    let commit = commit_for(l, "last", "Kept")?
+    let mark = storage.RemoteMark.synced(pointer(l)?)
+    let next = match write {
+        .Seed => Contents { loaded: .Some(storage.Loaded.of(snapshot("deck", "g1")?, .{})), log: [] },
+        .Commit => {
+            let log = before.log.clone()
+            log.push(entry(commit))
+            Contents { loaded: .Some(after(l, commit)), log }
+        }
+        .Mark => Contents { loaded: .Some(storage.Loaded { remote: mark.clone(), ..l.clone() }), log: before.log.clone() },
+        .Replace => Contents { loaded: .Some(storage.Loaded.of(snapshot("deck", "g2")?, .{})), log: [] },
+    }
+    let start = if write is .Seed { Contents { loaded: .None, log: [] } } else { before }
+    Story { id: deck()?, before: start, commit, mark, first: snapshot("deck", "g1")?, other: snapshot("deck", "g2")?, after: next }
+}
+
+/// Brings the file to where `write` starts and closes it.
+priv fn prepare(write: Write) needs { std.sys.Fs, std.sys.Clock } fails { storage.StoreError, domain.Reject, std.NotFound } {
+    if write is .Seed { return }
+    provide { storage.LocalStore.Sqlite(DIR) } {
+        storage.LocalStore.seed(deck()?, snapshot("deck", "g1")?, .{})?
+        for c in earlier()?.0 { storage.LocalStore.commit(deck()?, c)? }
+    }
+}
+
+/// Does `write` on the open file.
+priv fn perform(write: Write, s: Story) needs { storage.LocalStore } fails { storage.StoreError } {
+    match write {
+        .Seed => storage.LocalStore.seed(s.id, s.first, .{})?,
+        .Commit => storage.LocalStore.commit(s.id, s.commit)?,
+        .Mark => storage.LocalStore.mark_remote(s.id, s.mark)?,
+        .Replace => storage.LocalStore.replace(s.id, s.other, .{})?,
+    }
+}
+
+priv fn contents() -> Contents needs { std.sys.Fs } fails { storage.StoreError, std.NotFound, std.sys.IoError } {
+    let path = storage.db_path(DIR, deck()?)
+    if !std.sys.Fs.exists(path)? { return Contents { loaded: .None, log: [] } }
+    let db = storage.Db.open(path, deck()?)?
+    let loaded = try db.load()
+    let log = try db.log()
+    storage.Db.close(move db)
+    Contents { loaded: loaded?.clone(), log: log? }
+}
+
+/// Whether a retry of the last commit is answered from what is stored: with its outcome if it is
+/// in, and as a new operation that builds on exactly this state if not.
+priv fn replays(c: Contents, s: Story) -> bool {
+    let .Some(l) = c.loaded else { return true }
+    let k = domain.Kernel.load(l.origin.generation, l.state.clone(), l.ledger.clone())
+    k.limits.ops = KEEP
+    match (try k.decide(retitle("last", s.commit.state.rev - 1, "Kept"), .None, 0)) {
+        .Ok(.Replay(outcome)) => l.state == s.commit.state && outcome == s.commit.receipt.outcome,
+        .Ok(.Store(again)) => again == s.commit,
+        .Err(_) => false,
+    }
+}
+
+/// Which side of the write the file is on, all of it. `.None` if it is neither.
+priv fn side(write: Write, s: Story) -> Option<bool> needs { std.sys.Fs } fails { storage.StoreError, std.NotFound, std.sys.IoError } {
+    let found = contents()?
+    if write is .Commit | .Mark && !replays(found, s) { return .None }
+    if found == s.after { .Some(true) } else if found == s.before { .Some(false) } else { .None }
+}
+
+priv layer Cut(write: Write): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } { try { prepare(write)? } catch { _ => fail std.sys.io(.Invalid, DIR) } }
+    fn run() fails { std.sys.IoError } {
+        try {
+            provide { storage.LocalStore.Sqlite(DIR) } {
+                let s = story(write)?
+                if !(write is .Seed) { let _ = reopened()? }
+                perform(write, s)?
+            }
+        } catch { _ => fail std.sys.io(.Invalid, DIR) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        try { side(write, story(write)?)? is .Some(_) } catch { _ => fail std.sys.io(.Invalid, DIR) }
+    }
+}
+
+priv fn check_cuts(write: Write) needs { std.test.Asserts, std.sim.Disk, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let sweep = provide { Cut(write) } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline() && sweep.edges() >= 4
+    assert sweep.passed()
+}
+
+test "power loss during a commit leaves all of the old presentation or all of the new one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { check_cuts(.Commit)? }
+}
+
+test "power loss during a creation leaves nothing or all of the presentation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { check_cuts(.Seed)? }
+}
+
+test "power loss while noting an upload leaves the old mark or the new one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { check_cuts(.Mark)? }
+}
+
+test "power loss during a replacement leaves one history or the other, whole" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { check_cuts(.Replace)? }
+}
+
+test "an acknowledged write survives power loss" {
+    for write in [Write.Seed, .Commit, .Mark, .Replace] {
+        for seed in 0..12u64 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+                prepare(write)?
+                let s = story(write)?
+                provide { storage.LocalStore.Sqlite(DIR) } {
+                    if !(write is .Seed) { let _ = reopened()? }
+                    perform(write, s)?
+                    // Power is lost while the file is still open, so closing cannot tidy up first.
+                    std.sim.Disk.crash(seed)
+                }
+                assert side(write, s)? == .Some(true)
+            }
+        }
+    }
+}
+
+/// Fails the `at`th disk write of `write`, then checks what is left. Returns whether the fault was
+/// reached.
+priv fn check_disk_fault(write: Write, at: u64) -> bool needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { storage.StoreError, domain.Reject, std.NotFound, std.sys.IoError } {
+    prepare(write)?
+    let s = story(write)?
+    let acknowledged = provide { storage.LocalStore.Sqlite(DIR) } {
+        let _ = reopened()?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+        let ok = (try perform(write, s)).is_ok()
+        if !ok { assert (try perform(write, s)) is .Err(.NotOpen) }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        ok
+    }
+    let seen = side(write, s)?
+    assert seen == .Some(true) || (seen == .Some(false) && !acknowledged)
+    // Whatever a reopen reported is now settled, even if power is lost next.
+    std.sim.Disk.crash(at)
+    assert side(write, s)? == seen
+    !acknowledged
+}
+
+test "a failed write closes the file, and a reopen settles whether it landed" {
+    for write in [Write.Commit, .Mark] {
+        let failures: u64 = 0
+        let last: u64 = 0
+        // The disk counts from the first write of the preparation, so early positions never fire.
+        for at in 1..140u64 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+                if check_disk_fault(write, at)? { failures += 1; last = at }
+            }
+        }
+        assert failures >= 3 && last < 139
+    }
+}
+
+test "a full disk refuses the commit and keeps the old revision" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        prepare(.Commit)?
+        let s = story(.Commit)?
+        provide { storage.LocalStore.Sqlite(DIR) } {
+            let _ = reopened()?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            assert (try storage.LocalStore.commit(deck()?, s.commit)) is .Err(.Unavailable { .. })
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        }
+        assert side(.Commit, s)? == .Some(false)
+    }
+}
+
+// The remote store -----------------------------------------------------------------------------
+
+priv fn point(generation: str, rev: u64) -> domain.Pointer { domain.Pointer { generation: generation.clone(), rev, checksum: "${rev}" } }
+
+test "the pointer moves only from the version the writer saw" {
+    provide { storage.RemoteStore.Memory } {
+        let id = deck()?
+        assert storage.RemoteStore.get_latest(id)? is .None
+        assert (try storage.RemoteStore.put_latest(id, point("g", 1), .Some("\"0\""))) is .Err(.PreconditionFailed)
+        let first = storage.RemoteStore.put_latest(id, point("g", 1), .None)?
+        assert storage.RemoteStore.get_latest(id)? == .Some(storage.Latest { at: point("g", 1), etag: first.clone() })
+        assert (try storage.RemoteStore.put_latest(id, point("g", 2), .None)) is .Err(.PreconditionFailed)
+        let second = storage.RemoteStore.put_latest(id, point("g", 2), .Some(first.clone()))?
+        assert second != first
+        assert (try storage.RemoteStore.put_latest(id, point("g", 3), .Some(first))) is .Err(.PreconditionFailed)
+        assert storage.RemoteStore.get_latest(pid("other")?)? is .None
+        assert storage.RemoteControl.counts().refused == 3
+    }
+}
+
+test "a request that arrives late cannot move the pointer back" {
+    provide { storage.RemoteStore.Memory } {
+        let id = deck()?
+        let first = storage.RemoteStore.put_latest(id, point("g", 4), .None)?
+        storage.RemoteControl.fault(.PutLatest, 1, .Delayed)
+        assert (try storage.RemoteStore.put_latest(id, point("g", 5), .Some(first.clone()))) is .Err(.Unavailable { .. })
+        let _ = storage.RemoteStore.put_latest(id, point("g", 6), .Some(first))?
+        assert storage.RemoteControl.deliver() == 0
+        assert storage.RemoteStore.get_latest(id)?.map({ move x => x.at.rev }) == .Some(6)
+    }
+}
+
+test "a snapshot is written once, under a name that includes its history and content" {
+    provide { storage.RemoteStore.Memory } {
+        let id = deck()?
+        storage.RemoteStore.put_snapshot(id, point("g", 3), "three")?
+        assert (try storage.RemoteStore.put_snapshot(id, point("g", 3), "other")) is .Err(.PreconditionFailed)
+        assert storage.RemoteStore.get_snapshot(id, point("g", 3))? == .Some(std.bytes.of_str("three"))
+        storage.RemoteStore.put_snapshot(id, point("h", 3), "another history")?
+        assert storage.RemoteStore.get_snapshot(id, domain.Pointer { checksum: "4", ..point("g", 3) })? is .None
+    }
+}
+
+test "faults hit exactly the call they name" {
+    provide { storage.RemoteStore.Memory } {
+        let id = deck()?
+        storage.RemoteControl.fault(.PutSnapshot, 2, .Stored)
+        storage.RemoteControl.fault(.GetLatest, 1, .Lost)
+        storage.RemoteStore.put_snapshot(id, point("g", 1), "1")?
+        assert (try storage.RemoteStore.get_latest(id)) is .Err(_)
+        assert (try storage.RemoteStore.put_snapshot(id, point("g", 2), "2")) is .Err(.Unavailable { .. })
+        assert storage.RemoteStore.get_snapshot(id, point("g", 2))? is .Some(_)
+        storage.RemoteStore.put_snapshot(id, point("g", 3), "3")?
+        storage.RemoteControl.set_outage(true)
+        assert (try storage.RemoteStore.get_snapshot(id, point("g", 1))) is .Err(_)
+        assert storage.RemoteControl.counts() == storage.RemoteCounts { get_latest: 1, get_snapshot: 2, put_snapshot: 3, put_latest: 0, refused: 0, failures: 3 }
+    }
+}
+
+test "only a well-formed pointer is read" {
+    assert storage.parse_latest(storage.encode_latest(point("g", 3))) == .Some(point("g", 3))
+    let bad: Vec<str> = [
+        "", "3", "{}", "{\"generation\":\"../x\",\"rev\":1,\"checksum\":\"1\"}", "{\"generation\":\"g\",\"rev\":0,\"checksum\":\"1\"}",
+        "{\"generation\":\"g\",\"rev\":1,\"checksum\":\"a/b\"}", "{\"generation\":\"g\",\"rev\":1,\"checksum\":\"ab\"}", "\u{0}",
+    ]
+    for b in bad { assert storage.parse_latest(b) is .None }
+    provide { storage.RemoteStore.Memory } {
+        storage.RemoteControl.plant(storage.latest_key(deck()?), "junk")
+        // The store did answer. An outage is something else.
+        assert (try storage.RemoteStore.get_latest(deck()?)) is .Err(.Corrupt { .. })
+        storage.RemoteControl.cut_off(deck()?, true)
+        assert (try storage.RemoteStore.get_latest(deck()?)) is .Err(.Unavailable { .. }) && storage.RemoteStore.get_latest(pid("other")?)? is .None
+        storage.RemoteControl.cut_off(deck()?, false)
+        assert (try storage.RemoteStore.get_latest(deck()?)) is .Err(.Corrupt { .. })
+    }
+    assert storage.snapshot_key(deck()?, point("g", 3)) == "presentations/deck/g/3-3"
+}

@@ -1,0 +1,41 @@
+namespace actor
+
+/// Timings and places. The defaults suit one interactive server.
+@derive(Eq, Show)
+pub struct Config {
+    /// Holds one directory per presentation, each with its `slides.md`.
+    pub workspace_dir: str,
+    /// How long to gather edits before writing `slides.md`.
+    pub materialize_delay_ns: u64 = 50_000_000,
+    /// How long to gather edits before uploading a snapshot.
+    pub replicate_delay_ns: u64 = 2_000_000_000,
+    /// The wait after a first failure. It doubles with each further one.
+    pub retry_min_ns: u64 = 1_000_000_000,
+    pub retry_max_ns: u64 = 60_000_000_000,
+    /// How long a presentation stays in memory without a request.
+    pub idle_ns: u64 = 120_000_000_000,
+    /// Presentations in memory at once, each with an open file. A request for one more waits until
+    /// one that nobody is editing or watching can go.
+    pub max_resident: u64 = 256,
+    /// Hibernated presentations to finish uploads for in one pass. Each upload loop wakes one at a
+    /// time for this, on top of `max_resident`.
+    pub catch_up: u64 = 8,
+    /// Presentations that wait for an upload by name. Beyond that the volume is read again.
+    pub backlog: u64 = 1_024,
+}
+
+/// The wait after `failures` failures in a row: doubling from the minimum, never above the maximum.
+pub fn Config.backoff(c: Config, failures: u64) -> u64 {
+    let wait = c.retry_min_ns
+    for _ in 1..failures {
+        if wait >= c.retry_max_ns / 2 { return c.retry_max_ns }
+        wait *= 2
+    }
+    if wait > c.retry_max_ns { c.retry_max_ns } else { wait }
+}
+
+/// The directory a presentation's preview server runs in.
+pub fn Config.workspace(c: Config, id: domain.PresentationId) -> str { std.path.join(c.workspace_dir, id.text().to_owned()) }
+
+/// The Slidev source written for a presentation.
+pub fn Config.slides_path(c: Config, id: domain.PresentationId) -> str { std.path.join(c.workspace(id), "slides.md") }

@@ -1,0 +1,217 @@
+namespace storage
+
+/// Operation log entries kept per presentation.
+pub const LOG_KEEP: u64 = 4096
+
+priv const SCHEMA_VERSION: i64 = 3
+
+priv fn schema() -> Vec<str> {
+    [
+        "CREATE TABLE meta(id INTEGER PRIMARY KEY CHECK (id = 1), presentation TEXT NOT NULL, origin TEXT NOT NULL, remote TEXT NOT NULL)",
+        "CREATE TABLE snapshot(id INTEGER PRIMARY KEY CHECK (id = 1), rev INTEGER NOT NULL, state TEXT NOT NULL)",
+        "CREATE TABLE receipt(op_id TEXT PRIMARY KEY, rev INTEGER NOT NULL, payload TEXT NOT NULL, outcome TEXT NOT NULL)",
+        "CREATE TABLE op_log(rev INTEGER PRIMARY KEY, op_id TEXT NOT NULL, session TEXT NOT NULL, payload TEXT NOT NULL, committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+        "PRAGMA user_version = ${SCHEMA_VERSION}",
+    ]
+}
+
+/// One presentation's open SQLite file. It has to be closed exactly once.
+pub linear struct Db {
+    priv sql: bsqlite.Database,
+    priv id: domain.PresentationId,
+}
+
+priv fn store_error(e: bsqlite.Error) -> StoreError {
+    let reason = bsqlite.error_text(e)
+    match e {
+        .Corrupt | .InvalidHeader | .Truncated | .Unsupported => .Corrupt { reason },
+        _ => .Unavailable { reason },
+    }
+}
+
+/// Runs one statement to completion and returns its rows. `bsqlite` prepares, finishes and releases
+/// the statement on the connection it belongs to, so none ever exists out here.
+priv fn run(mut sql: bsqlite.Database, text: str, params: Vec<bsqlite.OwnedVal>) -> Vec<Vec<bsqlite.OwnedVal>> needs { std.sys.Fs } fails { StoreError } {
+    let set = sql.returning_params(text, params) catch { e => fail store_error(e) }
+    let out: Vec<Vec<bsqlite.OwnedVal>> = Vec.with_capacity(set.len())
+    for row in set.rows { out.push(row.vals.clone()) }
+    out
+}
+
+priv fn int(n: u64) -> bsqlite.OwnedVal { .Int(n.to_i64()) }
+
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn read_int(row: Vec<bsqlite.OwnedVal>, at: u64) -> u64 fails { StoreError } {
+    match (row[at].as_i64()) {
+        .Some(n) if n >= 0 => n.to_u64(),
+        _ => fail StoreError.Corrupt { reason: "expected a non-negative integer" },
+    }
+}
+
+priv fn read_text(row: Vec<bsqlite.OwnedVal>, at: u64) -> str fails { StoreError } {
+    match (row[at].as_str()) {
+        .Some(s) => s,
+        .None => fail StoreError.Corrupt { reason: "expected text" },
+    }
+}
+
+/// Configures the connection and makes everything it can see durable.
+priv fn prepare_connection(mut sql: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    let mode = run(mut sql, "PRAGMA journal_mode = WAL", [])?
+    if mode.len() != 1 || mode[0][0].as_str() != .Some("wal") {
+        fail StoreError.Unavailable { reason: "the volume does not support write-ahead logging" }
+    }
+    let _ = run(mut sql, "PRAGMA synchronous = FULL", [])?
+    // After a failed flush the kernel may show pages the disk never got. Copying the log into the
+    // main file writes and flushes them again, so nothing read below can still vanish.
+    let folded = run(mut sql, "PRAGMA wal_checkpoint(TRUNCATE)", [])?
+    if folded.len() != 1 || folded[0][0].as_i64() != .Some(0) {
+        fail StoreError.Unavailable { reason: "another process is using the file" }
+    }
+    let version = run(mut sql, "PRAGMA user_version", [])?
+    match (version[0][0].as_i64()) {
+        .Some(0) => {
+            let _ = run(mut sql, "BEGIN IMMEDIATE", [])?
+            for statement in schema() { let _ = run(mut sql, statement, [])? }
+            let _ = run(mut sql, "COMMIT", [])?
+        }
+        .Some(v) if v == SCHEMA_VERSION => (),
+        _ => fail StoreError.Corrupt { reason: "the file was written by another version" },
+    }
+}
+
+/// Opens or creates the file at `path` for presentation `id`.
+pub fn Db.open(path: str, id: domain.PresentationId) -> Db needs { std.sys.Fs } fails { StoreError } {
+    let sql = bsqlite.Database.open_writer(path, "") catch { e => fail store_error(e) }
+    match (try prepare_connection(mut sql)) {
+        .Ok(_) => Db { sql: move sql, id: id.clone() },
+        .Err(e) => {
+            bsqlite.Database.close(move sql)
+            fail e.clone()
+        }
+    }
+}
+
+pub fn Db.close(move db: Db) needs { std.sys.Fs } {
+    let Db { sql, .. } = move db
+    bsqlite.Database.close(move sql)
+}
+
+/// Reads and validates what is stored, or `.None` when the file was created but never seeded.
+pub fn Db.load(mut db: Db) -> Option<Loaded> needs { std.sys.Fs } fails { StoreError } {
+    let meta = run(mut db.sql, "SELECT presentation, origin, remote FROM meta WHERE id = 1", [])?
+    if meta.len() == 0 { return .None }
+    if read_text(meta[0], 0)? != db.id.text() { fail StoreError.Corrupt { reason: "the file belongs to another presentation" } }
+    let snapshot = run(mut db.sql, "SELECT rev, state FROM snapshot WHERE id = 1", [])?
+    if snapshot.len() != 1 { fail StoreError.Corrupt { reason: "the snapshot is missing" } }
+    let state: domain.State = decode(read_text(snapshot[0], 1)?)?
+    if state.rev != read_int(snapshot[0], 0)? { fail StoreError.Corrupt { reason: "the revision columns disagree" } }
+    let ledger = domain.Ledger.new()
+    for row in run(mut db.sql, "SELECT op_id, payload, outcome, rev FROM receipt ORDER BY rev", [])? {
+        let outcome: domain.Outcome = decode(read_text(row, 2)?)?
+        if outcome.rev != read_int(row, 3)? { fail StoreError.Corrupt { reason: "the revision columns disagree" } }
+        ledger.receipts.push(domain.Receipt { op_id: read_text(row, 0)?, payload: read_text(row, 1)?, outcome })
+    }
+    check_log(mut db.sql, ledger.receipts, state.rev)?
+    let loaded = Loaded { origin: decode(read_text(meta[0], 1)?)?, state: move state, ledger: move ledger, remote: decode(read_text(meta[0], 2)?)? }
+    loaded.validate(db.id)?
+    .Some(loaded)
+}
+
+/// Fails unless the newest entries of the operation log say the same as `receipts`, which end at
+/// `rev`. Both were written by the same commits, so a request that was altered in one of them shows,
+/// and a retry is never answered, or refused, because of a request nobody sent.
+priv fn check_log(mut sql: bsqlite.Database, receipts: Vec<domain.Receipt>, rev: u64) needs { std.sys.Fs } fails { StoreError } {
+    let n = receipts.len()
+    // One more than there are receipts, so that a log without any is noticed.
+    let log = run(mut sql, "SELECT rev, op_id, payload FROM op_log ORDER BY rev DESC LIMIT ?", [int(n + 1)])?
+    // The log starts empty on a restored volume. After that it gains one entry per commit, and it
+    // may go back further than the receipts do.
+    for i in 0..log.len() {
+        let agrees = read_int(log[i], 0)? + i == rev
+            && if i < n { receipts[n - 1 - i].op_id == read_text(log[i], 1)? && receipts[n - 1 - i].payload == read_text(log[i], 2)? } else { n > 0 }
+        if !agrees { fail StoreError.Corrupt { reason: "the operation log does not fit the receipts" } }
+    }
+}
+
+/// One line of the operation log: who did what, for people to read.
+@derive(Eq, Show)
+pub struct LogEntry { pub rev: u64, pub op_id: str, pub session: str, pub payload: str }
+
+/// The operation log, oldest first.
+pub fn Db.log(mut db: Db) -> Vec<LogEntry> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<LogEntry> = []
+    for row in run(mut db.sql, "SELECT rev, op_id, session, payload FROM op_log ORDER BY rev", [])? {
+        out.push(LogEntry { rev: read_int(row, 0)?, op_id: read_text(row, 1)?, session: read_text(row, 2)?, payload: read_text(row, 3)? })
+    }
+    out
+}
+
+priv fn decode<T: std.Json>(source: str) -> T fails { StoreError } {
+    std.json.decode<T>(source) catch { std.json.Bad { .. } => fail StoreError.Corrupt { reason: "a record is not valid JSON" } }
+}
+
+// A failed write is never rolled back here. The caller closes the connection, which discards the
+// open transaction, and learns from a fresh one what the disk holds.
+
+/// Stores a whole presentation in a file that has none.
+pub fn Db.seed(mut db: Db, s: domain.Snapshot, remote: RemoteMark) needs { std.sys.Fs } fails { StoreError } {
+    let _ = run(mut db.sql, "BEGIN IMMEDIATE", [])?
+    if run(mut db.sql, "SELECT id FROM meta", [])?.len() > 0 { fail StoreError.Conflict { expected: 0 } }
+    fill(mut db, s, remote)?
+    let _ = run(mut db.sql, "COMMIT", [])?
+}
+
+/// Stores a whole presentation in place of the one in the file.
+pub fn Db.replace(mut db: Db, s: domain.Snapshot, remote: RemoteMark) needs { std.sys.Fs } fails { StoreError } {
+    let _ = run(mut db.sql, "BEGIN IMMEDIATE", [])?
+    for table in ["meta", "snapshot", "receipt", "op_log"] { let _ = run(mut db.sql, "DELETE FROM ${table}", [])? }
+    fill(mut db, s, remote)?
+    let _ = run(mut db.sql, "COMMIT", [])?
+}
+
+/// Writes every row of a presentation into empty tables.
+priv fn fill(mut db: Db, s: domain.Snapshot, remote: RemoteMark) needs { std.sys.Fs } fails { StoreError } {
+    let _ = run(mut db.sql, "INSERT INTO meta(id, presentation, origin, remote) VALUES(1, ?, ?, ?)", [text(db.id.text()), text(std.json.encode(s.origin)), text(std.json.encode(remote))])?
+    let _ = run(mut db.sql, "INSERT INTO snapshot(id, rev, state) VALUES(1, ?, ?)", [int(s.state.rev), text(std.json.encode(s.state))])?
+    for r in s.ledger.receipts { insert_receipt(mut db.sql, r)? }
+}
+
+priv fn insert_receipt(mut sql: bsqlite.Database, r: domain.Receipt) needs { std.sys.Fs } fails { StoreError } {
+    let _ = run(mut sql, "INSERT INTO receipt(op_id, rev, payload, outcome) VALUES(?, ?, ?, ?)", [
+        text(r.op_id), int(r.outcome.rev), text(r.payload), text(std.json.encode(r.outcome)),
+    ])?
+}
+
+/// Stores one accepted operation in a single transaction, on top of exactly the revision it was
+/// decided against.
+pub fn Db.commit(mut db: Db, c: domain.Commit, wall_ns: i64) needs { std.sys.Fs } fails { StoreError } {
+    let rev = c.state.rev
+    // CURRENT_TIMESTAMP reads this clock.
+    db.sql.set_clock_wall_ns(wall_ns)
+    let _ = run(mut db.sql, "BEGIN IMMEDIATE", [])?
+    let _ = run(mut db.sql, "UPDATE snapshot SET rev = ?, state = ? WHERE id = 1 AND rev = ?", [int(rev), text(std.json.encode(c.state)), int(rev - 1)])?
+    if db.sql.changes() != 1 { fail StoreError.Conflict { expected: rev - 1 } }
+    for id in c.displaced { let _ = run(mut db.sql, "DELETE FROM receipt WHERE op_id = ?", [text(id)])? }
+    insert_receipt(mut db.sql, c.receipt)?
+    let _ = run(mut db.sql, "INSERT INTO op_log(rev, op_id, session, payload) VALUES(?, ?, ?, ?)", [
+        int(rev), text(c.receipt.op_id), text(c.session), text(c.receipt.payload),
+    ])?
+    if rev > LOG_KEEP { let _ = run(mut db.sql, "DELETE FROM op_log WHERE rev <= ?", [int(rev - LOG_KEEP)])? }
+    let _ = run(mut db.sql, "COMMIT", [])?
+}
+
+/// Records what is known about the remote copy.
+pub fn Db.mark_remote(mut db: Db, mark: RemoteMark) needs { std.sys.Fs } fails { StoreError } {
+    let _ = run(mut db.sql, "UPDATE meta SET remote = ? WHERE id = 1", [text(std.json.encode(mark))])?
+    if db.sql.changes() != 1 { fail StoreError.Corrupt { reason: "the presentation is missing" } }
+}
+
+/// Whether the file holds revisions the remote store lacks and may get.
+pub fn Db.is_behind(mut db: Db) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let rows = run(mut db.sql, "SELECT snapshot.rev, meta.remote FROM snapshot JOIN meta ON meta.id = snapshot.id", [])?
+    if rows.len() == 0 { return false }
+    let mark: RemoteMark = decode(read_text(rows[0], 1)?)?
+    mark.is_behind(read_int(rows[0], 0)?)
+}

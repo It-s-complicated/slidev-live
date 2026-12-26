@@ -1,0 +1,109 @@
+namespace domain
+
+/// One session's exclusive claim on a target, valid until `expires_ns` on the server's clock.
+@derive(Eq, Show)
+pub struct Lease {
+    pub target: Target,
+    pub session: str,
+    pub owner: str,
+    pub token: str,
+    pub expires_ns: u64,
+}
+
+/// Live leases. They exist only in memory: hibernation, eviction and restarts drop them, and a
+/// token from before then is refused as lost.
+@derive(Eq, Show)
+pub struct Leases { pub held: Vec<Lease> }
+
+pub fn Leases.new() -> Leases { Leases { held: [] } }
+
+/// The live lease on `target` at `now_ns`. A lease ends at its expiry instant.
+pub fn Leases.holder(ls: Leases, target: Target, now_ns: u64) -> Option<Lease> {
+    for l in ls.held { if l.target == target && l.expires_ns > now_ns { return .Some(l.clone()) } }
+    .None
+}
+
+/// Drops expired leases and says whether there were any.
+pub fn Leases.expire(mut ls: Leases, now_ns: u64) -> bool {
+    let n = ls.held.len()
+    ls.held.retain { l => l.expires_ns > now_ns }
+    ls.held.len() < n
+}
+
+/// Claims `target`, which nobody may hold: not even the same session. Sessions are visible to
+/// everybody, so a second claim under the same one proves nothing, and granting it would silently
+/// break the first tab's token. The holder renews with its token; whoever lost theirs waits for
+/// the lease to expire.
+pub fn Leases.acquire(mut ls: Leases, move lease: Lease, now_ns: u64) fails { Reject } {
+    if ls.holder(lease.target, now_ns) is .Some(current) {
+        fail Reject.LeaseHeld { target: lease.target.key(), owner: current.owner.clone() }
+    }
+    ls.drop_target(lease.target)
+    ls.held.push(lease)
+}
+
+/// Extends a lease the caller still holds.
+pub fn Leases.renew(mut ls: Leases, target: Target, session: str, token: str, now_ns: u64, expires_ns: u64) fails { Reject } {
+    ls.check(target, session, token, now_ns)?
+    for i in 0..ls.held.len() { if ls.held[i].target == target { ls.held[i].expires_ns = expires_ns } }
+}
+
+/// Gives up a lease the caller still holds.
+pub fn Leases.release(mut ls: Leases, target: Target, session: str, token: str, now_ns: u64) fails { Reject } {
+    ls.check(target, session, token, now_ns)?
+    ls.drop_target(target)
+}
+
+/// Fails unless `session` holds `target` with `token` right now.
+pub fn Leases.check(ls: Leases, target: Target, session: str, token: str, now_ns: u64) fails { Reject } {
+    if ls.holder(target, now_ns) is .Some(l) && l.session == session && l.token == token { return }
+    fail Reject.LeaseLost { target: target.key() }
+}
+
+/// Fails when a session other than `session` holds `target`. Destroying what one is editing
+/// oneself is allowed.
+pub fn Leases.check_free(ls: Leases, target: Target, session: str, now_ns: u64) fails { Reject } {
+    if ls.holder(target, now_ns) is .Some(l) && l.session != session {
+        fail Reject.LeaseHeld { target: target.key(), owner: l.owner.clone() }
+    }
+}
+
+pub fn Leases.drop_target(mut ls: Leases, target: Target) { ls.held.retain { l => l.target != target } }
+
+/// Drops leases on targets `d` no longer has.
+pub fn Leases.prune(mut ls: Leases, d: Document) { ls.held.retain { l => d.version_of(l.target) is .Some(_) } }
+
+/// Who is looking at the presentation. Never stored.
+@derive(std.Json, Eq, Show)
+pub struct Presence {
+    pub session: str,
+    pub name: str,
+    pub slide: Option<str>,
+    pub seen_ns: u64,
+}
+
+pub const MAX_PRESENCE: u64 = 256
+
+/// Drops sessions silent for `ttl_ns` and says whether there were any.
+pub fn expire_presence(mut list: Vec<Presence>, now_ns: u64, ttl_ns: u64) -> bool {
+    let n = list.len()
+    list.retain { x => x.seen_ns + ttl_ns > now_ns }
+    list.len() < n
+}
+
+/// Records a heartbeat, dropping sessions silent for `ttl_ns`. Says whether anybody else would
+/// see a difference, so heartbeats alone are not broadcast.
+pub fn update_presence(mut list: Vec<Presence>, move p: Presence, ttl_ns: u64) -> bool fails { Reject } {
+    let now = p.seen_ns
+    let changed = expire_presence(mut list, now, ttl_ns)
+    for i in 0..list.len() {
+        if list[i].session == p.session {
+            if list[i].name != p.name || list[i].slide != p.slide { changed = true }
+            list[i] = p
+            return changed
+        }
+    }
+    if list.len() >= MAX_PRESENCE { fail Reject.Limit { what: "presence", max: MAX_PRESENCE } }
+    list.push(p)
+    true
+}

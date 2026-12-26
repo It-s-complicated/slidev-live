@@ -1,0 +1,122 @@
+namespace domain
+
+/// How long a lease lasts without a renewal.
+pub const LEASE_NS: u64 = 15_000_000_000
+
+/// How long a session stays visible without a heartbeat.
+pub const PRESENCE_NS: u64 = 30_000_000_000
+
+/// The authority for one live presentation: its durable state plus the volatile leases and
+/// presence that exist only while it is in memory.
+///
+/// Accepting an operation takes two steps so storage can sit between them: [[Kernel.decide]]
+/// computes a [[Commit]] and changes nothing, and [[Kernel.install]] makes it current once it is
+/// durable. If storage fails in between, the kernel is still exactly what the disk says.
+@derive(Eq, Show)
+pub struct Kernel {
+    /// [[Origin.generation]] of the presentation.
+    pub history: str,
+    pub state: State,
+    pub ledger: Ledger,
+    pub leases: Leases,
+    pub presence: Vec<Presence>,
+    pub limits: LedgerLimits,
+}
+
+/// An accepted operation that still has to be stored.
+@derive(Eq, Show)
+pub struct Commit {
+    pub state: State,
+    pub receipt: Receipt,
+    /// Who sent it, for the operation log.
+    pub session: str,
+    /// Operation IDs the ledger forgets to make room.
+    pub displaced: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub enum Decision {
+    /// Accepted before. This is what the first attempt returned.
+    Replay { outcome: Outcome },
+    /// New and valid. Store it, then install it.
+    Store { commit: Commit },
+}
+
+/// A lease as its new holder sees it, with the content it may now edit.
+@derive(std.Json, Eq, Show)
+pub struct Grant {
+    pub target: Target,
+    pub token: str,
+    pub version: u64,
+    pub expires_ns: u64,
+}
+
+/// A kernel from the durable state of `history`. Leases and presence always start empty.
+pub fn Kernel.load(history: str, move state: State, move ledger: Ledger) -> Kernel {
+    Kernel { history: history.clone(), state, ledger, leases: Leases.new(), presence: [], limits: .{} }
+}
+
+/// Decides `r` at `now_ns` without changing anything.
+///
+/// The ledger is consulted first, so a retry of an accepted operation gets its outcome back even
+/// though its lease has expired and its guard no longer holds.
+pub fn Kernel.decide(k: Kernel, r: Request, token: Option<str>, now_ns: u64) -> Decision fails { Reject } {
+    check_id(r.op_id, "op_id")?
+    check_id(r.session, "session")?
+    let payload = r.payload()
+    if payload.len() > MAX_REQUEST { fail Reject.Limit { what: "request", max: MAX_REQUEST } }
+    if k.ledger.find(r)? is .Some(outcome) { return .Replay(outcome) }
+    let (state, outcome) = k.state.apply(k.history, k.leases, now_ns, r, token)?
+    let receipt = Receipt { op_id: r.op_id.clone(), payload: move payload, outcome: move outcome }
+    if receipt.bytes() > k.limits.bytes { fail Reject.Limit { what: "receipt", max: k.limits.bytes } }
+    let displaced = k.ledger.displaced(receipt, k.limits)
+    .Store(Commit { state: move state, receipt: move receipt, session: r.session.clone(), displaced: move displaced })
+}
+
+/// Makes a stored commit current.
+pub fn Kernel.install(mut k: Kernel, move c: Commit) {
+    let Commit { state, receipt, displaced, .. } = move c
+    k.state = move state
+    k.ledger.record(move receipt, displaced)
+    k.leases.prune(k.state.document)
+}
+
+/// Leases `target` to `session` until [[LEASE_NS]] after `now_ns`. `token` must be fresh.
+pub fn Kernel.acquire(mut k: Kernel, target: Target, session: str, owner: str, token: str, now_ns: u64) -> Grant fails { Reject } {
+    check_id(session, "session")?
+    check_line(owner, "owner", MAX_TITLE)?
+    let .Some(version) = k.state.document.version_of(target) else {
+        fail Reject.Missing { kind: "target", id: target.key() }
+    }
+    let expires_ns = now_ns + LEASE_NS
+    let lease = Lease { target: target.clone(), session: session.clone(), owner: owner.clone(), token: token.clone(), expires_ns }
+    k.leases.acquire(move lease, now_ns)?
+    Grant { target: target.clone(), token: token.clone(), version, expires_ns }
+}
+
+/// Extends a lease and returns its new expiry.
+pub fn Kernel.renew(mut k: Kernel, target: Target, session: str, token: str, now_ns: u64) -> u64 fails { Reject } {
+    let expires_ns = now_ns + LEASE_NS
+    k.leases.renew(target, session, token, now_ns, expires_ns)?
+    expires_ns
+}
+
+pub fn Kernel.release(mut k: Kernel, target: Target, session: str, token: str, now_ns: u64) fails { Reject } {
+    k.leases.release(target, session, token, now_ns)?
+}
+
+/// Records a heartbeat and says whether others would notice.
+pub fn Kernel.touch(mut k: Kernel, session: str, name: str, slide: Option<str>, now_ns: u64) -> bool fails { Reject } {
+    check_id(session, "session")?
+    check_line(name, "name", MAX_TITLE)?
+    if slide is .Some(s) && !is_item_id(s) { fail invalid("slide", "expected a slide ID") }
+    update_presence(mut k.presence, Presence { session: session.clone(), name: name.clone(), slide: slide.clone(), seen_ns: now_ns }, PRESENCE_NS)?
+}
+
+/// Forgets sessions that stopped sending heartbeats and says whether there were any.
+pub fn Kernel.expire_presence(mut k: Kernel, now_ns: u64) -> bool { expire_presence(mut k.presence, now_ns, PRESENCE_NS) }
+
+/// The durable part, ready to be copied somewhere else.
+pub fn Kernel.snapshot(k: Kernel, presentation: PresentationId, origin: Origin) -> Snapshot {
+    Snapshot { format: SNAPSHOT_FORMAT, presentation: presentation.text().to_owned(), origin: origin.clone(), state: k.state.clone(), ledger: k.ledger.clone() }
+}

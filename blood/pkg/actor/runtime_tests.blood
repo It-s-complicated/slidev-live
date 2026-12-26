@@ -1,0 +1,1672 @@
+/// The whole runtime, one scenario at a time: on real SQLite files in a simulated file system, or
+/// with stores that fail exactly where the scenario wants them to.
+namespace actor.runtime_tests
+
+priv const S: u64 = 1_000_000_000
+
+priv fn config() -> actor.Config { actor.Config { workspace_dir: "/work" } }
+
+priv fn pid(name: str) -> domain.PresentationId fails { std.NotFound } {
+    match domain.PresentationId.parse(name) { .Some(id) => id.clone(), .None => fail std.NotFound {} }
+}
+
+priv fn deck() -> domain.PresentationId fails { std.NotFound } { pid("deck")? }
+
+priv fn retitle(op_id: str, rev: u64, title: str) -> domain.Request {
+    let edit: domain.Edit = .SetDeck { title: title.clone(), theme: .Default, default_layout: .Default }
+    domain.Request { op_id: op_id.clone(), session: "ada", op: .Edit { guard: .Revision(rev), edit } }
+}
+
+priv fn pass(seconds: u64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(seconds.to_i64()))
+}
+
+/// Runs whatever background work is due.
+priv fn work(rt: actor.Runtime) needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, actor.Events } {
+    let _ = rt.materialize_once()
+    let _ = rt.replicate_once()
+}
+
+priv fn slides() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("/work/deck/slides.md")? }
+
+/// Random bytes that never repeat, and are the same on every run.
+pub layer Draws: std.sys.Random {
+    let drawn: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed = drawn.with_mutex { mut d => d += 1; d }
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+/// A fresh machine: empty volume, empty bucket, clock at zero.
+pub bundle Machine = {
+    std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Memory, storage.RemoteStore.Memory, actor.Events.Record,
+}
+
+// Acknowledgement and the two lanes ------------------------------------------------------------
+
+test "an edit is acknowledged from the local disk, then written, then replicated" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Sqlite("/data"), storage.RemoteStore.Memory, actor.Events.Record } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        work(rt)
+        let _ = actor.EventLog.take("deck")
+        assert rt.submit("deck", retitle("op1", 1, "Second"), .None)?.rev == 2
+        let status = rt.view("deck")?.status
+        assert status.accepted_rev == 2 && status.materialized_rev == 1 && status.remote_synced_rev == 1 && !status.ready
+        // Both lanes gather edits first.
+        work(rt)
+        assert !slides()?.contains("Second")
+        pass(3)
+        work(rt)
+        assert slides()?.contains("Second")
+        let done = rt.view("deck")?.status
+        assert done.materialized_rev == 2 && done.remote_synced_rev == 2 && done.remote_error is .None && done.ready
+        assert actor.EventLog.take("deck") == [
+            .Committed { rev: 2, session: "ada", op_id: "op1", document_changed: true },
+            .Materialized { rev: 2, impact: .HotReload },
+            .Replicated(2),
+        ]
+    }
+}
+
+test "a burst of edits is written and uploaded once" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        work(rt)
+        let before = storage.RemoteControl.counts().put_snapshot
+        for i in 1..11u64 { let _ = rt.submit("deck", retitle("op${i}", i, "t${i}"), .None)? }
+        pass(3)
+        assert rt.materialize_once() == 1 && rt.materialize_once() == 0
+        assert rt.replicate_once() == 1 && rt.replicate_once() == 0
+        assert storage.RemoteControl.counts().put_snapshot == before + 1
+        assert slides()?.contains("t10")
+    }
+}
+
+test "unchanged source is not rewritten, and a theme change asks for a restart until hibernation" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        work(rt)
+        let _ = actor.EventLog.take("deck")
+        let draft = domain.Draft { id: "p", author: "assistant", note: "", base_rev: 1, guard: .Version(1), edit: .UpdateEntry { id: "intro", body: .Markdown("# Better") } }
+        let _ = rt.submit("deck", domain.Request { op_id: "op1", session: "ai", op: .Propose { generation: 1, draft } }, .None)?
+        pass(3)
+        work(rt)
+        assert actor.EventLog.take("deck")[1] == .Materialized { rev: 2, impact: .Unchanged }
+        let edit: domain.Edit = .SetDeck { title: "First", theme: .Seriph, default_layout: .Default }
+        let _ = rt.submit("deck", domain.Request { op_id: "op2", session: "ada", op: .Edit { guard: .Revision(2), edit } }, .None)?
+        pass(3)
+        work(rt)
+        assert actor.EventLog.take("deck")[1] == .Materialized { rev: 3, impact: .Restart }
+        let before = rt.view("deck")?
+        assert before.status.restart_rev == 3
+        pass(130)
+        assert rt.reap_once() == 1
+        let after = rt.view("deck")?
+        // Nothing of the earlier activation is left, and the epoch says so.
+        assert after.status.restart_rev == 0 && after.status.materialized_rev == 0 && !after.status.ready
+        assert after.epoch > before.epoch && after.generation == before.generation
+    }
+}
+
+// Creating -------------------------------------------------------------------------------------
+
+test "creating is idempotent for one request and refused for any other" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        let first = rt.view("deck")?.generation
+        let _ = rt.submit("deck", retitle("op1", 1, "Second"), .None)?
+        // The retry is recognised after edits, and after hibernation.
+        rt.create("deck", "First", "new")?
+        work(rt)
+        pass(130)
+        work(rt)
+        assert rt.reap_once() == 1
+        rt.create("deck", "First", "new")?
+        let v = rt.view("deck")?
+        assert v.generation == first && v.state.rev == 2 && v.state.document.deck.title == "Second"
+        assert (try rt.create("deck", "First", "other")) is .Err(.AlreadyExists)
+        assert (try rt.create("deck", "Second", "new")) is .Err(.Rejected(.OpIdReused { .. }))
+        assert (try rt.create("deck2", "First", "")) is .Err(.Rejected(_))
+        assert rt.live() == 1
+    }
+}
+
+test "a retry from a volume that was lost finds its presentation in the remote store" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        work(rt)
+        let generation = rt.view("deck")?.generation
+        pass(130)
+        assert rt.reap_once() == 1
+        storage.LocalControl.wipe()
+        assert (try rt.create("deck", "First", "other")) is .Err(.AlreadyExists)
+        rt.create("deck", "First", "new")?
+        assert rt.view("deck")?.generation == generation
+    }
+}
+
+test "a creation whose fate is unknown is found out without a request" {
+    for stored in [false, true] {
+        provide { Machine } {
+            let rt = actor.Runtime.new(config())
+            defer actor.Runtime.shutdown(move rt)
+            storage.LocalControl.fail_next(if stored { .Stored } else { .Lost })
+            storage.LocalControl.blind_after_fault()
+            assert (try rt.create("deck", "First", "new")) is .Err(.Unavailable { .. })
+            // The obligation outlives the request, but not the answer.
+            let _ = rt.reap_once()
+            assert rt.live() == 1 && rt.resident() == 0
+            storage.LocalControl.set_readable(true)
+            let _ = rt.reap_once()
+            assert rt.live() == (if stored { 1 } else { 0 }) && rt.resident() == rt.live()
+            if stored {
+                assert actor.EventLog.take("deck") == [.Recovered(1)]
+                pass(3)
+                work(rt)
+                assert storage.RemoteStore.get_latest(deck()?)? is .Some(_) && slides()?.contains("First")
+            }
+            rt.create("deck", "First", "new")?
+            assert rt.view("deck")?.state.rev == 1
+        }
+    }
+}
+
+test "a seed that reports a failure and landed is a success at once" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        storage.LocalControl.fail_next(.Lost)
+        assert (try rt.create("deck", "First", "new")) is .Err(.Unavailable { .. })
+        assert rt.live() == 0 && rt.resident() == 0
+        storage.LocalControl.fail_next(.Stored)
+        rt.create("deck", "First", "new")?
+        assert actor.EventLog.take("deck") == [.Committed { rev: 1, session: "", op_id: "new", document_changed: true }]
+    }
+}
+
+// Cold starts ----------------------------------------------------------------------------------
+
+test "a fresh volume starts from the remote copy, receipts included" {
+    provide { std.sys.Clock.Test, Draws, storage.RemoteStore.Memory, actor.Events.Ignore } {
+        provide { std.sys.MemFs, storage.LocalStore.Sqlite("/data") } {
+            let rt = actor.Runtime.new(config())
+            defer actor.Runtime.shutdown(move rt)
+            rt.create("deck", "First", "new")?
+            let _ = rt.submit("deck", retitle("op1", 1, "Second"), .None)?
+        }
+        provide { std.sys.MemFs, storage.LocalStore.Sqlite("/data") } {
+            let rt = actor.Runtime.new(config())
+            defer actor.Runtime.shutdown(move rt)
+            assert rt.view("deck")?.state.document.deck.title == "Second"
+            assert rt.submit("deck", retitle("op1", 1, "Second"), .None)?.rev == 2
+            assert rt.submit("deck", retitle("op2", 2, "Third"), .None)?.rev == 3
+            pass(3)
+            work(rt)
+            assert rt.view("deck")?.status.remote_synced_rev == 3 && slides()?.contains("Third")
+        }
+    }
+}
+
+test "a damaged remote snapshot is refused and never becomes a presentation" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        work(rt)
+        pass(130)
+        assert rt.reap_once() == 1
+        storage.LocalControl.wipe()
+        let .Some(latest) = storage.RemoteStore.get_latest(deck()?)? else { fail std.NotFound {} }
+        let key = storage.snapshot_key(deck()?, latest.at)
+        let .Some(good) = storage.RemoteControl.object(key) else { fail std.NotFound {} }
+        let bad = good.clone()
+        bad[bad.len() / 2] ^= 1
+        storage.RemoteControl.plant(key, bad)
+        assert (try rt.view("deck")) is .Err(.Damaged { .. }) && rt.resident() == 0
+        storage.RemoteControl.erase(key)
+        assert (try rt.view("deck")) is .Err(.Damaged { .. })
+        storage.RemoteControl.plant(key, good)
+        // Neither is a pointer nobody can read an outage.
+        let there = storage.latest_key(deck()?)
+        let .Some(pointer) = storage.RemoteControl.object(there) else { fail std.NotFound {} }
+        storage.RemoteControl.plant(there, "junk")
+        assert (try rt.view("deck")) is .Err(.Damaged { .. })
+        storage.RemoteControl.plant(there, pointer)
+        assert rt.view("deck")?.state.rev == 1
+    }
+}
+
+test "during an outage an unknown presentation is unavailable, not missing" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        assert (try rt.view("deck")) is .Err(.NotFound)
+        storage.RemoteControl.set_outage(true)
+        assert (try rt.view("deck")) is .Err(.Unavailable { .. })
+        for bad in ["../deck", "Deck", "a/b", "", "constructor"] { assert (try rt.view(bad)) is .Err(.InvalidId) }
+        // Asking for things that do not exist leaves nothing behind.
+        assert rt.live() == 0 && rt.resident() == 0
+    }
+}
+
+// Remote faults --------------------------------------------------------------------------------
+
+/// What the remote store points at, as a revision.
+priv fn remote_rev() -> u64 needs { storage.RemoteControl } fails { std.NotFound } {
+    let .Some(bytes) = storage.RemoteControl.object(storage.latest_key(deck()?)) else { return 0 }
+    match (storage.parse_latest(bytes)) { .Some(at) => at.rev, .None => fail std.NotFound {} }
+}
+
+/// The local mark as (confirmed, intent), read from storage and not from memory.
+priv fn marks() -> (u64, u64) needs { storage.LocalStore } fails { storage.StoreError, std.NotFound } {
+    let .Some(l) = storage.LocalStore.open(deck()?)? else { fail std.NotFound {} }
+    let intent: u64 = if l.remote.intent is .Some(p) { p.rev } else { 0 }
+    (l.remote.confirmed_rev(), intent)
+}
+
+/// The pointer the current state would be uploaded as.
+priv fn here() -> domain.Pointer needs { storage.LocalStore } fails { storage.StoreError, std.NotFound } {
+    let .Some(l) = storage.LocalStore.open(deck()?)? else { fail std.NotFound {} }
+    domain.Kernel.load(l.origin.generation, l.state.clone(), l.ledger.clone()).snapshot(deck()?, l.origin).seal().at
+}
+
+/// One fault in the upload of revision 2, and everything it must leave behind.
+@derive(Copy)
+priv struct Fault {
+    priv op: storage.RemoteOp,
+    priv how: storage.RemoteFault,
+    /// Calls the attempt makes: get_latest, put_snapshot, put_latest.
+    priv calls: (u64, u64, u64),
+    priv has_snapshot: bool,
+    priv points_at: u64,
+    priv intent: u64,
+    /// Late writes that still take effect once revision 3 is up. The pointer never does.
+    priv lands_late: u64 = 0,
+}
+
+priv fn faults() -> Vec<Fault> {
+    [
+        Fault { op: .GetLatest, how: .Lost, calls: (1, 0, 0), has_snapshot: false, points_at: 1, intent: 1 },
+        Fault { op: .PutSnapshot, how: .Lost, calls: (1, 1, 0), has_snapshot: false, points_at: 1, intent: 1 },
+        Fault { op: .PutSnapshot, how: .Stored, calls: (1, 1, 0), has_snapshot: true, points_at: 1, intent: 1 },
+        Fault { op: .PutSnapshot, how: .Delayed, calls: (1, 1, 0), has_snapshot: false, points_at: 1, intent: 1, lands_late: 1 },
+        Fault { op: .PutLatest, how: .Lost, calls: (1, 1, 1), has_snapshot: true, points_at: 1, intent: 2 },
+        Fault { op: .PutLatest, how: .Stored, calls: (1, 1, 1), has_snapshot: true, points_at: 2, intent: 2 },
+        Fault { op: .PutLatest, how: .Delayed, calls: (1, 1, 1), has_snapshot: true, points_at: 1, intent: 2 },
+    ]
+}
+
+/// Uploads revision 2 with `f`, checks what is left, and stops the process there if `crash`.
+/// Returns whether the runtime goes on.
+priv fn interrupted_upload(f: Fault) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, storage.LocalStore, storage.RemoteStore, storage.RemoteControl, actor.Events, std.test.Asserts } fails { actor.Error, storage.StoreError, std.NotFound } {
+    let rt = actor.Runtime.new(config())
+    defer actor.Runtime.abandon(move rt)
+    rt.create("deck", "First", "new")?
+    work(rt)
+    assert remote_rev()? == 1 && marks()? == (1, 1)
+    let _ = rt.submit("deck", retitle("op1", 1, "Second"), .None)?
+    pass(3)
+    let before = storage.RemoteControl.counts()
+    storage.RemoteControl.fault(f.op, 1, f.how)
+    assert rt.replicate_once() == 1
+    let after = storage.RemoteControl.counts()
+    assert after.failures == before.failures + 1 && after.refused == before.refused
+    assert (after.get_latest - before.get_latest, after.put_snapshot - before.put_snapshot, after.put_latest - before.put_latest) == f.calls
+    assert storage.RemoteControl.object(storage.snapshot_key(deck()?, here()?)) is .Some(_) == f.has_snapshot
+    assert remote_rev()? == f.points_at && marks()? == (1, f.intent)
+    let status = rt.view("deck")?.status
+    assert status.remote_synced_rev == 1 && status.remote_error is .Some(_) && status.diverged is .None
+}
+
+/// After any fault: the next edit gets through, the late request does no harm, and a new machine
+/// starts from the newest revision.
+priv fn finishes(f: Fault, edit: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, storage.LocalStore, storage.LocalControl, storage.RemoteStore, storage.RemoteControl, actor.Events, std.test.Asserts } fails { actor.Error, storage.StoreError, std.NotFound } {
+    let rt = actor.Runtime.new(config())
+    defer actor.Runtime.abandon(move rt)
+    let newest: u64 = if edit { rt.submit("deck", retitle("op2", 2, "Third"), .None)?.rev } else { rt.view("deck")?.state.rev }
+    pass(61)
+    work(rt)
+    let status = rt.view("deck")?.status
+    assert status.remote_synced_rev == newest && status.diverged is .None && status.remote_error is .None
+    assert remote_rev()? == newest && marks()? == (newest, newest)
+    let refused = storage.RemoteControl.counts().refused
+    let landed = storage.RemoteControl.deliver()
+    if f.how is .Delayed {
+        // Without a new edit, the retry has put the same snapshot there itself.
+        let expected = if edit { f.lands_late } else { 0 }
+        assert landed == expected && storage.RemoteControl.counts().refused == refused + 1 - expected
+    }
+    assert remote_rev()? == newest
+    storage.LocalControl.wipe()
+    let second = actor.Runtime.new(config())
+    defer actor.Runtime.abandon(move second)
+    pass(130)
+    let _ = rt.reap_once()
+    assert second.view("deck")?.state.rev == newest
+}
+
+test "every remote call can fail in every way, and the upload is finished by the next process" {
+    for f in faults() {
+        for edit in [false, true] {
+            provide { Machine } {
+                interrupted_upload(f)?
+                finishes(f, edit)?
+            }
+        }
+    }
+}
+
+test "a fault hits the chosen call of the chosen operation and no other" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        storage.RemoteControl.fault(.PutLatest, 3, .Lost)
+        for i in 1..4u64 {
+            pass(61)
+            work(rt)
+            assert rt.view("deck")?.status.remote_synced_rev == (if i == 3 { 2 } else { i })
+            let _ = rt.submit("deck", retitle("op${i}", i, "t${i}"), .None)?
+        }
+        assert storage.RemoteControl.counts().failures == 1
+    }
+}
+
+test "an unanswered snapshot upload is verified before the pointer may name it" {
+    for damaged in [false, true] {
+        provide { Machine } {
+            let rt = actor.Runtime.new(config())
+            defer actor.Runtime.shutdown(move rt)
+            rt.create("deck", "First", "new")?
+            storage.RemoteControl.fault(.PutSnapshot, 1, .Stored)
+            work(rt)
+            let key = storage.snapshot_key(deck()?, here()?)
+            let .Some(good) = storage.RemoteControl.object(key) else { fail std.NotFound {} }
+            if damaged { storage.RemoteControl.plant(key, std.bytes.of_str("half")) }
+            pass(61)
+            let before = storage.RemoteControl.counts()
+            work(rt)
+            let after = storage.RemoteControl.counts()
+            // The second attempt found the object there and read it back.
+            assert after.refused == before.refused + 1 && after.get_snapshot == before.get_snapshot + 1
+            assert after.put_latest == before.put_latest + (if damaged { 0 } else { 1 })
+            assert remote_rev()? == (if damaged { 0 } else { 1 })
+            assert rt.view("deck")?.status.remote_error is .Some(_) == damaged
+            if damaged { storage.RemoteControl.plant(key, good) }
+            pass(61)
+            work(rt)
+            assert remote_rev()? == 1 && rt.view("deck")?.status.remote_error is .None
+        }
+    }
+}
+
+test "a pointer that is right already counts only once its snapshot is proved" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        storage.RemoteControl.fault(.PutLatest, 1, .Stored)
+        work(rt)
+        assert remote_rev()? == 1 && marks()? == (0, 1)
+        storage.RemoteControl.plant(storage.snapshot_key(deck()?, here()?), std.bytes.of_str("half"))
+        pass(61)
+        work(rt)
+        assert marks()? == (0, 1) && rt.view("deck")?.status.remote_synced_rev == 0
+        // Once the damaged object is gone, the upload replaces it.
+        storage.RemoteControl.erase(storage.snapshot_key(deck()?, here()?))
+        pass(61)
+        work(rt)
+        assert marks()? == (1, 1) && rt.view("deck")?.status.remote_synced_rev == 1
+    }
+}
+
+test "an unanswered pointer is settled before a newer one is noted" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        work(rt)
+        let _ = rt.submit("deck", retitle("op1", 1, "Second"), .None)?
+        pass(3)
+        storage.RemoteControl.fault(.PutLatest, 1, .Delayed)
+        work(rt)
+        let _ = rt.submit("deck", retitle("op2", 2, "Third"), .None)?
+        // The pointer to revision 2 goes first, and the answer to that one is lost as well.
+        storage.RemoteControl.fault(.PutLatest, 1, .Stored)
+        pass(61)
+        work(rt)
+        assert remote_rev()? == 2 && marks()? == (1, 2)
+        // The first request arrives now. Its condition was revision 1.
+        assert storage.RemoteControl.deliver() == 0 && remote_rev()? == 2
+        pass(61)
+        work(rt)
+        assert remote_rev()? == 3 && marks()? == (3, 3) && rt.view("deck")?.status.diverged is .None
+    }
+}
+
+/// What happens to the snapshot of revision 2 before anybody confirms it.
+@derive(Eq, Copy, Show)
+priv enum Damage { Missing, Truncated, OtherRevision, None }
+
+/// Revision 1 is confirmed, the pointer to revision 2 lands without an answer, its snapshot is
+/// damaged, and the pointer to revision 3 gets no answer either.
+priv fn overtake_unconfirmed(rt: actor.Runtime, damage: Damage, first: storage.RemoteFault) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, storage.LocalStore, storage.RemoteStore, storage.RemoteControl, actor.Events, std.test.Asserts } fails { actor.Error, storage.StoreError, std.NotFound } {
+    rt.create("deck", "First", "new")?
+    work(rt)
+    let .Some(old) = storage.RemoteControl.object(storage.snapshot_key(deck()?, here()?)) else { fail std.NotFound {} }
+    let _ = rt.submit("deck", retitle("op1", 1, "Second"), .None)?
+    storage.RemoteControl.fault(.PutLatest, 1, first)
+    pass(3)
+    work(rt)
+    assert marks()? == (1, 2)
+    let key = storage.snapshot_key(deck()?, here()?)
+    match damage {
+        .Missing => storage.RemoteControl.erase(key),
+        .Truncated => storage.RemoteControl.plant(key, std.bytes.of_str("half")),
+        .OtherRevision => storage.RemoteControl.plant(key, old),
+        .None => (),
+    }
+    let _ = rt.submit("deck", retitle("op2", 2, "Third"), .None)?
+    // Revision 2 is published first if it still has to be, and that is not what fails here.
+    storage.RemoteControl.fault(.PutLatest, if first is .Stored || damage != .None { 1 } else { 2 }, .Lost)
+    pass(61)
+    work(rt)
+}
+
+test "an earlier upload in place is not confirmed before its snapshot is verified" {
+    for damage in [Damage.Missing, .Truncated, .OtherRevision, .None] {
+        provide { Machine } {
+            let rt = actor.Runtime.new(config())
+            defer actor.Runtime.shutdown(move rt)
+            overtake_unconfirmed(rt, damage, .Stored)?
+            // The pointer names revision 2. Only if that is whole would a new volume get it.
+            let confirmed: u64 = if damage is .None { 2 } else { 0 }
+            assert remote_rev()? == 2 && marks()? == (confirmed, 3)
+            let status = rt.view("deck")?.status
+            assert status.remote_synced_rev == confirmed && status.accepted_rev == 3 && status.diverged is .None && status.remote_error is .Some(_)
+            // It is still known as this volume's own, and the next attempt gets past it.
+            pass(61)
+            work(rt)
+            let after = rt.view("deck")?.status
+            assert remote_rev()? == 3 && marks()? == (3, 3) && after.remote_synced_rev == 3 && after.diverged is .None
+        }
+    }
+}
+
+test "a damaged earlier upload whose pointer lands late is no other history" {
+    for damage in [Damage.Missing, .Truncated] {
+        provide { Machine } {
+            let rt = actor.Runtime.new(config())
+            defer actor.Runtime.shutdown(move rt)
+            overtake_unconfirmed(rt, damage, .Delayed)?
+            // The pointer has not moved, so revision 1 is what a new volume would get.
+            assert remote_rev()? == 1 && marks()? == (1, 3)
+            assert storage.RemoteControl.deliver() == 1 && remote_rev()? == 2
+            // And again an upload that ends before its pointer is in place.
+            storage.RemoteControl.fault(.PutLatest, 1, .Lost)
+            pass(61)
+            work(rt)
+            assert rt.view("deck")?.status.diverged is .None && marks()? == (0, 3)
+            pass(61)
+            work(rt)
+            assert remote_rev()? == 3 && marks()? == (3, 3) && rt.view("deck")?.status.diverged is .None
+        }
+    }
+}
+
+/// A failed write of the mark: which of the two, how, and what it leaves behind.
+@derive(Copy)
+priv struct MarkFault { priv nth: u64, priv how: storage.WriteFault, priv pointers: u64, priv points_at: u64, priv marks: (u64, u64) }
+
+test "a mark that cannot be stored stops the upload, and the next one sorts it out" {
+    let cases = [
+        // Without the note, the pointer is not sent.
+        MarkFault { nth: 1, how: .Lost, pointers: 0, points_at: 1, marks: (1, 1) },
+        MarkFault { nth: 1, how: .Stored, pointers: 0, points_at: 1, marks: (1, 2) },
+        MarkFault { nth: 2, how: .Lost, pointers: 1, points_at: 2, marks: (1, 2) },
+        MarkFault { nth: 2, how: .Stored, pointers: 1, points_at: 2, marks: (2, 2) },
+    ]
+    for c in cases {
+        for readable in [false, true] {
+            provide { Machine } {
+                let rt = actor.Runtime.new(config())
+                defer actor.Runtime.shutdown(move rt)
+                rt.create("deck", "First", "new")?
+                work(rt)
+                let _ = rt.submit("deck", retitle("op1", 1, "Second"), .None)?
+                pass(3)
+                let before = storage.RemoteControl.counts().put_latest
+                storage.LocalControl.fail_nth(c.nth, c.how)
+                // If the file does not open again either, the presentation is dropped and picked up later.
+                storage.LocalControl.set_readable(readable)
+                assert rt.replicate_once() == 1
+                storage.LocalControl.set_readable(true)
+                assert storage.RemoteControl.counts().put_latest == before + c.pointers
+                assert remote_rev()? == c.points_at && marks()? == c.marks
+                assert rt.resident() == (if readable { 1 } else { 0 })
+                let _ = rt.reap_once()
+                pass(61)
+                work(rt)
+                assert remote_rev()? == 2 && marks()? == (2, 2)
+                let status = rt.view("deck")?.status
+                assert status.diverged is .None && status.remote_synced_rev == 2 && status.remote_error is .None
+                // An attempt that had moved the pointer is recognised, not repeated.
+                assert storage.RemoteControl.counts().put_latest == before + 1
+            }
+        }
+    }
+}
+
+// Divergence -----------------------------------------------------------------------------------
+
+/// Two machines create the same ID during an outage. The other one uploads first, and this one
+/// finds out. Both are at the same revision. Returns the other history's pointer.
+priv fn diverge(rt: actor.Runtime) -> domain.Pointer needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, storage.LocalStore, storage.RemoteStore, storage.RemoteControl, actor.Events, std.test.Asserts } fails { actor.Error, std.NotFound } {
+    storage.RemoteControl.set_outage(true)
+    rt.create("deck", "Ours", "here")?
+    storage.RemoteControl.set_outage(false)
+    upload_theirs("Theirs")?
+    pass(3)
+    work(rt)
+    let status = rt.view("deck")?.status
+    let .Some(seen) = status.diverged else { fail std.NotFound {} }
+    assert seen.rev == 1 && status.accepted_rev == 1 && status.remote_synced_rev == 0 && status.remote_error is .None
+    seen.clone()
+}
+
+/// Another machine with its own volume creates and uploads a deck.
+priv fn upload_theirs(title: str) needs { std.sys.Clock, std.sys.Random, storage.RemoteStore, storage.RemoteControl, actor.Events } fails { actor.Error, std.NotFound } {
+    upload_theirs_with(title, .None)?
+}
+
+/// The same, with the text of a proposal that waits there.
+priv fn upload_theirs_with(title: str, proposed: Option<str>) needs { std.sys.Clock, std.sys.Random, storage.RemoteStore, storage.RemoteControl, actor.Events } fails { actor.Error, std.NotFound } {
+    let key = storage.latest_key(deck()?)
+    let old = storage.RemoteControl.object(key)
+    // That machine looks before the pointer it is about to replace exists.
+    storage.RemoteControl.erase(key)
+    provide { storage.LocalStore.Memory } {
+        let other = actor.Runtime.new(config())
+        defer actor.Runtime.abandon(move other)
+        other.create("deck", title, "elsewhere-${title}")?
+        if proposed is .Some(text) { let _ = other.submit("deck", suggest("op1", text), .None)? }
+        let _ = other.replicate_once()
+    }
+    if storage.RemoteControl.object(key) is .None { if old is .Some(bytes) { storage.RemoteControl.plant(key, bytes) } }
+}
+
+/// The first proposal of a deck, to replace the text of its first slide.
+priv fn suggest(op_id: str, text: str) -> domain.Request {
+    let edit: domain.Edit = .UpdateEntry { id: "intro", body: .Markdown(text.clone()) }
+    domain.Request { op_id: op_id.clone(), session: "ai", op: .Propose { generation: 1, draft: domain.Draft { id: "p", author: "assistant", note: "", base_rev: 1, guard: .Version(1), edit } } }
+}
+
+/// What somebody who reads the waiting proposal now sends back to approve it.
+priv fn approve(rt: actor.Runtime, op_id: str) -> domain.Request needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, actor.Events } fails { actor.Error, std.NotFound } {
+    let v = rt.view("deck")?
+    let .Some(p) = v.state.proposal("p") else { fail std.NotFound {} }
+    domain.Request { op_id: op_id.clone(), session: "ada", op: .AcceptProposal(p.name_in(v.generation)) }
+}
+
+/// Sends the approval `late` of a proposal that is gone, while another one with the same ID and
+/// generation waits. It must do nothing, and a fresh approval must apply `text`.
+priv fn check_late_approval(rt: actor.Runtime, late: domain.Request, text: str) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, actor.Events, std.test.Asserts } fails { actor.Error, std.NotFound } {
+    let before = rt.view("deck")?.state
+    let fresh = approve(rt, "fresh")?
+    let (.AcceptProposal(seen), .AcceptProposal(there)) = (late.op.clone(), fresh.op.clone()) else { fail std.NotFound {} }
+    assert seen.id == there.id && seen.generation == there.generation
+    assert (try rt.submit("deck", late, .None)) == .Err(.Rejected(.ProposalReplaced { expected: seen.clone(), actual: there.clone() }))
+    let discard = domain.Request { op_id: "discard", session: "ada", op: .DiscardProposal(seen.clone()) }
+    assert (try rt.submit("deck", discard, .None)) is .Err(.Rejected(.ProposalReplaced { .. }))
+    assert rt.view("deck")?.state == before
+    assert rt.submit("deck", fresh, .None)?.document_changed
+    assert rt.view("deck")?.state.document.entries[0].body == .Markdown(text.clone())
+}
+
+test "an approval does not outlive the history it was given in" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        storage.RemoteControl.set_outage(true)
+        rt.create("deck", "Ours", "here")?
+        let _ = rt.submit("deck", suggest("op1", "# Ours"), .None)?
+        storage.RemoteControl.set_outage(false)
+        upload_theirs_with("Theirs", .Some("# Theirs"))?
+        pass(3)
+        work(rt)
+        let late = approve(rt, "late")?
+        let .Some(seen) = rt.view("deck")?.status.diverged else { fail std.NotFound {} }
+        assert rt.reconcile("deck", seen, .Remote)? == 2
+        check_late_approval(rt, late, "# Theirs")?
+    }
+}
+
+test "an approval does not outlive the volume it was given on" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        work(rt)
+        storage.RemoteControl.set_outage(true)
+        let _ = rt.submit("deck", suggest("op1", "# Reviewed"), .None)?
+        let late = approve(rt, "late")?
+        pass(3)
+        work(rt)
+        pass(130)
+        assert rt.reap_once() == 1
+        // The proposal was never uploaded. The next one gets the same ID, generation and revision.
+        storage.LocalControl.wipe()
+        storage.RemoteControl.set_outage(false)
+        assert rt.view("deck")?.state.rev == 1
+        assert (try rt.submit("deck", late, .None)) is .Err(.Rejected(.Missing { .. }))
+        let _ = rt.submit("deck", suggest("op2", "# Other"), .None)?
+        check_late_approval(rt, late, "# Other")?
+    }
+}
+
+/// A process that finds another history, goes on editing, hibernates and ends.
+priv fn diverge_and_stop() -> domain.Pointer needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, storage.LocalStore, storage.RemoteStore, storage.RemoteControl, actor.Events, actor.EventLog, std.test.Asserts } fails { actor.Error, std.NotFound } {
+    let rt = actor.Runtime.new(config())
+    defer actor.Runtime.shutdown(move rt)
+    let seen = diverge(rt)?
+    assert actor.EventLog.take("deck").contains(.Diverged(seen.clone()))
+    let calls = storage.RemoteControl.counts()
+    // Edits go on, on this volume only.
+    let _ = rt.submit("deck", retitle("op1", 1, "Newer"), .None)?
+    pass(61)
+    work(rt)
+    pass(130)
+    assert rt.reap_once() == 1 && rt.waiting() == 0 && storage.RemoteControl.counts() == calls
+    seen
+}
+
+test "another history under the same ID and revision stops uploads, across restarts, until somebody decides" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Sqlite("/data"), storage.RemoteStore.Memory, actor.Events.Record } {
+        let seen = diverge_and_stop()?
+        let calls = storage.RemoteControl.counts()
+        let second = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move second)
+        assert second.resume()? == [] && second.waiting() == 0
+        pass(61)
+        work(second)
+        let v = second.view("deck")?
+        assert v.status.diverged == .Some(seen.clone()) && v.state.rev == 2 && v.status.remote_synced_rev == 0
+        pass(61)
+        work(second)
+        assert (try second.create("deck", "Again", "again")) is .Err(.AlreadyExists)
+        // Not one more call, and theirs is untouched.
+        assert storage.RemoteControl.counts() == calls
+        assert storage.RemoteStore.get_latest(deck()?)? is .Some(l) && l.at == seen
+    }
+}
+
+test "a foreign pointer at the confirmed revision is noticed at the next upload" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "Ours", "here")?
+        work(rt)
+        assert rt.view("deck")?.status.remote_synced_rev == 1
+        upload_theirs("Theirs")?
+        let _ = rt.submit("deck", retitle("op1", 1, "Newer"), .None)?
+        pass(3)
+        let puts = storage.RemoteControl.counts().put_latest
+        work(rt)
+        let status = rt.view("deck")?.status
+        assert status.diverged is .Some(at) && at.rev == 1
+        // What a new machine would come back with is not ours any more.
+        assert status.remote_synced_rev == 0 && storage.RemoteControl.counts().put_latest == puts
+    }
+}
+
+test "deciding for this volume replaces the remote pointer, once" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        let seen = diverge(rt)?
+        let wrong = domain.Pointer { rev: 9, ..seen.clone() }
+        assert (try rt.reconcile("deck", wrong, .Local)) is .Err(.NotDiverged { at: .Some(_) })
+        assert rt.reconcile("deck", seen, .Local)? == 1
+        assert (try rt.reconcile("deck", seen, .Local)) is .Err(.NotDiverged { at: .None })
+        // A third history that got in between is not covered by the decision.
+        upload_theirs("Third")?
+        pass(3)
+        work(rt)
+        let .Some(third) = rt.view("deck")?.status.diverged else { fail std.NotFound {} }
+        assert third != seen
+        let _ = actor.EventLog.take("deck")
+        assert rt.reconcile("deck", third, .Local)? == 1
+        pass(3)
+        work(rt)
+        assert rt.view("deck")?.status.remote_synced_rev == 1 && marks()? == (1, 1)
+        assert storage.RemoteStore.get_latest(deck()?)? is .Some(l) && l.at == here()?
+        // Theirs is still there for whoever wants it.
+        assert storage.RemoteStore.get_snapshot(deck()?, third)? is .Some(_)
+        let events = actor.EventLog.take("deck")
+        assert events.contains(.Reconciled(1)) && events.contains(.Replicated(1))
+    }
+}
+
+test "deciding for the remote history keeps a copy of this volume's" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        let seen = diverge(rt)?
+        let _ = rt.submit("deck", retitle("op1", 1, "Newer"), .None)?
+        let grant = rt.acquire("deck", .Entry("intro"), "ada", "Ada")?
+        let ours = here()?
+        let before = rt.view("deck")?
+        // Without the copy, nothing changes.
+        storage.RemoteControl.fault(.PutSnapshot, 1, .Lost)
+        assert (try rt.reconcile("deck", seen, .Remote)) is .Err(.Unavailable { .. })
+        assert rt.view("deck")?.state == before.state
+        // A replacement that fails is all or nothing.
+        storage.LocalControl.fail_next(.Lost)
+        assert (try rt.reconcile("deck", seen, .Remote)) is .Err(.Unavailable { .. })
+        assert rt.view("deck")?.state == before.state && rt.resident() == 1
+        storage.LocalControl.fail_next(.Stored)
+        assert rt.reconcile("deck", seen, .Remote)? == 1
+        let after = rt.view("deck")?
+        assert after.state.document.deck.title == "Theirs" && after.generation == seen.generation && after.epoch > before.epoch
+        assert after.status.diverged is .None && after.status.remote_synced_rev == 1 && rt.resident() == 1
+        let .Some(copy) = storage.RemoteStore.get_snapshot(deck()?, ours)? else { fail std.NotFound {} }
+        assert (try domain.Snapshot.open(copy, deck()?, ours)) is .Ok(s) && s.state.document.deck.title == "Newer"
+        // Leases on the other history are gone, and the file follows.
+        assert (try rt.renew("deck", .Entry("intro"), "ada", grant.token)) is .Err(.Rejected(.LeaseLost { .. }))
+        work(rt)
+        assert slides()?.contains("Theirs")
+        assert rt.submit("deck", retitle("op2", 1, "Both"), .None)?.rev == 2
+        pass(3)
+        work(rt)
+        assert remote_rev()? == 2
+    }
+}
+
+/// Another machine takes up the deck where the remote store has it, and retitles and uploads it.
+priv fn branch_off(r: domain.Request) needs { std.sys.Clock, std.sys.Clock.TestControl, storage.RemoteStore, actor.Events, std.test.Asserts } fails { actor.Error } {
+    provide { storage.LocalStore.Memory } {
+        let other = actor.Runtime.new(config())
+        defer actor.Runtime.abandon(move other)
+        let _ = other.submit("deck", r, .None)?
+        pass(3)
+        assert other.replicate_once() == 1
+    }
+}
+
+test "a replacement that failed is not taken for done because both branches look the same" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        work(rt)
+        // From the same snapshot, two machines make the same edit in two requests.
+        let mine = retitle("op-mine", 1, "Second")
+        let theirs = retitle("op-theirs", 1, "Second")
+        branch_off(theirs)?
+        let _ = rt.submit("deck", mine, .None)?
+        pass(3)
+        work(rt)
+        let .Some(seen) = rt.view("deck")?.status.diverged else { fail std.NotFound {} }
+        let .Some(before) = storage.LocalStore.open(deck()?)? else { fail std.NotFound {} }
+        let .Some(bytes) = storage.RemoteStore.get_snapshot(deck()?, seen)? else { fail std.NotFound {} }
+        let remote = domain.Snapshot.open(bytes, deck()?, seen)?
+        assert remote.origin == before.origin && remote.state == before.state && remote.ledger != before.ledger && seen != here()?
+        storage.LocalControl.fail_next(.Lost)
+        assert (try rt.reconcile("deck", seen, .Remote)) is .Err(.Unavailable { .. })
+        // Nothing changed, on disk or in memory: it is still undecided, and this is still our request.
+        assert storage.LocalStore.open(deck()?)? == .Some(before.clone()) && before.remote.diverged == .Some(seen.clone())
+        let status = rt.view("deck")?.status
+        assert status.diverged == .Some(seen.clone()) && status.remote_synced_rev == 0
+        assert rt.submit("deck", mine, .None)?.rev == 2 && (try rt.submit("deck", theirs, .None)) is .Err(.Rejected { .. })
+        // One that landed and only seemed to fail is done, with their ledger.
+        storage.LocalControl.fail_next(.Stored)
+        assert rt.reconcile("deck", seen, .Remote)? == 2
+        assert storage.LocalStore.open(deck()?)? == .Some(storage.Loaded.of(remote, storage.RemoteMark.synced(seen)))
+        assert rt.view("deck")?.status.diverged is .None && rt.view("deck")?.status.remote_synced_rev == 2
+        assert rt.submit("deck", theirs, .None)?.rev == 2 && (try rt.submit("deck", mine, .None)) is .Err(.Rejected { .. })
+    }
+}
+
+test "a decision about a pointer that has moved on is refused, and names the new one" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        let seen = diverge(rt)?
+        upload_theirs("Third")?
+        let .Err(.NotDiverged { at: .Some(third) }) = (try rt.reconcile("deck", seen, .Remote)) else { fail std.NotFound {} }
+        assert third != seen && rt.view("deck")?.status.diverged == .Some(third.clone())
+        assert rt.reconcile("deck", third, .Remote)? == 1
+        assert rt.view("deck")?.state.document.deck.title == "Third"
+    }
+}
+
+test "a foreign pointer that is gone leaves uploads stopped until this volume's history is chosen" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        let seen = diverge(rt)?
+        let _ = rt.submit("deck", retitle("op1", 1, "Newer"), .None)?
+        storage.RemoteControl.erase(storage.latest_key(deck()?))
+        let before = rt.view("deck")?
+        for _ in 0..2 { assert (try rt.reconcile("deck", seen, .Remote)) == .Err(.NotDiverged { at: .None }) }
+        // Nobody chose anything, here or on the volume, and nothing is uploaded meanwhile.
+        assert rt.view("deck")? == before && before.status.diverged == .Some(seen.clone())
+        assert storage.LocalStore.open(deck()?)? is .Some(l) && l.remote.diverged == .Some(seen.clone())
+        let calls = storage.RemoteControl.counts()
+        pass(61)
+        work(rt)
+        assert storage.RemoteControl.counts() == calls && remote_rev()? == 0
+        assert rt.reconcile("deck", seen, .Local)? == 2
+        pass(3)
+        work(rt)
+        let after = rt.view("deck")?.status
+        assert remote_rev()? == 2 && after.remote_synced_rev == 2 && after.diverged is .None
+    }
+}
+
+test "deciding for this volume is refused as well if the pointer has moved on" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        let seen = diverge(rt)?
+        // Whether it moved cannot be known without an answer.
+        storage.RemoteControl.set_outage(true)
+        assert (try rt.reconcile("deck", seen, .Local)) is .Err(.Unavailable { .. })
+        storage.RemoteControl.set_outage(false)
+        assert rt.view("deck")?.status.diverged == .Some(seen.clone())
+        upload_theirs("Third")?
+        let .Err(.NotDiverged { at: .Some(third) }) = (try rt.reconcile("deck", seen, .Local)) else { fail std.NotFound {} }
+        assert third != seen && rt.view("deck")?.status.diverged == .Some(third.clone())
+        pass(61)
+        work(rt)
+        // Theirs is still what the remote store names.
+        assert storage.RemoteStore.get_latest(deck()?)? is .Some(l) && l.at == third
+        assert rt.reconcile("deck", third, .Local)? == 1
+        pass(3)
+        work(rt)
+        assert rt.view("deck")?.status.remote_synced_rev == 1
+        assert storage.RemoteStore.get_latest(deck()?)? is .Some(l) && l.at == here()?
+    }
+}
+
+// Outages and memory ---------------------------------------------------------------------------
+
+test "a long remote outage never blocks editing, and one upload catches up" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Sqlite("/data"), storage.RemoteStore.Memory, actor.Events.Ignore } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        work(rt)
+        storage.RemoteControl.set_outage(true)
+        let before = storage.RemoteControl.counts()
+        let attempts: u64 = 0
+        // Six hours of one edit a minute, with the loops looking every ten seconds.
+        for i in 0..360u64 {
+            let _ = rt.submit("deck", retitle("op${i}", i + 1, "t${i}"), .None)?
+            for _ in 0..6 { pass(10); let _ = rt.materialize_once(); attempts += rt.replicate_once() }
+        }
+        assert slides()?.contains("t359")
+        let status = rt.view("deck")?.status
+        assert status.accepted_rev == 361 && status.materialized_rev == 361 && status.remote_synced_rev == 1
+        assert status.remote_error is .Some(_)
+        // The back-off settles at one attempt a minute, whatever the edit rate.
+        assert attempts >= 300 && attempts <= 370
+        storage.RemoteControl.set_outage(false)
+        pass(61)
+        work(rt)
+        let after = rt.view("deck")?.status
+        assert after.remote_synced_rev == 361 && after.remote_error is .None
+        assert storage.RemoteControl.counts().put_snapshot == before.put_snapshot + 1
+    }
+}
+
+test "an idle presentation leaves memory in an outage, and its edits are uploaded without anybody asking" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Sqlite("/data"), storage.RemoteStore.Memory, actor.Events.Record } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        let grant = rt.acquire("deck", .Entry("intro"), "ada", "Ada")?
+        work(rt)
+        let _ = rt.submit("deck", retitle("op1", 1, "Second"), .None)?
+        storage.RemoteControl.set_outage(true)
+        pass(3)
+        work(rt)
+        assert rt.reap_once() == 0 && rt.resident() == 1
+        pass(130)
+        assert rt.reap_once() == 1 && rt.resident() == 0 && rt.live() == 0 && rt.waiting() == 1
+        // The file handle is closed: storage can be asked from outside.
+        assert storage.LocalStore.is_behind(deck()?)?
+        // Trying during the outage keeps nothing in memory.
+        for _ in 0..5 { pass(61); let _ = rt.replicate_once(); assert rt.resident() == 0 && rt.waiting() == 1 }
+        storage.RemoteControl.set_outage(false)
+        pass(61)
+        assert rt.replicate_once() == 1
+        assert rt.resident() == 0 && rt.waiting() == 0 && remote_rev()? == 2 && !storage.LocalStore.is_behind(deck()?)?
+        assert actor.EventLog.take("deck").contains(.Replicated(2))
+        // The next request finds everything but the lease.
+        let v = rt.view("deck")?
+        assert v.state.document.deck.title == "Second" && v.leases.len() == 0
+        assert (try rt.renew("deck", .Entry("intro"), "ada", grant.token)) is .Err(.Rejected(.LeaseLost { .. }))
+    }
+}
+
+test "memory stays bounded, whoever is watched stays, and whoever waited longest goes" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(actor.Config { max_resident: 3, ..config() })
+        defer actor.Runtime.shutdown(move rt)
+        for i in 0..3u64 { rt.create("deck-${i}", "Deck", "new")?; pass(1) }
+        rt.touch("deck-0", "ada", "Ada", .None)?
+        pass(1)
+        // Dirty and never materialized: it goes all the same.
+        rt.create("deck-3", "Deck", "new")?
+        assert rt.resident() == 3
+        assert actor.EventLog.take("deck-1") == [.Committed { rev: 1, session: "", op_id: "new", document_changed: true }]
+        let _ = rt.reap_once()
+        assert actor.EventLog.take("deck-1") == [.Hibernated]
+        rt.touch("deck-2", "ada", "Ada", .None)?
+        rt.touch("deck-3", "ada", "Ada", .None)?
+        assert (try rt.view("deck-1")) is .Err(.Overloaded)
+        assert (try rt.create("deck-4", "Deck", "new")) is .Err(.Overloaded)
+        assert rt.resident() == 3
+        // Unattended uploads still get their turn.
+        assert rt.waiting() == 1
+        pass(3)
+        assert rt.replicate_once() == 4 && rt.resident() == 3 && rt.waiting() == 0
+        assert storage.RemoteStore.get_latest(pid("deck-1")?)? is .Some(_)
+        pass(31)
+        assert rt.view("deck-1")?.state.rev == 1 && rt.resident() == 3
+    }
+}
+
+priv fn create_many(c: actor.Config, n: u64) needs { std.sys.Clock, std.sys.Random, storage.LocalStore, storage.RemoteStore, actor.Events, std.test.Asserts } fails { actor.Error } {
+    let rt = actor.Runtime.new(c.clone())
+    defer actor.Runtime.abandon(move rt)
+    for i in 0..n {
+        rt.create("deck-${i}", "Deck", "new")?
+        assert rt.resident() <= c.max_resident && rt.waiting() <= c.backlog
+    }
+}
+
+test "somebody who opens a presentation during its background upload needs a place like anybody else" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Draws, storage.LocalStore.Memory, storage.RemoteStore.Memory, actor.Events.Ignore } {
+        let rt = actor.Runtime.new(actor.Config { max_resident: 1, ..config() })
+        defer actor.Runtime.abandon(move rt)
+        for watched in [false, true] {
+            let (first, second) = if watched { ("deck-2", "deck-3") } else { ("deck-0", "deck-1") }
+            rt.create(first, "Deck", "new")?
+            rt.create(second, "Deck", "new")?
+            if watched { rt.touch(second, "ada", "Ada", .None)? }
+            // The first one made room for the second, and now it is woken for its upload.
+            let opened: Result<actor.View, actor.Error> = .Err(.NotFound)
+            scope {
+                let uploads = fork { rt.replicate_once() }
+                for _ in 0..1000 { if rt.resident() == 2 { break }; std.tasks.fiber_yield() }
+                opened = try rt.view(first)
+                let _ = std.tasks.Task.join_ok(move uploads)
+            }
+            // Either it takes the other one's place, or there is none.
+            assert opened is .Err(.Overloaded) == watched && opened is .Ok(_) != watched
+            assert rt.resident() == 1
+            pass(130)
+            work(rt)
+            let _ = rt.reap_once()
+            assert rt.resident() == 0
+        }
+    }
+}
+
+test "any number of presentations wait out an outage, across a restart, in bounded memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Sqlite("/data"), storage.RemoteStore.Memory, actor.Events.Ignore } {
+        let small = actor.Config { max_resident: 4, catch_up: 8, backlog: 5, ..config() }
+        let n: u64 = 90
+        storage.RemoteControl.set_outage(true)
+        create_many(small, n)?
+        let rt = actor.Runtime.new(small.clone())
+        defer actor.Runtime.shutdown(move rt)
+        assert rt.resume()? == []
+        assert rt.resident() == 0 && rt.waiting() == 5
+        // One tries for all while nothing answers.
+        for _ in 0..6 { pass(61); assert rt.replicate_once() == 1 && rt.resident() == 0 }
+        storage.RemoteControl.set_outage(false)
+        let passes: u64 = 0
+        let uploaded: u64 = 0
+        while uploaded < n && passes < 60 {
+            pass(61)
+            uploaded += rt.replicate_once()
+            assert rt.resident() == 0 && rt.waiting() <= 5
+            passes += 1
+        }
+        assert uploaded == n
+        for i in 0..n { assert storage.RemoteStore.get_latest(pid("deck-${i}")?)? is .Some(_) }
+        // And then it is quiet.
+        let calls = storage.RemoteControl.counts()
+        for _ in 0..4 { pass(61); assert rt.replicate_once() == 0 }
+        assert storage.RemoteControl.counts() == calls && rt.waiting() == 0
+    }
+}
+
+test "one presentation that cannot be uploaded does not hold up the others" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(actor.Config { max_resident: 1, ..config() })
+        defer actor.Runtime.shutdown(move rt)
+        storage.RemoteControl.set_outage(true)
+        for name in ["deck", "deck-1", "deck-2", "deck-3"] { rt.create(name, "Deck", "new")? }
+        storage.RemoteControl.set_outage(false)
+        storage.RemoteControl.plant(storage.snapshot_key(deck()?, here()?), std.bytes.of_str("half"))
+        storage.LocalStore.close(deck()?)
+        pass(3)
+        // Its turn comes first, and it goes to the end of the line.
+        assert rt.replicate_once() == 4 && rt.waiting() == 1
+        for i in 1..4u64 { assert storage.RemoteStore.get_latest(pid("deck-${i}")?)? is .Some(_) }
+        assert rt.replicate_once() == 0
+        storage.RemoteControl.erase(storage.snapshot_key(deck()?, here()?))
+        storage.LocalStore.close(deck()?)
+        pass(61)
+        assert rt.replicate_once() == 1 && remote_rev()? == 1 && rt.waiting() == 0
+    }
+}
+
+/// The object key of the snapshot that a presentation out of memory would upload next.
+priv fn next_key(name: str) -> str needs { storage.LocalStore } fails { storage.StoreError, std.NotFound } {
+    let id = pid(name)?
+    let .Some(l) = storage.LocalStore.open(id)? else { fail std.NotFound {} }
+    storage.LocalStore.close(id)
+    storage.snapshot_key(id, domain.Kernel.load(l.origin.generation, l.state.clone(), l.ledger.clone()).snapshot(id, l.origin).seal().at)
+}
+
+test "presentations that can never be uploaded do not keep the others out of a full backlog" {
+    let cases: Vec<(Vec<str>, Vec<str>)> = [
+        (["a"], ["b"]), (["b"], ["a"]), (["a-1", "a-2", "a-3"], ["b"]), (["a", "c", "e"], ["b", "d", "f"]), (["b-1", "b-2"], ["a"]),
+    ]
+    for (broken, healthy) in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Sqlite("/data"), storage.RemoteStore.Memory, actor.Events.Ignore } {
+            let rt = actor.Runtime.new(actor.Config { max_resident: 1, backlog: 1, catch_up: 2, ..config() })
+            defer actor.Runtime.shutdown(move rt)
+            // Each one makes the last one leave with its first upload still to do.
+            for name in broken { rt.create(name, "Deck", "new")? }
+            for name in healthy { rt.create(name, "Deck", "new")? }
+            rt.create("zz", "Deck", "new")?
+            assert rt.resident() == 1 && rt.waiting() == 1
+            for name in broken { storage.RemoteControl.plant(next_key(name)?, std.bytes.of_str("half")) }
+            for _ in 0..12 {
+                pass(61)
+                let _ = rt.replicate_once()
+                assert rt.waiting() <= 1 && rt.resident() == 1
+            }
+            for name in healthy { assert storage.RemoteStore.get_latest(pid(name)?)? is .Some(_) }
+            for name in broken { assert storage.RemoteStore.get_latest(pid(name)?)? is .None }
+            // They are not given up either.
+            for name in broken { storage.RemoteControl.erase(next_key(name)?) }
+            for _ in 0..12 { pass(61); let _ = rt.replicate_once() }
+            for name in broken { assert storage.RemoteStore.get_latest(pid(name)?)? is .Some(_) }
+            assert rt.waiting() == 0 && storage.LocalStore.list_behind("", 9)? == []
+        }
+    }
+}
+
+/// What can keep one presentation from ever being uploaded while the remote store works.
+@derive(Eq, Copy, Show)
+priv enum Harm { BadPointer, NoAnswer }
+
+priv fn harm(name: str, how: Harm, on: bool) needs { storage.RemoteControl } fails { std.NotFound } {
+    match how {
+        .BadPointer => if on { storage.RemoteControl.plant(storage.latest_key(pid(name)?), "junk") } else { storage.RemoteControl.erase(storage.latest_key(pid(name)?)) },
+        .NoAnswer => storage.RemoteControl.cut_off(pid(name)?, on),
+    }
+}
+
+test "a damaged pointer, or no answer about one presentation, does not keep the others out of a full backlog" {
+    for how in [Harm.BadPointer, .NoAnswer] {
+        for first in [true, false] {
+            let broken = if first { "a" } else { "b" }
+            let healthy = if first { "b" } else { "a" }
+            provide { std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Sqlite("/data"), storage.RemoteStore.Memory, actor.Events.Record } {
+                let rt = actor.Runtime.new(actor.Config { max_resident: 1, backlog: 1, ..config() })
+                defer actor.Runtime.shutdown(move rt)
+                // Each one makes the last one leave with its first upload still to do, and the one
+                // that cannot succeed is there first.
+                for name in [broken.clone(), healthy.clone(), "zz"] { rt.create(name, "Deck", "new")? }
+                assert rt.resident() == 1 && rt.waiting() == 1
+                harm(broken, how, true)?
+                for _ in 0..4 { pass(61); let _ = rt.replicate_once(); assert rt.waiting() <= 1 }
+                assert storage.RemoteStore.get_latest(pid(healthy)?)? is .Some(_) && !storage.LocalStore.is_behind(pid(healthy)?)?
+                // The broken one is reported, not overwritten, and not given up.
+                assert storage.LocalStore.list_behind("", 9)? == [pid(broken)?]
+                let events = actor.EventLog.take(broken)
+                assert events[events.len() - 2] is .ReplicateFailed(_)
+                if how is .BadPointer { assert storage.RemoteControl.object(storage.latest_key(pid(broken)?)) == .Some(std.bytes.of_str("junk")) }
+                harm(broken, how, false)?
+                for _ in 0..4 { pass(61); let _ = rt.replicate_once() }
+                assert storage.RemoteStore.get_latest(pid(broken)?)? is .Some(_) && rt.waiting() == 0
+            }
+        }
+    }
+}
+
+test "one in memory that never gets an answer does not put off those that wait" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(actor.Config { max_resident: 1, backlog: 1, ..config() })
+        defer actor.Runtime.shutdown(move rt)
+        for name in ["b", "c", "watched"] { rt.create(name, "Deck", "new")? }
+        storage.RemoteControl.cut_off(pid("watched")?, true)
+        for _ in 0..8 {
+            rt.touch("watched", "ada", "Ada", .None)?
+            pass(61)
+            let _ = rt.replicate_once()
+        }
+        assert rt.view("watched")?.status.remote_error is .Some(_)
+        for name in ["b", "c"] { assert storage.RemoteStore.get_latest(pid(name)?)? is .Some(_) }
+    }
+}
+
+test "a full backlog makes room by failures, and is read on from where it was full" {
+    let c = actor.Config { backlog: 2, ..config() }
+    let b = actor.Backlog.new()
+    assert b.add(actor.Waiting { id: pid("a")?, failures: 3, due_ns: 3 * S }, c) && b.add(actor.Waiting { id: pid("b")?, failures: 1, due_ns: S }, c)
+    assert b.page(0, c) is .None
+    // Whoever is there already keeps its place, failures and all.
+    assert b.add(actor.Waiting { id: pid("a")? }, c) && b.len() == 2 && b.page(0, c) is .None
+    assert !b.add(actor.Waiting { id: pid("c")?, failures: 3 }, c)
+    assert b.add(actor.Waiting { id: pid("d")? }, c) && b.add(actor.Waiting { id: pid("e")? }, c) && b.len() == 2
+    assert !b.add(actor.Waiting { id: pid("f")? }, c)
+    // Those that were left out are looked for as soon as nobody waits who has not failed.
+    assert b.page(9 * S, c) is .None
+    assert b.take(9 * S) is .Some(w) && w.id == pid("d")? && b.take(9 * S) is .Some(x) && x.id == pid("e")?
+    assert b.page(9 * S, c) == .Some("")
+    b.read_to(.Some("c"))
+    assert b.add(actor.Waiting { id: pid("d")?, failures: 1, due_ns: S }, c) && b.page(9 * S, c) == .Some("c")
+}
+
+/// A process that uploads one of its three presentations.
+priv fn leave_three() needs { std.sys.Clock, std.sys.Random, storage.LocalStore, storage.RemoteStore, actor.Events } fails { actor.Error } {
+    let rt = actor.Runtime.new(config())
+    defer actor.Runtime.abandon(move rt)
+    rt.create("deck", "Deck", "new")?
+    let _ = rt.replicate_once()
+    rt.create("behind", "Deck", "new")?
+    rt.create("broken", "Deck", "new")?
+}
+
+test "startup reports what it cannot read and schedules the rest" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Sqlite("/data"), storage.RemoteStore.Memory, actor.Events.Ignore } {
+        leave_three()?
+        std.sys.Fs.write(storage.db_path("/data", pid("broken")?), std.bytes.of_str("not a database, but long enough to look like something else"))?
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        assert rt.resume()? == [pid("broken")?]
+        assert rt.waiting() == 1 && rt.resident() == 0
+        assert rt.replicate_once() == 1 && rt.waiting() == 0
+        assert storage.RemoteStore.get_latest(pid("behind")?)? is .Some(_)
+    }
+}
+
+test "only an idle presentation whose work is done, has failed, or cannot succeed leaves by itself" {
+    let c = config()
+    let loaded = storage.Loaded.of(domain.Kernel.load("g", domain.State.create(domain.starter_document("Deck"))?, domain.Ledger.new()).snapshot(deck()?, .{ generation: "g", op_id: "new", title: "Deck" }), .{})
+    let later = c.idle_ns
+    let fresh = actor.Slot.new()
+    fresh.start(loaded, 1, 0)
+    // Two kinds of unfinished work, and a remote store that is known to be away.
+    for (file_done, file_failed, uploaded, upload_failed, down, may) in [
+        (true, false, true, false, false, true), (false, false, true, false, false, false), (false, true, true, false, false, true),
+        (true, false, false, false, false, false), (true, false, false, true, false, true), (true, false, false, false, true, true),
+        (false, false, false, false, true, false),
+    ] {
+        let s = fresh.clone()
+        for x in mut s.cells {
+            if file_done { x.file.done_rev = 1 }
+            if file_failed { x.file.fail("full", 0, c) }
+            if uploaded { x.mark = storage.RemoteMark.synced(domain.Pointer { generation: "g", rev: 1, checksum: "1" }) }
+            if upload_failed { x.remote.fail("away", 0, c) }
+        }
+        assert s.can_hibernate(later, down, c) == may && !s.can_hibernate(later - 1, down, c)
+        for x in mut s.cells { x.background = true }
+        // One that was woken for its upload does not wait, and leaves the file to whoever needs it.
+        assert s.can_hibernate(0, down, c) == (uploaded || upload_failed || down)
+        s.remote_running = true
+        assert !s.can_hibernate(later, true, c) && s.evict(later) is .Stays
+    }
+}
+
+// Local faults ---------------------------------------------------------------------------------
+
+test "a failed local write is refused, or accepted if it landed after all" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        let grant = rt.acquire("deck", .Entry("intro"), "ada", "Ada")?
+        storage.LocalControl.fail_next(.Lost)
+        assert (try rt.submit("deck", retitle("op1", 1, "Second"), .None)) is .Err(.Unavailable { .. })
+        assert rt.view("deck")?.state.rev == 1
+        assert rt.submit("deck", retitle("op1", 1, "Second"), .None)?.rev == 2
+        storage.LocalControl.fail_next(.Stored)
+        assert rt.submit("deck", retitle("op2", 2, "Third"), .None)?.rev == 3
+        assert rt.submit("deck", retitle("op2", 2, "Third"), .None)?.rev == 3
+        assert storage.LocalControl.commits() == 1
+        // A disk error costs nobody their lease.
+        let _ = rt.renew("deck", .Entry("intro"), "ada", grant.token)?
+    }
+}
+
+test "a presentation cut off by a disk error is picked up without a request, and says so" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        work(rt)
+        let before = rt.view("deck")?
+        let _ = actor.EventLog.take("deck")
+        storage.LocalControl.fail_next(.Stored)
+        storage.LocalControl.set_readable(false)
+        assert (try rt.submit("deck", retitle("op1", 1, "Second"), .None)) is .Err(.Unavailable { .. })
+        let _ = rt.reap_once()
+        assert rt.live() == 1 && rt.resident() == 0 && actor.EventLog.take("deck") == []
+        storage.LocalControl.set_readable(true)
+        let _ = rt.reap_once()
+        // The edit is in, nobody was told, and now everybody can look.
+        let notices = actor.EventLog.notices("deck")
+        assert notices.len() == 1 && notices[0].event == .Recovered(2) && notices[0].epoch > before.epoch && notices[0].seq == 1
+        pass(3)
+        work(rt)
+        assert remote_rev()? == 2 && slides()?.contains("Second")
+        assert rt.submit("deck", retitle("op1", 1, "Second"), .None)?.rev == 2
+    }
+}
+
+// slides.md ------------------------------------------------------------------------------------
+
+test "a full workspace disk is reported and retried without stopping edits" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, Draws, storage.LocalStore.Memory, storage.RemoteStore.Memory, actor.Events.Ignore } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        work(rt)
+        let _ = rt.submit("deck", retitle("op1", 1, "Second"), .None)?
+        let status = rt.view("deck")?.status
+        assert status.accepted_rev == 2 && status.materialized_rev == 0 && status.materialization_error is .Some(_)
+        assert rt.ensure_materialized("deck")? is .Pending { .. }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        pass(10)
+        work(rt)
+        let after = rt.view("deck")?.status
+        assert after.materialized_rev == 2 && after.materialization_error is .None && after.restart_rev == 2 && after.ready
+    }
+}
+
+test "a preview is told to start only from a file that was just compared" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        assert (try rt.ensure_materialized("deck")) is .Err(.NotFound)
+        rt.create("deck", "First", "new")?
+        let v = rt.view("deck")?
+        // Nothing has run in the background yet.
+        assert rt.ensure_materialized("deck")? == .Ready { generation: v.generation, epoch: v.epoch, rev: 1, restart_rev: 1 }
+        let good = slides()?
+        assert good.contains("First")
+        // Whatever happens to the file behind our back, the check sees it.
+        let changed = std.bytes.of_str(good)
+        changed[changed.len() - 2] = 0xff
+        for damage in [std.bytes.of_str("# old\n"), changed, std.bytes.of_str("${good}\n")] {
+            std.sys.Fs.write("/work/deck/slides.md", damage)?
+            assert rt.ensure_materialized("deck")? is .Ready { rev: 1, .. }
+            assert slides()? == good
+        }
+        std.sys.Fs.remove("/work/deck/slides.md")?
+        assert rt.ensure_materialized("deck")? is .Ready { .. } && slides()? == good
+        // An edit waits for its delay in the background, but not here.
+        let _ = rt.submit("deck", retitle("op1", 1, "Second"), .None)?
+        assert !rt.view("deck")?.status.ready
+        assert rt.ensure_materialized("deck")? is .Ready { rev: 2, .. } && slides()?.contains("Second")
+        assert rt.view("deck")?.status.ready
+    }
+}
+
+test "a file that is not text is replaced, and a preview of it has to restart" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First \u{fffd}", "new")?
+        work(rt)
+        let good = slides()?
+        // Read leniently, this file would look exactly like the right one.
+        let bytes = std.bytes.of_str(good)
+        let at = good.find("\u{fffd}")?
+        let broken = bytes[0..at].to_vec()
+        broken.push(0xff)
+        for b in bytes[at + 3..] { broken.push(b) }
+        assert std.text.from_utf8_lossy(broken) == good
+        std.sys.Fs.write("/work/deck/slides.md", broken)?
+        pass(130)
+        work(rt)
+        assert rt.reap_once() == 1
+        let _ = actor.EventLog.take("deck")
+        let _ = rt.view("deck")?
+        work(rt)
+        assert actor.EventLog.take("deck") == [.Materialized { rev: 1, impact: .Restart }]
+        assert slides()? == good && rt.view("deck")?.status.restart_rev == 1
+    }
+}
+
+test "a write that fails for a revision that was there already is not forgotten" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, Draws, storage.LocalStore.Memory, storage.RemoteStore.Memory, actor.Events.Ignore } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        assert rt.ensure_materialized("deck")? is .Ready { rev: 1, .. } && rt.view("deck")?.status.ready
+        std.sys.Fs.write("/work/deck/slides.md", std.bytes.of_str("# old"))?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        assert rt.ensure_materialized("deck")? is .Pending { .. }
+        let status = rt.view("deck")?.status
+        assert !status.ready && status.materialized_rev == 0 && status.materialization_error is .Some(_)
+        // Nobody has to ask again for the file to be repaired.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        pass(10)
+        work(rt)
+        assert rt.view("deck")?.status.ready && slides()?.contains("First")
+    }
+}
+
+/// A process that accepts an edit and stops before `slides.md` shows it.
+priv fn stop_before_writing() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, storage.LocalStore, storage.RemoteStore, actor.Events } fails { actor.Error } {
+    let rt = actor.Runtime.new(config())
+    defer actor.Runtime.abandon(move rt)
+    rt.create("deck", "First", "new")?
+    work(rt)
+    let _ = rt.submit("deck", retitle("op1", 1, "Second"), .None)?
+}
+
+test "after a restart a stale file is found out before a preview starts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Sqlite("/data"), storage.RemoteStore.Memory, actor.Events.Ignore } {
+        stop_before_writing()?
+        assert slides()?.contains("First")
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        assert !rt.view("deck")?.status.ready
+        assert rt.ensure_materialized("deck")? is .Ready { rev: 2, .. } && slides()?.contains("Second")
+    }
+}
+
+// Events ---------------------------------------------------------------------------------------
+
+test "events are numbered without gaps, and a view says which it includes" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        let grant = rt.acquire("deck", .Entry("intro"), "ada", "Ada")?
+        pass(5)
+        assert rt.renew("deck", .Entry("intro"), "ada", grant.token)? == domain.LEASE_NS
+        rt.touch("deck", "ada", "Ada", .None)?
+        rt.touch("deck", "ada", "Ada", .None)?
+        let v = rt.view("deck")?
+        let seen = actor.EventLog.notices("deck")
+        for i in 0..seen.len() { assert seen[i].seq == i + 1 && seen[i].epoch == v.epoch && seen[i].presentation == "deck" }
+        assert v.seq == seen.len()
+        let events: Vec<actor.Event> = []
+        for n in seen { events.push(n.event.clone()) }
+        assert events == [
+            .Committed { rev: 1, session: "", op_id: "new", document_changed: true },
+            .LeasesChanged,
+            .LeaseRenewed { target: "entry:intro", session: "ada", expires_in_ns: domain.LEASE_NS },
+            .PresenceChanged,
+        ]
+    }
+}
+
+test "leases and presence that run out are announced without a request" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        let _ = rt.acquire("deck", .Entry("intro"), "ada", "Ada")?
+        rt.touch("deck", "ada", "Ada", .Some("intro"))?
+        let _ = actor.EventLog.take("deck")
+        pass(16)
+        let _ = rt.reap_once()
+        assert actor.EventLog.take("deck") == [.LeasesChanged]
+        pass(15)
+        let _ = rt.reap_once()
+        assert actor.EventLog.take("deck") == [.PresenceChanged]
+        let _ = rt.reap_once()
+        assert actor.EventLog.take("deck") == [] && rt.view("deck")?.presence == []
+    }
+}
+
+test "a session can only extend a lease with its token" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        let grant = rt.acquire("deck", .Entry("intro"), "ada", "Ada")?
+        assert (try rt.acquire("deck", .Entry("intro"), "ada", "Ada")) is .Err(.Rejected(.LeaseHeld { .. }))
+        assert (try rt.renew("deck", .Entry("intro"), "ada", "guess")) is .Err(.Rejected(.LeaseLost { .. }))
+        let _ = rt.renew("deck", .Entry("intro"), "ada", grant.token)?
+        pass(15)
+        assert rt.acquire("deck", .Entry("intro"), "ada", "Ada")?.token != grant.token
+    }
+}
+
+priv fn drain(s: actor.Subscription) -> (Vec<u64>, actor.Silence) {
+    let out: Vec<u64> = []
+    while true {
+        match (s.next(0)) { .Ok(n) => out.push(n.seq), .Err(why) => return (move out, why) }
+    }
+    (move out, .Quiet)
+}
+
+test "a subscriber that does not keep up is cut off, and nobody else notices" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Memory, storage.RemoteStore.Memory, actor.Events.Hub(4) } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        rt.create("deck", "First", "new")?
+        rt.create("other", "Other", "new")?
+        let slow = actor.Subscriptions.subscribe(deck()?)
+        defer actor.Subscription.close(move slow)
+        let quick = actor.Subscriptions.subscribe(deck()?)
+        defer actor.Subscription.close(move quick)
+        let elsewhere = actor.Subscriptions.subscribe(pid("other")?)
+        defer actor.Subscription.close(move elsewhere)
+        let heard: Vec<u64> = []
+        for i in 1..9u64 {
+            let _ = rt.submit("deck", retitle("op${i}", i, "t${i}"), .None)?
+            for seq in drain(quick).0 { heard.push(seq) }
+        }
+        assert heard == [2, 3, 4, 5, 6, 7, 8, 9] && drain(quick).1 is .Quiet
+        // What fitted is still delivered, and the end is unmistakable.
+        assert drain(slow) == ([2, 3, 4, 5], .Disconnected)
+        assert drain(elsewhere) == ([], .Quiet)
+        // Subscribe, then look, then go on from there.
+        let again = actor.Subscriptions.subscribe(deck()?)
+        defer actor.Subscription.close(move again)
+        let v = rt.view("deck")?
+        assert v.seq == 9 && v.state.rev == 9
+        rt.touch("deck", "ada", "Ada", .None)?
+        assert drain(again) == ([10], .Quiet)
+    }
+}
+
+/// Three subscriptions of one deck: one that is closed, one that keeps up and one that does not.
+priv fn check_following(rt: actor.Runtime, id: domain.PresentationId) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events, actor.Subscriptions, std.test.Asserts } fails { actor.Error } {
+    let first = actor.Subscriptions.subscribe(id)
+    defer actor.Subscription.close(move first)
+    let second = actor.Subscriptions.subscribe(id)
+    let third = actor.Subscriptions.subscribe(id)
+    defer actor.Subscription.close(move third)
+    let before = actor.Subscriptions.following()
+    // Closing one takes away exactly that one.
+    actor.Subscription.close(move second)
+    assert before == actor.Following { presentations: 1, subscriptions: 3 }
+    assert actor.Subscriptions.following() == actor.Following { presentations: 1, subscriptions: 2 }
+    rt.create("deck", "First", "new")?
+    assert drain(first) == ([1], .Quiet)
+    for i in 1..3u64 { let _ = rt.submit("deck", retitle("op${i}", i, "t${i}"), .None)?; let _ = drain(first) }
+    // The third one is full and was cut off.
+    assert actor.Subscriptions.following() == actor.Following { presentations: 1, subscriptions: 1 }
+    assert drain(third) == ([1, 2], .Disconnected)
+    let _ = rt.submit("deck", retitle("op3", 3, "t3"), .None)?
+    assert drain(first) == ([4], .Quiet)
+}
+
+test "a closed subscription is forgotten at once, whether or not anything happened" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Memory, storage.RemoteStore.Memory, actor.Events.Hub(2) } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.shutdown(move rt)
+        // Nothing ever happens to presentations that do not exist.
+        for i in 0..50u64 { actor.Subscription.close(actor.Subscriptions.subscribe(pid("none-${i}")?)) }
+        for _ in 0..50 { actor.Subscription.close(actor.Subscriptions.subscribe(deck()?)) }
+        assert actor.Subscriptions.following() == actor.Following { presentations: 0, subscriptions: 0 }
+        check_following(rt, deck()?)?
+        assert actor.Subscriptions.following() == actor.Following { presentations: 0, subscriptions: 0 }
+    }
+}
+
+priv fn notice(seq: u64) -> actor.Notice { actor.Notice { presentation: "deck", epoch: 1, seq, event: .LeasesChanged } }
+
+test "a hub without capacity still has a limit" {
+    provide { actor.Events.Hub(0) } {
+        let s = actor.Subscriptions.subscribe(deck()?)
+        defer actor.Subscription.close(move s)
+        actor.Events.publish(notice(1))
+        assert drain(s) == ([1], .Quiet)
+        for seq in 2..100u64 { actor.Events.publish(notice(seq)) }
+        assert drain(s) == ([2], .Disconnected)
+        assert actor.Subscriptions.following().subscriptions == 0
+    }
+}
+
+test "a subscription that outlives its hub ends after what it was sent" {
+    let s = provide { actor.Events.Hub(4) } {
+        let s = actor.Subscriptions.subscribe(deck()?)
+        actor.Events.publish(notice(1))
+        move s
+    }
+    assert drain(s) == ([1], .Disconnected)
+    actor.Subscription.close(move s)
+}
+
+/// Lets something take as long as the test wants.
+priv shareable service Gate { fn arrived() -> u64; fn open(); fn shut(); }
+
+priv layer Stuck: actor.Events, Gate {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    let closed: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(true)
+    fn publish(_n: actor.Notice) {
+        calls.with_mutex { mut c => c += 1 }
+        while (closed.with_mutex { mut s => s }) { std.tasks.fiber_yield() }
+    }
+    fn arrived() -> u64 { calls.with_mutex { mut c => c } }
+    fn open() { closed.with_mutex { mut s => s = false } }
+    fn shut() { closed.with_mutex { mut s => s = true } }
+}
+
+test "a file that an edit overtook while it was written is not ready" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Draws, storage.LocalStore.Memory, storage.RemoteStore.Memory, Stuck } {
+        let rt = actor.Runtime.new(actor.Config { max_resident: 1, ..config() })
+        defer actor.Runtime.abandon(move rt)
+        Gate.open()
+        rt.create("deck", "First", "new")?
+        // The deck makes room, and nobody has been told yet.
+        rt.create("other", "Other", "new")?
+        let before = Gate.arrived()
+        Gate.shut()
+        let answer: Result<actor.Readiness, actor.Error> = .Err(.NotFound)
+        let accepted: u64 = 0
+        scope {
+            let supervisor = fork { try rt.ensure_materialized("deck") }
+            // It has its copy of revision 1, and tells the news before it writes that.
+            while Gate.arrived() == before { std.tasks.fiber_yield() }
+            if (try rt.submit("deck", retitle("op1", 1, "Second"), .None)) is .Ok(outcome) { accepted = outcome.rev }
+            Gate.open()
+            answer = std.tasks.Task.join_ok(move supervisor)
+        }
+        assert accepted == 2 && slides()?.contains("First")
+        assert answer is .Ok(.Pending { .. })
+        let status = rt.view("deck")?.status
+        assert !status.ready && status.materialized_rev == 1
+        assert rt.ensure_materialized("deck")? is .Ready { rev: 2, .. }
+        assert rt.view("deck")?.status.ready && slides()?.contains("Second")
+    }
+}
+
+/// A remote store that has nothing, and that takes its time to say so about one presentation.
+priv layer Slow: storage.RemoteStore, Gate {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    let closed: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(true)
+    fn put_snapshot(_id: domain.PresentationId, _at: domain.Pointer, _bytes: [u8]) fails { storage.RemoteError } {}
+    fn get_snapshot(_id: domain.PresentationId, _at: domain.Pointer) -> Option<Vec<u8>> fails { storage.RemoteError } { .None }
+    fn put_latest(_id: domain.PresentationId, _to: domain.Pointer, _expected_etag: Option<str>) -> str fails { storage.RemoteError } { "1" }
+    fn get_latest(id: domain.PresentationId) -> Option<storage.Latest> fails { storage.RemoteError } {
+        if id.text() == "slow" {
+            calls.with_mutex { mut c => c += 1 }
+            while (closed.with_mutex { mut s => s }) { std.tasks.fiber_yield() }
+        }
+        .None
+    }
+    fn arrived() -> u64 { calls.with_mutex { mut c => c } }
+    fn open() { closed.with_mutex { mut s => s = false } }
+    fn shut() { closed.with_mutex { mut s => s = true } }
+}
+
+test "a slow cold start holds up no background work for the others" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Draws, storage.LocalStore.Memory, Slow, actor.Events.Record } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.abandon(move rt)
+        rt.create("deck", "First", "new")?
+        let done: (u64, u64, u64) = (0, 0, 0)
+        let still_waiting = false
+        let found = scope {
+            let opener = fork { try rt.view("slow") }
+            while Gate.arrived() == 0 { std.tasks.fiber_yield() }
+            // The slot of the slow one is locked. Any pass that waited for it would never return.
+            let written = rt.materialize_once()
+            let uploaded = rt.replicate_once()
+            pass(130)
+            done = (written, uploaded, rt.reap_once())
+            still_waiting = Gate.arrived() == 1 && rt.live() == 1
+            Gate.open()
+            std.tasks.Task.join_ok(move opener)
+        }
+        assert done == (1, 1, 1) && still_waiting && found is .Err(.NotFound)
+        assert slides()?.contains("First")
+        // What the passes had to tell was told.
+        let events = actor.EventLog.take("deck")
+        assert events[events.len() - 1] == .Hibernated && events.contains(.Replicated(1))
+    }
+}
+
+test "a subscriber that never returns holds up neither edits nor reads" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Clock.Test, Draws, storage.LocalStore.Memory, storage.RemoteStore.Memory, Stuck } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.abandon(move rt)
+        let accepted: u64 = 0
+        let seen: u64 = 0
+        let arrived: u64 = 0
+        let created = scope {
+            let creator = fork { try rt.create("deck", "First", "new") }
+            while Gate.arrived() == 0 { std.tasks.fiber_yield() }
+            // The first event is being delivered. With the slot's lock held, none of this would return.
+            for i in 1..400u64 { if (try rt.submit("deck", retitle("op${i}", i, "t${i}"), .None)) is .Ok(_) { accepted += 1 } }
+            if (try rt.view("deck")) is .Ok(v) { seen = v.state.rev }
+            arrived = Gate.arrived()
+            Gate.open()
+            std.tasks.Task.join_ok(move creator).is_ok()
+        }
+        assert created && accepted == 399 && seen == 400 && arrived == 1
+        // The waiting events were bounded: 256 of them gave way to one marker.
+        assert Gate.arrived() < 200
+    }
+}

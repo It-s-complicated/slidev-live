@@ -1,0 +1,404 @@
+namespace actor
+
+// Three background tasks serve every presentation. Each has a `*_once` pass that does whatever is
+// due and returns, and a `run_*` loop around it that sleeps until something is. A pass claims its
+// work under the slot's lock, does the slow part without it, and reports back under it again.
+
+/// How soon to look again at a presentation that was busy during a pass.
+priv const BUSY_RETRY_NS: u64 = 5_000_000
+
+/// The longest a loop sleeps without looking.
+priv const MAX_SLEEP_NS: u64 = 1_000_000_000
+
+priv const MIN_SLEEP_NS: u64 = 1_000_000
+
+/// Presentations whose files are looked at in one go when the volume is read.
+priv const PAGE: u64 = 64
+
+@derive(Eq, Copy)
+priv enum Work { File, Upload }
+
+/// Runs `f` on every slot, then delivers what it had to tell and gives the slot back. `f` must not
+/// wait for the lock of a slot, and neither does this: one presentation that is slowly brought back
+/// from the remote store must not hold up all the others.
+@inline
+priv fn for_each_slot(rt: Runtime, f: (Entry) -> () from { f }) needs { Events } {
+    let entries = all_entries(rt)
+    Vec.drain_with(move entries) { move e =>
+        f(e)
+        deliver_if_free(e)
+        put_back(rt, move e)
+    }
+}
+
+// slides.md ------------------------------------------------------------------------------------
+
+/// Writes `slides.md` for every presentation where that is due. Returns how many it tried.
+pub fn Runtime.materialize_once(rt: Runtime) -> u64 needs { std.sys.Fs, std.sys.Clock, Events } {
+    let done: u64 = 0
+    for_each_slot(rt) { e =>
+        // A slot in use, perhaps for a slow cold start, must not hold up the others.
+        let claimed = e.slot.try_with_mutex { mut s => s.begin_file(std.sys.Clock.now()) }
+        if claimed is .Some(.Some(job)) {
+            write_file(rt, e, job)
+            done += 1
+        }
+    }
+    done
+}
+
+/// Makes sure that `slides.md` exists and shows the accepted revision, waking the presentation if
+/// needed. It always looks at the bytes on disk: after a crash, a restored backup or somebody's
+/// `rm`, they say nothing about what this process believes. A preview must not start before this
+/// says [[Readiness.Ready]], which it does not while edits arrive faster than they are written.
+pub fn Runtime.ensure_materialized(rt: Runtime, id: str) -> Readiness needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+    let e = enter(rt, id)?
+    defer put_back(rt, move e)
+    let claimed = e.slot.with_mutex { mut s => try claim_in(rt, mut s, e.id) }
+    deliver(e)
+    let .Some(job) = claimed? else { return .Pending("the file is being written") }
+    write_file(rt, e, job)
+    let seen = e.slot.with_mutex { mut s => s.readiness(job) }
+    deliver(e)
+    seen
+}
+
+priv fn claim_in(rt: Runtime, mut s: Slot, id: domain.PresentationId) -> Option<FileJob> needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let _ = wake(rt, mut s, id)?
+    s.claim_file()
+}
+
+priv fn write_file(rt: Runtime, e: Entry, job: FileJob) needs { std.sys.Fs, std.sys.Clock } {
+    let source = domain.render(job.document)
+    let path = rt.config.slides_path(e.id)
+    // The file itself says what the preview is showing, whoever wrote it last.
+    let impact = compare_source(path, source)
+    let written: Result<(), std.sys.IoError> = if impact is .Unchanged { .Ok(()) } else { try replace_file(rt.config.workspace(e.id), path, source) }
+    let error: Option<str> = match written { .Ok(_) => .None, .Err(why) => .Some("$why") }
+    e.slot.with_mutex { mut s => { let _ = s.finish_file(job, impact, error, std.sys.Clock.now(), rt.config) } }
+}
+
+/// What replacing the file asks of the preview. Only exactly the same bytes are no change. A file
+/// that is missing, unreadable or not text tells nothing about what a preview is running, so it
+/// asks for a restart.
+priv fn compare_source(path: str, source: str) -> domain.PreviewImpact needs { std.sys.Fs } {
+    let .Ok(bytes) = (try std.sys.Fs.read(path)) else { return .Restart }
+    if bytes == std.bytes.of_str(source) { return .Unchanged }
+    let .Ok(before) = (try std.text.from_utf8_slice(bytes)) else { return .Restart }
+    domain.preview_impact(.Some(before.clone()), source)
+}
+
+/// Replaces the file in one step, so a watcher never sees half of it. It is not flushed: it can
+/// always be rendered again.
+priv fn replace_file(dir: str, path: str, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(path, source)?
+}
+
+// Replication ----------------------------------------------------------------------------------
+
+/// Uploads the newest snapshot of every presentation where that is due, then of some that were
+/// hibernated with edits to upload. Returns how many it tried.
+pub fn Runtime.replicate_once(rt: Runtime) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } { upload_due(rt) + catch_up(rt) }
+
+priv fn upload_due(rt: Runtime) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } {
+    let done: u64 = 0
+    for_each_slot(rt) { e =>
+        let claimed = e.slot.try_with_mutex { mut s => s.begin_upload(e.id, std.sys.Clock.now()) }
+        if claimed is .Some(.Some(job)) {
+            upload(rt, e, job, .Request)
+            done += 1
+        }
+    }
+    done
+}
+
+/// Takes one upload through its steps, of a presentation that is in memory for `purpose`. No lock is
+/// held while the remote store works.
+priv fn upload(rt: Runtime, e: Entry, job: UploadJob, purpose: Purpose) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } {
+    let t = Transfer.new(job.snapshot.at, job.mark)
+    let ending: Ending = .Failed("the upload did not end")
+    while true {
+        if t.next is .End(how) { ending = how.clone(); break }
+        let call = t.next.clone()
+        t.answer(perform(rt, e, job, call))
+    }
+    let now = std.sys.Clock.now()
+    rt.backlog.with { mut b => if ending is .Unreachable(_) { b.fail(now, purpose is .Background, rt.config) } else { b.succeed() } }
+    e.slot.with_mutex { mut s => s.finish_upload(ending, now, rt.config) }
+}
+
+priv fn perform(rt: Runtime, e: Entry, job: UploadJob, call: Call) -> Answer needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } {
+    let at = job.snapshot.at.clone()
+    let bytes = std.bytes.of_str(job.snapshot.text)
+    match call {
+        .ReadPointer => match (try storage.RemoteStore.get_latest(e.id)) { .Ok(latest) => .Pointer(latest.clone()), .Err(why) => unanswered(why) },
+        .PutSnapshot => match (try storage.RemoteStore.put_snapshot(e.id, at, bytes)) { .Ok(_) => .Done, .Err(why) => unanswered(why) },
+        .CheckOwn => match (try storage.RemoteStore.get_snapshot(e.id, at)) {
+            .Ok(found) => if found == .Some(bytes) { .Done } else { .Refused },
+            .Err(why) => unanswered(why),
+        },
+        .CheckPending(pending) => match (try storage.RemoteStore.get_snapshot(e.id, pending)) {
+            .Ok(.Some(found)) => if (try domain.Snapshot.open(found, e.id, pending)) is .Ok(_) { .Done } else { .Refused },
+            .Ok(.None) => .Refused,
+            .Err(why) => unanswered(why),
+        },
+        .PublishPending { to, expected_etag } | .PublishOwn { to, expected_etag } => match (try storage.RemoteStore.put_latest(e.id, to, expected_etag)) {
+            .Ok(etag) => .Published(etag.clone()),
+            .Err(why) => unanswered(why),
+        },
+        .NoteIntent(mark) | .NoteSynced(mark) | .NoteForeign(mark) => {
+            let stored = e.slot.with_mutex { mut s => set_mark(rt, mut s, e.id, job.epoch, mark) }
+            if stored { .Done } else { .LocalFailure }
+        }
+        .End(_) => .Refused,
+    }
+}
+
+priv fn unanswered(e: storage.RemoteError) -> Answer {
+    match e { .Unavailable(reason) => .NoAnswer(reason.clone()), .Corrupt(reason) => .Unreadable(reason.clone()), .PreconditionFailed => .Refused }
+}
+
+// The backlog ----------------------------------------------------------------------------------
+
+/// Finishes uploads for presentations that are not in memory. Returns how many it tried.
+priv fn catch_up(rt: Runtime) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } {
+    let done: u64 = 0
+    for _ in 0..rt.config.catch_up {
+        let now = std.sys.Clock.now()
+        // After a failure this is over: the others would only fail as well.
+        let turn = rt.backlog.with { mut b => b.turn(now, rt.config) }
+        if turn <= done { break }
+        let page = rt.backlog.with { mut b => b.page(now, rt.config) }
+        if page is .Some(after) { read_volume(rt, after) }
+        let .Some(w) = rt.backlog.with { mut b => b.take(now) } else { break }
+        if finish_one(rt, w) { done += 1 }
+    }
+    done
+}
+
+/// Looks for unfinished uploads among the presentations that come after `after`. It stops where the
+/// backlog is full, so that the next page begins with the first one that found no room and
+/// everybody gets their turn.
+priv fn read_volume(rt: Runtime, after: str) needs { storage.LocalStore, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let .Ok(ids) = (try storage.LocalStore.list_behind(after, PAGE)) else {
+        rt.backlog.with { mut b => b.pause(now + rt.config.retry_min_ns) }
+        return
+    }
+    let last = after.clone()
+    for id in ids {
+        // What cannot be read now is tried like the others, and waits longer each time.
+        let found = look(rt, id)
+        if found is .Ok(true) || found is .Err(.Unavailable(_)) {
+            let placed = rt.backlog.with { mut b => b.add(Waiting { id: id.clone() }, rt.config) }
+            if !placed { rt.backlog.with { mut b => b.read_to(.Some(last)) }; return }
+        }
+        last = id.text().to_owned()
+    }
+    rt.backlog.with { mut b => b.read_to(if ids.len() == PAGE { .Some(last) } else { .None }) }
+}
+
+/// Whether a presentation that is not in memory has something to upload. One that is in memory
+/// takes care of itself.
+priv fn look(rt: Runtime, id: domain.PresentationId) -> Result<bool, Error> needs { storage.LocalStore } {
+    let e = entry_of(rt, id)
+    let seen = e.slot.try_with_mutex { mut s => look_at(s, id) }
+    put_back(rt, move e)
+    // Whoever uses it now may still fail to bring it into memory.
+    seen ?? .Ok(true)
+}
+
+priv fn look_at(s: Slot, id: domain.PresentationId) -> Result<bool, Error> needs { storage.LocalStore } {
+    if s.is_hot() { return .Ok(false) }
+    match (try storage.LocalStore.is_behind(id)) { .Ok(behind) => .Ok(behind), .Err(why) => .Err(store_failure(why)) }
+}
+
+/// Wakes a presentation, uploads its snapshot, and lets it go again unless somebody came along.
+/// False if there was nothing to try.
+priv fn finish_one(rt: Runtime, w: Waiting) -> bool needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } {
+    let e = entry_of(rt, w.id)
+    defer put_back(rt, move e)
+    let now = std.sys.Clock.now()
+    let later = Waiting { id: w.id.clone(), failures: w.failures + 1, due_ns: now + rt.config.backoff(w.failures + 1) }
+    let claimed = e.slot.try_with_mutex { mut s => try claim_hibernated(rt, mut s, w.id) }
+    let job = match claimed {
+        .Some(.Ok(.Some(job))) => job.clone(),
+        // In memory after all, up to date, or gone.
+        .Some(.Ok(.None)) | .Some(.Err(.Damaged(_))) => { deliver_if_free(e); return false }
+        .Some(.Err(_)) => {
+            let _ = rt.backlog.with { mut b => b.add(later, rt.config) }
+            return false
+        }
+        .None => {
+            let _ = rt.backlog.with { mut b => b.add(Waiting { due_ns: now + BUSY_RETRY_NS, ..w.clone() }, rt.config) }
+            return false
+        }
+    }
+    // Whatever went wrong, it goes to the end of the line and makes way for one that failed less
+    // often: no answer may well be about this presentation only.
+    upload(rt, e, job, .Background)
+    e.slot.with_mutex { mut s => { let _ = left(rt, later, purpose_of(s), s.hibernate(std.sys.Clock.now(), true, rt.config)) } }
+    deliver_if_free(e)
+    true
+}
+
+/// Loads a presentation just for its upload.
+priv fn claim_hibernated(rt: Runtime, mut s: Slot, id: domain.PresentationId) -> Option<UploadJob> needs { storage.LocalStore, std.sys.Clock } fails { Error } {
+    if s.is_hot() { return .None }
+    match (try placed(rt, .Background) { epoch => try load_known(mut s, id, epoch) }) {
+        .Ok(_) => (),
+        .Err(.NotFound) => { s.orphaned = false; return .None }
+        .Err(why) => fail why,
+    }
+    s.cells[0].background = true
+    let now = std.sys.Clock.now()
+    let job = s.begin_upload(id, now)
+    // Another pass was faster.
+    if job is .None { let _ = left(rt, Waiting { id: id.clone() }, purpose_of(s), s.hibernate(now, true, rt.config)) }
+    job
+}
+
+/// Looks through the whole volume for edits that did not reach the remote store, for example
+/// because the last process stopped during an outage, and schedules their uploads. Call it once at
+/// startup, before serving requests. It keeps no presentation in memory. Returns those that could
+/// not be read.
+pub fn Runtime.resume(rt: Runtime) -> Vec<domain.PresentationId> needs { storage.LocalStore } fails { Error } {
+    let failed: Vec<domain.PresentationId> = []
+    let after: str = ""
+    while true {
+        let ids = storage.LocalStore.list(after, PAGE) catch { e => fail store_failure(e) }
+        for id in ids {
+            match (look(rt, id)) {
+                .Ok(false) => (),
+                .Ok(true) => { let _ = rt.backlog.with { mut b => b.add(Waiting { id: id.clone() }, rt.config) } }
+                .Err(why) => {
+                    failed.push(id.clone())
+                    if why is .Unavailable(_) { let _ = rt.backlog.with { mut b => b.add(Waiting { id: id.clone() }, rt.config) } }
+                }
+            }
+        }
+        if ids.len() < PAGE { break }
+        after = ids[PAGE - 1].text().to_owned()
+    }
+    signal(rt.remote_wake)
+    failed
+}
+
+// Hibernation ----------------------------------------------------------------------------------
+
+/// Drops idle presentations from memory and closes their files, drops expired leases and sessions
+/// that went silent, and wakes presentations that a disk error cut off. Returns how many it
+/// hibernated.
+pub fn Runtime.reap_once(rt: Runtime) -> u64 needs { storage.LocalStore, std.sys.Clock, Events } {
+    let gone: u64 = 0
+    let down = rt.backlog.with { mut b => b.is_down() }
+    for_each_slot(rt) { e =>
+        let slept = e.slot.try_with_mutex { mut s => reap(rt, mut s, e.id, down) }
+        if slept == .Some(true) { gone += 1 }
+    }
+    // Idle presentations with unfinished work were just told to hurry.
+    signal_work(rt)
+    gone
+}
+
+priv fn reap(rt: Runtime, mut s: Slot, id: domain.PresentationId, remote_down: bool) -> bool needs { storage.LocalStore, std.sys.Clock } {
+    if s.orphaned && !s.is_hot() { readopt(rt, mut s, id) }
+    if !s.is_hot() { return false }
+    let now = std.sys.Clock.now()
+    if s.cells[0].kernel.leases.expire(now) { s.emit(.LeasesChanged) }
+    if s.cells[0].kernel.expire_presence(now) { s.emit(.PresenceChanged) }
+    s.expedite(now, rt.config)
+    left(rt, Waiting { id: id.clone() }, purpose_of(s), s.hibernate(now, remote_down, rt.config))
+}
+
+/// Wakes a presentation after a disk error. Still failing is fine: the next pass tries again, and
+/// requests report why. If this volume does not have it after all, there is nothing to look after.
+priv fn readopt(rt: Runtime, mut s: Slot, id: domain.PresentationId) needs { storage.LocalStore, std.sys.Clock } {
+    let woken = try placed(rt, .Request) { epoch => try load_known(mut s, id, epoch) }
+    if woken is .Err(.NotFound) { s.orphaned = false }
+}
+
+// Loops ----------------------------------------------------------------------------------------
+
+/// How long until some presentation has `work` due.
+priv fn next_wait(rt: Runtime, work: Work) -> u64 needs { std.sys.Clock, Events } {
+    let wait = MAX_SLEEP_NS
+    let now = std.sys.Clock.now()
+    for_each_slot(rt) { e =>
+        let mine = e.slot.try_with_mutex { mut s => wait_of(s, work, now) } ?? BUSY_RETRY_NS
+        if mine < wait { wait = mine }
+    }
+    if work is .Upload {
+        let backlog = rt.backlog.with { mut b => b.wait(now) }
+        if backlog is .Some(ns) && ns < wait { wait = ns }
+    }
+    if wait < MIN_SLEEP_NS { MIN_SLEEP_NS } else { wait }
+}
+
+priv fn wait_of(s: Slot, work: Work, now: u64) -> u64 {
+    for c in s.cells {
+        let (due, busy, behind) = match work {
+            .File => (c.file.due_ns, s.file_running, !c.background && c.file.is_behind(c.rev())),
+            .Upload => (c.remote.due_ns, s.remote_running, c.wants_upload()),
+        }
+        // Whoever is running this work now also schedules what comes after it.
+        if behind && !busy { return if due > now { due - now } else { 0 } }
+    }
+    MAX_SLEEP_NS
+}
+
+/// Sleeps until `wait_ns` passes or somebody signals. False once the runtime is stopping.
+priv fn pause(wake: std.sync.Channel<u8>, wait_ns: u64) -> bool {
+    !(wake.recv_timeout(wait_ns) is .Err(.Closed))
+}
+
+/// Keeps every `slides.md` current until [[Runtime.stop]].
+pub fn Runtime.run_materializer(rt: Runtime) needs { std.sys.Fs, std.sys.Clock, Events } {
+    while pause(rt.file_wake, next_wait(rt, .File)) { let _ = rt.materialize_once() }
+}
+
+/// Keeps the remote store current until [[Runtime.stop]]. Uploads run one after another; run this
+/// in several tasks to upload several presentations at once.
+pub fn Runtime.run_replicator(rt: Runtime) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } {
+    while pause(rt.remote_wake, next_wait(rt, .Upload)) { let _ = rt.replicate_once() }
+}
+
+/// Hibernates idle presentations until [[Runtime.stop]].
+pub fn Runtime.run_reaper(rt: Runtime) needs { storage.LocalStore, std.sys.Clock, Events } {
+    while pause(rt.reap_wake, MAX_SLEEP_NS) { let _ = rt.reap_once() }
+}
+
+/// Tells the background loops to finish. Requests still work; join the loops, then shut down.
+pub fn Runtime.stop(rt: Runtime) {
+    rt.file_wake.close()
+    rt.remote_wake.close()
+    rt.reap_wake.close()
+}
+
+/// Makes one last attempt at the unfinished work of everything in memory and closes it. Whatever
+/// fails here is still on the local volume, and [[Runtime.resume]] picks it up.
+pub fn Runtime.shutdown(move rt: Runtime) needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } {
+    for_each_slot(rt) { e =>
+        e.slot.with_mutex { mut s => for c in mut s.cells { c.file.due_ns = 0; c.remote.due_ns = 0 } }
+    }
+    let _ = rt.materialize_once()
+    let _ = upload_due(rt)
+    Runtime.abandon(move rt)
+}
+
+/// Closes everything without finishing background work. The work is left as after a crash, though
+/// the files are closed in an orderly way.
+pub fn Runtime.abandon(move rt: Runtime) needs { storage.LocalStore } {
+    let Runtime { registry, meter, backlog, file_wake, remote_wake, reap_wake, .. } = move rt
+    let Registry { entries } = std.sync.Mutex.into_inner(move registry)
+    storage.Table.drain(move entries) { move e =>
+        storage.LocalStore.close(e.id)
+        drop_entry(move e)
+    }
+    let _ = std.sync.Mutex.into_inner(move meter)
+    let _ = std.sync.Mutex.into_inner(move backlog)
+    std.sync.Channel.release(move file_wake)
+    std.sync.Channel.release(move remote_wake)
+    std.sync.Channel.release(move reap_wake)
+}

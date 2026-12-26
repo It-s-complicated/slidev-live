@@ -1,0 +1,385 @@
+namespace domain
+
+// Slidev compiles Markdown as a Vue component, so HTML, interpolation or an import would run as
+// code. This scanner accepts only text that Slidev must render as static content. It has to agree
+// with the parser on one question, what is literal code, and answers "no" wherever it cannot be
+// sure: a refusal names the construct, and a literal example fits in a fenced code block.
+
+/// Opens and closes a block of math. Raw, because `$` interpolates in an ordinary string.
+priv const MATH: str = r"$$"
+
+/// What the text so far means for backticks in the rest of a paragraph.
+@derive(Copy)
+priv struct Paragraph {
+    /// The parser may pair them differently from this scanner.
+    priv opaque: bool = false,
+    /// A code span holds something that would be live outside one.
+    priv relied: bool = false,
+    /// There was a dollar sign. One alone is text, but another one may make math of all in between.
+    priv dollar: bool = false,
+    /// A code span after that dollar sign is relied on.
+    priv staked: bool = false,
+    /// A code span holds a bar. If this turns out to be a table, the bar ends a cell.
+    priv barred: bool = false,
+    /// There was a line that makes a table of what is around it.
+    priv table: bool = false,
+}
+
+/// The start of a line after its list markers, quote marks and indentation.
+@derive(Copy)
+priv struct Start {
+    priv at: u64,
+    /// Indented far enough to be a code block, where backticks are only backticks.
+    priv deep: bool,
+    /// Opens a block of math.
+    priv math: bool,
+    /// Certainly ends a paragraph. An empty list item may not.
+    priv blank: bool,
+}
+
+/// Accepts Markdown that Slidev can only render as static content.
+pub fn check_markdown(text: str, field: str) fails { Reject } {
+    check_text(text, field, MAX_TEXT)?
+    check_lines(text, field)?
+    // Slidev drops the white space at the start of a slide, and with it what kept the first line
+    // from being indented differently or from meaning something else.
+    let bare = js_trim(text)
+    if bare.len() < text.len() { check_lines(bare, field)? }
+}
+
+priv fn check_lines(text: str, field: str) fails { Reject } {
+    let fence: Option<Fence> = .None
+    let math = false
+    // The line before opened a block of math, and has a bar.
+    let headed = false
+    let para = Paragraph {}
+    for line in text.split("\n") {
+        if fence is .Some(open) {
+            // Slidev expands `<<<` snippet imports with a plain regex, even inside code.
+            if js_trim(line).starts_with("<<<") { fail invalid(field, "snippet imports are not supported") }
+            // CommonMark also closes a fence at an indented line, but Slidev does not. Refuse the
+            // ambiguity: whatever followed would be code to one parser and markup to the other.
+            let run = run_of(line, 0, open.mark)
+            if run == 0 && run_of(js_trim(line), 0, open.mark) >= open.length {
+                fail invalid(field, "code cannot contain an indented closing fence")
+            }
+            if run >= open.length {
+                // Only blanks may follow. Other white space would leave it open for the parser.
+                if !open.ends_at(line) { fail invalid(field, "close the code fence on its own line") }
+                fence = .None
+            }
+            continue
+        }
+        if fence_at(line) is .Some(opened) {
+            // Slidev would read the fence as part of the formula, and the code after it as markup.
+            if math { fail invalid(field, "close the math block before the code fence") }
+            if !is_static_language(js_trim(line[opened.length..])) {
+                fail invalid(field, "only static code fences with a plain language name are supported")
+            }
+            fence = .Some(opened)
+            para = Paragraph {}
+            continue
+        }
+        // Slidev finds presenter notes before it looks for code.
+        if line.contains("<!--") { fail invalid(field, "comments are not supported") }
+        let start = check_start(line, field)?
+        if start.blank { para = Paragraph {} } else if start.deep || start.math || math { para.opaque = true }
+        if is_table_rule(line) {
+            // The line above it is already split into cells at every bar, code or not.
+            if para.barred && para.relied { fail invalid(field, "a table cell cannot hold inline code with a bar in it") }
+            para.table = true
+            if headed { fail invalid(field, "a math block cannot start like a table") }
+        }
+        headed = false
+        check_prose(line, start.at, mut para, field)?
+        let closes = js_trim(line).ends_with(MATH)
+        if math { math = !closes } else if start.math && (!closes || js_trim(line[start.at..]).len() < 4) {
+            // Inside a list or a quote the block also ends where that does, and a line that looks
+            // like its end would open another one.
+            if start.at > 0 { fail invalid(field, "a math block of several lines starts at the beginning of a line, outside lists and quotes") }
+            math = true
+            headed = line.contains("|")
+        }
+    }
+    if fence is .Some(_) { fail invalid(field, "close the code fence before saving") }
+    // Slidev would read on to the end of the slide, through every entry that follows this one.
+    if math { fail invalid(field, "close the math block before saving") }
+}
+
+/// An open code fence: how it starts, and has to end.
+@derive(Copy)
+priv struct Fence { priv mark: u8, priv length: u64 }
+
+/// The code fence that `line` opens at its very beginning, if any.
+priv fn fence_at(line: str) -> Option<Fence> {
+    let marks: [u8; 2] = ['`', '~']
+    for mark in marks {
+        let length = run_of(line, 0, mark)
+        if length >= 3 { return .Some(Fence { mark, length }) }
+    }
+    .None
+}
+
+/// Whether `line` ends the code: as many marks as at the start or more, and then only blanks.
+priv fn Fence.ends_at(f: Fence, line: str) -> bool {
+    let run = run_of(line, 0, f.mark)
+    for i in run..line.len() { if !is_blank(line.byte(i)) { return false } }
+    run >= f.length
+}
+
+/// `text`, which [[check_markdown]] accepted, with every code fence as Slidev reads it.
+///
+/// Slidev finds the end of a slide by itself, and knows only backticks for that. So every block
+/// gets backticks, one more than any line of its code starts with.
+priv fn normalize_fences(text: str) -> str {
+    let out: str = ""
+    let fence: Option<Fence> = .None
+    let language: str = ""
+    let code: Vec<str> = []
+    let first = true
+    for line in text.split("\n") {
+        if fence is .Some(open) {
+            if !open.ends_at(line) { code.push(line.clone()); continue }
+            let ticks: str = "```"
+            for c in code { while js_trim(c).starts_with(ticks) { ticks.push("`") } }
+            out.push("${ticks}${language}\n")
+            for c in code { out.push("${c}\n") }
+            out.push(ticks)
+            fence = .None
+            code = []
+            continue
+        }
+        if first { first = false } else { out.push("\n") }
+        fence = fence_at(line)
+        if fence is .Some(opened) { language = js_trim(line[opened.length..]).to_owned() } else { out.push(line) }
+    }
+    out
+}
+
+/// How long the white space character at `at` is, as JavaScript sees it, or 0 if there is none.
+/// Unlike Unicode it counts the byte order mark and not the control character U+0085.
+priv fn js_space(s: str, at: u64) -> u64 {
+    if !s.is_char_boundary(at) { return 0 }
+    let d = std.text.decode_char(s, at)
+    if d.c == 0xfeff || (d.c != 0x85 && std.text.is_whitespace(d.c)) { d.len } else { 0 }
+}
+
+/// `s` as JavaScript's `trim` leaves it.
+///
+/// Slidev trims in many places, and its idea of white space is wider than Markdown's. What hides
+/// behind a no-break space is still a directive to it.
+priv fn js_trim(s: str) -> view str from { s } {
+    let start: u64 = 0
+    while start < s.len() {
+        let width = js_space(s, start)
+        if width == 0 { break }
+        start += width
+    }
+    let end = s.len()
+    while end > start {
+        let last = end - 1
+        while last > start && !s.is_char_boundary(last) { last -= 1 }
+        if js_space(s, last) == 0 { break }
+        end = last
+    }
+    s[start..end]
+}
+
+priv fn is_static_language(name: str) -> bool {
+    let known: Vec<str> = [
+        "", "text", "txt", "md", "markdown", "js", "javascript", "ts", "typescript", "json", "yaml",
+        "yml", "css", "html", "vue", "bash", "sh", "shell", "python", "py", "sql", "java", "c", "cpp",
+        "rust", "go", "diff", "blood",
+    ]
+    known.contains(name)
+}
+
+/// How many of `mark` there are from `at` on.
+priv fn run_of(line: str, at: u64, mark: u8) -> u64 {
+    loop (n: u64 = 0) {
+        if at + n < line.len() && line.byte(at + n) == mark { continue(n + 1) }
+        break n
+    }
+}
+
+/// How many backticks there are from `at` on.
+priv fn run_length(line: str, at: u64) -> u64 { run_of(line, at, '`') }
+
+/// Whether the parser may take `line` for the rule under the head of a table, such as `|---|---|`,
+/// whatever quotes it is in.
+priv fn is_table_rule(line: str) -> bool {
+    let dashes = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '-' { dashes = true } else if c != '|' && c != ':' && c != '>' && !is_blank(c) { return false }
+    }
+    dashes
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// Length of the list marker at `at`, such as `-` or `12.`, or 0.
+priv fn marker_length(line: str, at: u64) -> u64 {
+    let digits: u64 = 0
+    while at + digits < line.len() && line.byte(at + digits) >= '0' && line.byte(at + digits) <= '9' { digits += 1 }
+    let mark = at + digits
+    if mark >= line.len() || digits > 9 { return 0 }
+    let c = line.byte(mark)
+    let known = if digits == 0 { c == '-' || c == '+' || c == '*' } else { c == '.' || c == ')' }
+    if known && (mark + 1 == line.len() || is_blank(line.byte(mark + 1))) { digits + 1 } else { 0 }
+}
+
+/// Peels the containers off a line, one at a time, and refuses a directive behind any of them:
+/// Slidev looks for snippets, slots and fences at the start of a line inside lists and quotes too.
+priv fn check_start(line: str, field: str) -> Start fails { Reject } {
+    let start = Start { at: 0, deep: false, math: false, blank: true }
+    loop {
+        let width: u64 = 0
+        while start.at < line.len() && is_blank(line.byte(start.at)) {
+            width += if line.byte(start.at) == '\t' { 4 } else { 1 }
+            start.at += 1
+        }
+        if width >= 4 { start.deep = true }
+        let rest: view str = line[start.at..]
+        check_directive(js_trim(rest), field)?
+        if rest.starts_with(MATH) { start.math = true }
+        if rest.starts_with(">") {
+            // Behind that much space it is text, and the paragraph goes on.
+            if start.deep { start.blank = false }
+            start.at += 1
+            continue
+        }
+        let marker = marker_length(line, start.at)
+        if marker == 0 {
+            if start.at < line.len() { start.blank = false }
+            return start
+        }
+        start.blank = false
+        start.at += marker
+    }
+}
+
+priv fn check_directive(rest: str, field: str) fails { Reject } {
+    if rest.starts_with("<<<") { fail invalid(field, "snippet imports are not supported") }
+    if rest.starts_with("```") || rest.starts_with("~~~") {
+        fail invalid(field, "code fences use backticks and start at the beginning of a line, outside lists and quotes")
+    }
+    let blocked = rest.starts_with("---") || rest.starts_with("+++") || rest.starts_with("::")
+    for key in ["src", "layout", "theme"] {
+        if rest.starts_with(key) && js_trim(rest[key.len()..]).starts_with(":") { blocked = true }
+    }
+    if blocked { fail invalid(field, "use the slide and layout controls instead of separators, slots or frontmatter") }
+}
+
+/// Checks a line of prose from `from` on, skipping code spans that are certainly literal.
+///
+/// A span has to close on its own line. After one that does not, and between two dollar signs, the
+/// parser may pair backticks differently, so nothing more counts as literal.
+priv fn check_prose(line: str, from: u64, mut p: Paragraph, field: str) fails { Reject } {
+    let in_url = false
+    let i = from
+    while i < line.len() {
+        let c = line.byte(i)
+        let next: u8 = if i + 1 < line.len() { line.byte(i + 1) } else { ' ' }
+        if c == '\\' && (next == '\\' || next == '`' || next == '$') { i += 2; continue }
+        if c == '`' {
+            let ticks = run_length(line, i)
+            // A bare URL is made a link first, and takes a backtick that touches it along.
+            let end: Option<u64> = if p.opaque || in_url { .None } else { span_end(line, i + ticks, ticks) }
+            if end is .Some(e) && is_literal(line[i + ticks..e], p) {
+                if needs_code(line[i + ticks..e]) { p.relied = true; p.staked = p.dollar }
+                if line[i + ticks..e].contains("|") { p.barred = true }
+                i = e + ticks
+                continue
+            }
+            // While it looks for the end of a link, the parser remembers a run without a partner
+            // and then stops pairing the runs before it.
+            if p.relied { fail invalid(field, "close inline code on the same line") }
+            p.opaque = true
+            i += ticks
+            continue
+        }
+        if is_blank(c) { in_url = false }
+        if c == ':' && line[i..].starts_with("://") { in_url = true }
+        // Slidev reads `$a$` as math before it looks for code between the dollars.
+        if c == '$' {
+            if p.staked { fail invalid(field, "inline code cannot stand between two dollar signs") }
+            if p.dollar { p.opaque = true }
+            p.dollar = true
+        }
+        if c == '{' || c == '}' { fail invalid(field, "braces are only supported in code, in a paragraph without paired dollar signs or unpaired backticks") }
+        if c == '<' && (is_alnum(next) || next == '/' || next == '!' || next == '?') {
+            fail invalid(field, "HTML, Vue and comments are not supported")
+        }
+        if c == '!' && next == '[' { fail invalid(field, "use a catalogue component for images") }
+        if c == '&' { check_entity(line, i, field)? }
+        // `](target)` and `]: target` are the only ways left to write a link.
+        if c == ']' && (next == '(' || next == ':') {
+            let end = check_target(line, i + 2, next == '(', field)?
+            // A title may follow, and backticks in one do not make code. Nor is it certain where a
+            // target with a parenthesis of its own ends.
+            if end >= line.len() || line.byte(end) != ')' || line[i + 2..end].contains("(") { p.opaque = true }
+        }
+        i += 1
+    }
+}
+
+/// Whether `span` holds anything that is checked outside code.
+priv fn needs_code(span: str) -> bool {
+    for i in 0..span.len() {
+        let c = span.byte(i)
+        if c == '{' || c == '}' || c == '<' || c == '&' || c == '!' || c == ']' { return true }
+    }
+    false
+}
+
+/// Where the code span whose content starts at `from` ends: at the next run of exactly `ticks`.
+priv fn span_end(line: str, from: u64, ticks: u64) -> Option<u64> {
+    let i = from
+    while i < line.len() {
+        let run = run_length(line, i)
+        if run == ticks { return .Some(i) }
+        i += if run == 0 { 1 } else { run }
+    }
+    .None
+}
+
+/// Whether the text between two equal runs of backticks is code to every parser involved, after
+/// what `p` says came before it.
+priv fn is_literal(span: str, p: Paragraph) -> bool {
+    // A table is split at its bars first, code or not.
+    if p.table && span.contains("|") { return false }
+    // An earlier dollar sign finds its partner in here.
+    if p.dollar && span.contains("$") { return false }
+    // `[a`]: target '`'` is a link definition. A bracket opened inside the span rules that out.
+    let bracket: u8 = ' '
+    for i in 0..span.len() {
+        let c = span.byte(i)
+        if c == ']' && i + 1 < span.len() && span.byte(i + 1) == ':' && bracket != '[' { return false }
+        let escaped = i > 0 && span.byte(i - 1) == '\\'
+        if (c == '[' || c == ']') && !escaped { bracket = c }
+    }
+    true
+}
+
+/// Refuses an HTML entity at `at` that could decode into an active character, which is any but a
+/// few well-known ones.
+priv fn check_entity(line: str, at: u64, field: str) fails { Reject } {
+    let end = at + 1
+    while end < line.len() && (is_alnum(line.byte(end)) || line.byte(end) == '#') { end += 1 }
+    if end == at + 1 || end >= line.len() || line.byte(end) != ';' { return }
+    let harmless: Vec<str> = ["amp", "lt", "gt", "quot", "nbsp", "copy", "reg", "trade", "hellip", "ndash", "mdash", "euro"]
+    if !harmless.contains(line[at + 1..end]) { fail invalid(field, "this HTML entity is not supported") }
+}
+
+/// Checks the link destination starting at `from` and returns where it ends: at a blank or, for an
+/// inline link, at the closing parenthesis.
+priv fn check_target(line: str, from: u64, inline: bool, field: str) -> u64 fails { Reject } {
+    let start = from
+    while start < line.len() && is_blank(line.byte(start)) { start += 1 }
+    let end = start
+    while end < line.len() && !is_blank(line.byte(end)) && !(inline && line.byte(end) == ')') { end += 1 }
+    // A target on the next line leaves nothing here, which is refused as well.
+    check_url(line[start..end], field)?
+    end
+}

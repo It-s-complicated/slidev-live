@@ -1,0 +1,727 @@
+namespace actor
+
+/// Why a request failed. After [[Error.Unavailable]] and [[Error.Overloaded]] it is worth sending
+/// again, with the same operation ID.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidId,
+    NotFound,
+    AlreadyExists,
+    /// The operation is not allowed in the current state. Nothing changed.
+    Rejected { reject: domain.Reject },
+    /// Storage did not answer. The operation is not confirmed; a retry says whether it was stored.
+    Unavailable { reason: str },
+    /// Too many presentations are being edited or watched. Nothing changed.
+    Overloaded,
+    /// Stored data is unreadable. Nothing was overwritten.
+    Damaged { reason: str },
+    /// The remote store does not hold the foreign history the caller decided about, but `at`, or no
+    /// history at all, or none that is foreign.
+    NotDiverged { at: Option<domain.Pointer> },
+}
+
+/// How far each copy of a presentation has got.
+@derive(std.Json, Eq, Show)
+pub struct Status {
+    /// The newest accepted revision. It is durable on the local volume.
+    pub accepted_rev: u64,
+    /// The revision `slides.md` shows. Zero after a cold start, until the file has been compared.
+    pub materialized_rev: u64,
+    /// Whether `slides.md` is known to show the accepted revision. Before starting a preview, ask
+    /// for it with [[Runtime.ensure_materialized]].
+    pub ready: bool,
+    pub materialization_error: Option<str>,
+    /// The revision a new, empty volume would come back with.
+    pub remote_synced_rev: u64,
+    pub remote_error: Option<str>,
+    /// The foreign history that stopped replication, if any. Edits still work; they are on the
+    /// local volume only until [[Runtime.reconcile]].
+    pub diverged: Option<domain.Pointer>,
+    /// The last revision written in this activation that needs a preview restart, or zero.
+    pub restart_rev: u64,
+}
+
+/// A lease as other sessions see it, without its token.
+@derive(std.Json, Eq, Show)
+pub struct LeaseView {
+    pub target: str,
+    pub owner: str,
+    pub session: str,
+    pub expires_in_ns: u64,
+}
+
+/// Everything a client needs to draw a presentation.
+@derive(std.Json, Eq, Show)
+pub struct View {
+    /// The random name of this history. It changes only if another one was taken over.
+    pub generation: str,
+    /// The place in the event stream this view belongs to: it includes every notice of `epoch` up
+    /// to `seq`. Leases and presence of another epoch are gone.
+    pub epoch: u64,
+    pub seq: u64,
+    pub state: domain.State,
+    pub leases: Vec<LeaseView>,
+    pub presence: Vec<domain.Presence>,
+    pub status: Status,
+}
+
+priv struct Entry {
+    priv id: domain.PresentationId,
+    priv slot: std.sync.Shared<std.sync.Mutex<Slot>>,
+    /// Somebody is delivering the slot's events. Everybody else leaves theirs to them, which keeps
+    /// the order. It is not part of the slot, so that it can be given up without the slot's lock.
+    priv delivering: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv struct Registry { priv entries: storage.Table<Entry> }
+
+@derive(Copy)
+priv struct Meter {
+    /// Presentations in memory for requests, or being loaded for one.
+    priv requested: u64,
+    /// Presentations woken only for their upload.
+    priv background: u64,
+    /// The last activation number handed out.
+    priv epoch: u64,
+}
+
+/// All live presentations of this process.
+///
+/// A presentation ID has at most one [[Slot]], handed out under the registry lock, and everything
+/// about that presentation happens under the slot's own lock. A request that races with
+/// hibernation waits for that lock and then finds the slot empty and wakes it again, so there are
+/// never two actors and never a write to one that is gone. No task holds the registry lock while
+/// it waits for a slot, so a slow presentation cannot hold up another.
+///
+/// At most [[Config.max_resident]] presentations are in memory, plus one for each upload loop. Who
+/// needs room takes it from the one that was not used for longest; its edits are on disk.
+///
+/// Tasks may borrow one runtime at the same time. It holds linear parts, so the compiler makes the
+/// owner finish it with [[Runtime.shutdown]] or [[Runtime.abandon]]; declaring it `linear` itself
+/// would forbid the sharing.
+pub struct Runtime {
+    priv config: Config,
+    priv registry: std.sync.Mutex<Registry>,
+    priv meter: std.sync.Mutex<Meter>,
+    priv backlog: std.sync.Mutex<Backlog>,
+    priv issued: std.sync.Atomic<u64>,
+    priv file_wake: std.sync.Channel<u8>,
+    priv remote_wake: std.sync.Channel<u8>,
+    priv reap_wake: std.sync.Channel<u8>,
+}
+
+pub fn Runtime.new(move config: Config) -> Runtime {
+    assert config.max_resident > 0 && config.catch_up > 0 && config.backlog > 0
+    Runtime {
+        config,
+        registry: std.sync.Mutex.new<Registry>(Registry { entries: storage.Table.new() }),
+        meter: std.sync.Mutex.new<Meter>(Meter { requested: 0, background: 0, epoch: 0 }),
+        backlog: std.sync.Mutex.new<Backlog>(Backlog.new()),
+        issued: std.sync.Atomic.new<u64>(0),
+        file_wake: std.sync.Channel.new<u8>(1),
+        remote_wake: std.sync.Channel.new<u8>(1),
+        reap_wake: std.sync.Channel.new<u8>(1),
+    }
+}
+
+// Registry -------------------------------------------------------------------------------------
+
+/// The slot for `id`, created empty if there is none.
+priv fn entry_of(rt: Runtime, id: domain.PresentationId) -> Entry {
+    let name = id.text().to_owned()
+    rt.registry.with { mut r =>
+        match move (r.entries.with(name) { e => share_entry(e) }) { .Some(found) => return move found, .None => () }
+        let slot = std.sync.Shared.new_mutex<Slot>(Slot.new())
+        let e = Entry { id: id.clone(), slot: move slot, delivering: std.sync.Shared.new_atomic<bool>(false) }
+        let handle = share_entry(e)
+        r.entries.put(name, move e)
+        move handle
+    }
+}
+
+priv fn share_entry(e: Entry) -> Entry { Entry { id: e.id.clone(), slot: e.slot.share(), delivering: e.delivering.share() } }
+
+/// Gives a slot back, and removes it from the registry once it is vacant and nobody else has it.
+/// New handles are only made under the registry lock, so a count of one cannot grow meanwhile. Who
+/// is delivering has a handle too.
+priv fn put_back(rt: Runtime, move e: Entry) {
+    let name = e.id.text().to_owned()
+    drop_entry(move e)
+    let removed: Option<Entry> = rt.registry.with { mut r =>
+        let vacant = r.entries.with(name) { x =>
+            std.sync.Shared.strong_count(x.slot) == 1 && x.slot.try_with_mutex { mut s => s.is_vacant() } == .Some(true)
+        }
+        if vacant == .Some(true) { r.entries.take(name) } else { .None }
+    }
+    match move removed { .Some(x) => drop_entry(move x), .None => () }
+}
+
+priv fn drop_entry(move e: Entry) {
+    let Entry { slot, delivering, .. } = move e
+    std.sync.Shared.release_mutex(move slot)
+    std.sync.Shared.release_atomic(move delivering)
+}
+
+/// Handles to every slot, for the background tasks.
+priv fn all_entries(rt: Runtime) -> Vec<Entry> {
+    rt.registry.with { mut r =>
+        let out: Vec<Entry> = Vec.new_linear<Entry>()
+        for name in r.entries.names() {
+            match move (r.entries.with(name) { e => share_entry(e) }) { .Some(e) => out.push_linear(move e), .None => () }
+        }
+        move out
+    }
+}
+
+/// Presentations with a slot. Hibernated ones do not count.
+pub fn Runtime.live(rt: Runtime) -> u64 { rt.registry.with { mut r => r.entries.len() } }
+
+/// Presentations in memory, or being loaded.
+pub fn Runtime.resident(rt: Runtime) -> u64 { rt.meter.with { mut m => m.requested + m.background } }
+
+/// Hibernated presentations known to wait for an upload.
+pub fn Runtime.waiting(rt: Runtime) -> u64 { rt.backlog.with { mut b => b.len() } }
+
+// Memory ---------------------------------------------------------------------------------------
+
+/// Which memory a presentation uses. An upload loop wakes one at a time, so only requests need a
+/// limit.
+@derive(Eq, Copy)
+priv enum Purpose { Request, Background }
+
+/// Counts one more presentation in memory, unless there are too many.
+priv fn occupy(rt: Runtime, purpose: Purpose) -> bool {
+    rt.meter.with { mut m =>
+        if purpose is .Background { m.background += 1; return true }
+        if m.requested >= rt.config.max_resident { return false }
+        m.requested += 1
+        true
+    }
+}
+
+priv fn vacate(rt: Runtime, purpose: Purpose) {
+    rt.meter.with { mut m => if purpose is .Background { m.background -= 1 } else { m.requested -= 1 } }
+}
+
+/// What the presentation in `s` is counted as.
+priv fn purpose_of(s: Slot) -> Purpose { if s.is_hot() && s.cells[0].background { .Background } else { .Request } }
+
+/// Names an activation. The names grow across restarts of the process too, as long as the wall
+/// clock does.
+priv fn next_epoch(rt: Runtime) -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns
+    let start: u64 = if wall > 0 { wall.to_u64() } else { 0 }
+    rt.meter.with { mut m =>
+        m.epoch = if start > m.epoch { start } else { m.epoch + 1 }
+        m.epoch
+    }
+}
+
+/// Finishes what [[Slot.hibernate]] or [[Slot.evict]] did to a presentation counted as `purpose`.
+/// If there is something left to upload, `w` says when.
+priv fn left(rt: Runtime, w: Waiting, purpose: Purpose, rest: Rest) -> bool needs { storage.LocalStore } {
+    if rest is .Stays { return false }
+    storage.LocalStore.close(w.id)
+    vacate(rt, purpose)
+    if rest is .Behind { let _ = rt.backlog.with { mut b => b.add(w, rt.config) } }
+    true
+}
+
+priv fn last_used(s: Slot) -> Option<u64> { if s.is_hot() { .Some(s.cells[0].last_used_ns) } else { .None } }
+
+/// Hibernates the presentation nobody used for longest. False if all of them are needed.
+///
+/// The caller holds the lock of the presentation that needs the room, so this only ever tries the
+/// locks of others, and leaves telling their subscribers to the reaper.
+priv fn make_room(rt: Runtime) -> bool needs { storage.LocalStore, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let used: Vec<(u64, u64)> = []
+    let entries = all_entries(rt)
+    for i in 0..entries.len_linear() {
+        let last = entries[i].slot.try_with_mutex { mut s => last_used(s) }
+        if last is .Some(.Some(at)) { used.push((at, i)) }
+    }
+    used.sort()
+    let done = for (_, i) in used {
+        let gone = entries[i].slot.try_with_mutex { mut s => left(rt, Waiting { id: entries[i].id.clone() }, purpose_of(s), s.evict(now)) }
+        if gone == .Some(true) { break true }
+    } else { false }
+    Vec.drain_with(move entries) { move e => put_back(rt, move e) }
+    if done { signal(rt.reap_wake) }
+    done
+}
+
+// Events ---------------------------------------------------------------------------------------
+
+/// Hands out what the slot has to tell, without its lock. If somebody else is doing that already,
+/// they take these events along, so that everybody hears them in order.
+priv fn deliver(e: Entry) needs { Events } { hand_out(e, true) }
+
+/// Like [[deliver]], but never waits for the slot. Whoever has its lock delivers next, or else the
+/// next background pass does.
+priv fn deliver_if_free(e: Entry) needs { Events } { hand_out(e, false) }
+
+priv fn hand_out(e: Entry, wait: bool) needs { Events } {
+    while true {
+        let (_, mine) = e.delivering.with { d => d.compare_exchange(false, true, .SeqCst, .SeqCst) }
+        if !mine { return }
+        while true {
+            let notices = visit(e, wait) { mut s => s.take_notices(e.id) } ?? []
+            if notices.len() == 0 { break }
+            for n in notices { Events.publish(n) }
+        }
+        e.delivering.with { d => d.store(false, .SeqCst) }
+        // Somebody may have left an event to this task after its last look.
+        let more = visit(e, wait) { mut s => s.outbox.len() > 0 }
+        if more != .Some(true) { return }
+    }
+}
+
+/// Runs `f` under the slot's lock, or not at all if that is taken and the caller does not `wait`.
+priv fn visit<T>(e: Entry, wait: bool, f: (mut Slot) -> T from { f }) -> Option<T> {
+    if wait { .Some(e.slot.with_mutex(f)) } else { e.slot.try_with_mutex(f) }
+}
+
+// Waking ---------------------------------------------------------------------------------------
+
+priv fn store_failure(e: storage.StoreError) -> Error {
+    match e {
+        .Corrupt(reason) => .Damaged { reason: reason.clone() },
+        _ => .Unavailable { reason: "$e" },
+    }
+}
+
+priv fn remote_failure(e: storage.RemoteError) -> Error {
+    match e {
+        .Corrupt(reason) => .Damaged { reason: reason.clone() },
+        _ => .Unavailable { reason: "$e" },
+    }
+}
+
+/// Fetches and validates the snapshot a remote pointer names.
+priv fn fetch(id: domain.PresentationId, at: domain.Pointer) -> domain.Snapshot needs { storage.RemoteStore } fails { Error } {
+    let object = storage.RemoteStore.get_snapshot(id, at) catch { e => fail remote_failure(e) }
+    let .Some(bytes) = object else { fail Error.Damaged { reason: "the newest remote snapshot is missing" } }
+    domain.Snapshot.open(bytes, id, at) catch { domain.BadSnapshot(reason) => fail Error.Damaged { reason: reason.clone() } }
+}
+
+/// Copies the snapshot at `at` onto a volume that does not have the presentation.
+priv fn restore(id: domain.PresentationId, at: domain.Pointer) -> storage.Loaded needs { storage.LocalStore, storage.RemoteStore } fails { Error } {
+    let snapshot = fetch(id, at)?
+    let mark = storage.RemoteMark.synced(at)
+    match (try storage.LocalStore.seed(id, snapshot, mark)) { .Ok(_) => storage.Loaded.of(snapshot, mark), .Err(e) => fail store_failure(e) }
+}
+
+/// Puts `loaded` into the slot, whose place in memory is taken already.
+priv fn begin(mut s: Slot, loaded: storage.Loaded, epoch: u64) needs { std.sys.Clock } { s.start(loaded, epoch, std.sys.Clock.now()) }
+
+/// Takes a place in memory and keeps it if `f` succeeds.
+@inline
+priv fn placed<T>(rt: Runtime, purpose: Purpose, f: (u64) -> Result<T, Error> from { f }) -> T needs { storage.LocalStore, std.sys.Clock } fails { Error } {
+    find_place(rt, purpose)?
+    match move f(next_epoch(rt)) {
+        .Ok(value) => value,
+        .Err(e) => { vacate(rt, purpose); fail e }
+    }
+}
+
+/// How often a request makes room for itself before it gives up to others who do the same.
+priv const ROOM_TRIES: u64 = 8
+
+priv fn find_place(rt: Runtime, purpose: Purpose) needs { storage.LocalStore, std.sys.Clock } fails { Error } {
+    for _ in 0..ROOM_TRIES {
+        if occupy(rt, purpose) { return }
+        if !make_room(rt) { break }
+    }
+    fail Error.Overloaded
+}
+
+/// Brings the presentation into memory from this volume. False if the volume does not have it.
+priv fn load(mut s: Slot, id: domain.PresentationId, epoch: u64) -> bool needs { storage.LocalStore, std.sys.Clock } fails { Error } {
+    match (try storage.LocalStore.open(id)) {
+        .Ok(.Some(l)) => { begin(mut s, l, epoch); true }
+        .Ok(.None) => false,
+        .Err(e) => fail store_failure(e),
+    }
+}
+
+/// Like [[load]], but fails with [[Error.NotFound]] if the volume does not have it.
+priv fn load_known(mut s: Slot, id: domain.PresentationId, epoch: u64) needs { storage.LocalStore, std.sys.Clock } fails { Error } {
+    if !load(mut s, id, epoch)? { fail Error.NotFound }
+}
+
+priv fn wake_up(mut s: Slot, id: domain.PresentationId, epoch: u64) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    if load(mut s, id, epoch)? { return }
+    // Without an answer this may or may not be a new ID, so it must not look like a missing one.
+    let latest = storage.RemoteStore.get_latest(id) catch { e => fail remote_failure(e) }
+    let .Some(l) = latest else {
+        s.orphaned = false
+        fail Error.NotFound
+    }
+    begin(mut s, restore(id, l.at)?, epoch)
+}
+
+/// Brings the presentation into memory if it is not there: from the local volume, or from the
+/// remote store when this volume has never seen it.
+priv fn activate(rt: Runtime, mut s: Slot, id: domain.PresentationId) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    if s.is_hot() { return }
+    placed(rt, .Request) { epoch => try wake_up(mut s, id, epoch) }?
+    // There may be work that an earlier process left behind.
+    signal_work(rt)
+}
+
+/// Reopens storage after a failed write and takes over whatever it really holds. Says whether that
+/// is more than was known, or `.None` if storage does not open either. Then the cell is dropped,
+/// and the next request or reaper pass starts over.
+priv fn recover(rt: Runtime, mut s: Slot, id: domain.PresentationId) -> Option<bool> needs { storage.LocalStore, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if (try storage.LocalStore.open(id)) is .Ok(.Some(l)) && l.origin == s.cells[0].origin { return .Some(s.cells[0].reload(l, now, rt.config)) }
+    storage.LocalStore.close(id)
+    vacate(rt, purpose_of(s))
+    s.orphan()
+    .None
+}
+
+// Requests -------------------------------------------------------------------------------------
+
+/// Starts a request. This is where IDs from outside are checked.
+priv fn enter(rt: Runtime, id: str) -> Entry fails { Error } {
+    let .Some(pid) = domain.PresentationId.parse(id) else { fail Error.InvalidId }
+    entry_of(rt, pid)
+}
+
+/// Notes that a request uses the presentation, which is in memory. If it was there only for its
+/// upload, it needs a place like any other from now on.
+priv fn attend(rt: Runtime, mut s: Slot) -> u64 needs { storage.LocalStore, std.sys.Clock } fails { Error } {
+    if s.cells[0].background {
+        find_place(rt, .Request)?
+        vacate(rt, .Background)
+        s.cells[0].background = false
+    }
+    let now = std.sys.Clock.now()
+    s.cells[0].last_used_ns = now
+    now
+}
+
+/// Wakes the presentation for a request at the returned time.
+priv fn wake(rt: Runtime, mut s: Slot, id: domain.PresentationId) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    activate(rt, mut s, id)?
+    attend(rt, mut s)?
+}
+
+/// Turns a refusal into the request's error.
+priv fn allowed<T>(move r: Result<T, domain.Reject>) -> T fails { Error } {
+    match move r { .Ok(value) => value, .Err(reject) => fail Error.Rejected { reject } }
+}
+
+/// Wakes a background task without waiting for it. One token is enough: the task looks at every
+/// presentation when it wakes.
+priv fn signal(wake: std.sync.Channel<u8>) { let _ = wake.try_send(1) }
+
+priv fn signal_work(rt: Runtime) { signal(rt.file_wake); signal(rt.remote_wake) }
+
+/// Random hexadecimal digits. The counter in front keeps two names from one process distinct even
+/// if the random source repeats itself.
+priv fn random_name(rt: Runtime) -> str needs { std.sys.Random } fails { Error } {
+    let n = rt.issued.fetch_add(1, .Relaxed)
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail Error.Unavailable { reason: "no randomness" } }
+    let name = "${n}-"
+    std.enc.push_hex_in(mut name, bytes, bytes.len(), .Lower)
+    name
+}
+
+/// Creates presentation `id` with one starter slide.
+///
+/// `op_id` names this request. After [[Error.Unavailable]] send it again unchanged: if the first
+/// attempt was stored after all, that is found and nothing is created twice. Anybody else's request
+/// for the same `id` fails with [[Error.AlreadyExists]].
+///
+/// This works during a remote outage. If the remote store turns out to hold another presentation
+/// under the same ID, uploading stops and [[Status.diverged]] says so; nothing is overwritten.
+pub fn Runtime.create(rt: Runtime, id: str, title: str, op_id: str) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, Events } fails { Error } {
+    let origin = domain.Origin { generation: random_name(rt)?, op_id: op_id.clone(), title: title.clone() }
+    let state = allowed(try domain.State.create(domain.starter_document(title)))?
+    let kernel = domain.Kernel.load(origin.generation, state, domain.Ledger.new())
+    allowed(try domain.check_aggregate(origin, kernel.state, kernel.ledger))?
+    let e = enter(rt, id)?
+    defer put_back(rt, move e)
+    let answer = e.slot.with_mutex { mut s => try create_in(rt, mut s, e.id, kernel.snapshot(e.id, origin)) }
+    deliver(e)
+    answer?
+    signal_work(rt)
+}
+
+priv fn create_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, snapshot: domain.Snapshot) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let made = if s.is_hot() { false } else { placed(rt, .Request) { epoch => try find_or_seed(mut s, id, snapshot, epoch) }? }
+    let there = s.cells[0].origin.clone()
+    if there.op_id != snapshot.origin.op_id { fail Error.AlreadyExists }
+    if there.title != snapshot.origin.title { fail Error.Rejected { reject: .OpIdReused { op_id: there.op_id.clone() } } }
+    let _ = attend(rt, mut s)?
+    if made { s.emit(.Committed { rev: snapshot.state.rev, session: "", op_id: snapshot.origin.op_id.clone(), document_changed: true }) }
+}
+
+/// Loads the presentation if there already is one, here or in the remote store. Otherwise stores
+/// `snapshot` as a new one and returns true.
+priv fn find_or_seed(mut s: Slot, id: domain.PresentationId, snapshot: domain.Snapshot, epoch: u64) -> bool needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    if load(mut s, id, epoch)? { return false }
+    if (try storage.RemoteStore.get_latest(id)) is .Ok(.Some(l)) {
+        begin(mut s, restore(id, l.at)?, epoch)
+        return false
+    }
+    if (try storage.LocalStore.seed(id, snapshot, .{})) is .Err(e) {
+        // The write may have landed anyway. It is this one if it is there: the slot is locked.
+        match (try storage.LocalStore.open(id)) {
+            .Ok(.Some(l)) if l.origin == snapshot.origin => (),
+            .Ok(_) => fail store_failure(e),
+            .Err(_) => {
+                // Nobody may ever ask again, so the reaper has to find out.
+                s.orphan()
+                fail store_failure(e)
+            }
+        }
+    }
+    begin(mut s, storage.Loaded.of(snapshot, .{}), epoch)
+    true
+}
+
+/// Runs a durable operation. It returns once the operation is on the local disk; subscribers hear
+/// of it then, and the file and the remote copy follow in the background.
+///
+/// After [[Error.Unavailable]], send the same request again: if the first attempt was stored after
+/// all, its outcome comes back and nothing is applied twice.
+pub fn Runtime.submit(rt: Runtime, id: str, r: domain.Request, token: Option<str>) -> domain.Outcome needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+    let e = enter(rt, id)?
+    defer put_back(rt, move e)
+    let answer = e.slot.with_mutex { mut s => try submit_in(rt, mut s, e.id, r, token) }
+    deliver(e)
+    let outcome = answer?
+    signal_work(rt)
+    outcome
+}
+
+priv fn submit_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, r: domain.Request, token: Option<str>) -> domain.Outcome needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let now = wake(rt, mut s, id)?
+    let commit = match allowed(try s.cells[0].kernel.decide(r, token, now))? {
+        .Replay(outcome) => return outcome.clone(),
+        .Store(commit) => commit.clone(),
+    }
+    match (try storage.LocalStore.commit(id, commit)) {
+        .Ok(_) => s.cells[0].accept(commit, now, rt.config),
+        .Err(e) => {
+            if recover(rt, mut s, id) is .None { fail store_failure(e) }
+            // The disk now says whether this operation is in. If so it is accepted like any other.
+            let found = allowed(try s.cells[0].kernel.ledger.find(r))?
+            if found is .None { fail store_failure(e) }
+        }
+    }
+    let outcome = commit.receipt.outcome.clone()
+    s.emit(.Committed { rev: outcome.rev, session: r.session.clone(), op_id: r.op_id.clone(), document_changed: outcome.document_changed })
+    outcome
+}
+
+/// Leases `target` to `session`, so that its next content edits are accepted.
+pub fn Runtime.acquire(rt: Runtime, id: str, target: domain.Target, session: str, owner: str) -> domain.Grant needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, Events } fails { Error } {
+    let token = random_name(rt)?
+    let e = enter(rt, id)?
+    defer put_back(rt, move e)
+    let answer = e.slot.with_mutex { mut s => try acquire_in(rt, mut s, e.id, target, session, owner, token) }
+    deliver(e)
+    answer?
+}
+
+priv fn acquire_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, target: domain.Target, session: str, owner: str, token: str) -> domain.Grant needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let now = wake(rt, mut s, id)?
+    let grant = allowed(try s.cells[0].kernel.acquire(target, session, owner, token, now))?
+    s.emit(.LeasesChanged)
+    grant
+}
+
+/// Extends a lease and returns how long it now lasts.
+pub fn Runtime.renew(rt: Runtime, id: str, target: domain.Target, session: str, token: str) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+    let e = enter(rt, id)?
+    defer put_back(rt, move e)
+    let answer = e.slot.with_mutex { mut s => try renew_in(rt, mut s, e.id, target, session, token) }
+    deliver(e)
+    answer?
+}
+
+priv fn renew_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, target: domain.Target, session: str, token: str) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let now = wake(rt, mut s, id)?
+    let left = allowed(try s.cells[0].kernel.renew(target, session, token, now))? - now
+    s.emit(.LeaseRenewed { target: target.key(), session: session.clone(), expires_in_ns: left })
+    left
+}
+
+pub fn Runtime.release(rt: Runtime, id: str, target: domain.Target, session: str, token: str) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+    let e = enter(rt, id)?
+    defer put_back(rt, move e)
+    let answer = e.slot.with_mutex { mut s => try release_in(rt, mut s, e.id, target, session, token) }
+    deliver(e)
+    answer?
+}
+
+priv fn release_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, target: domain.Target, session: str, token: str) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let now = wake(rt, mut s, id)?
+    allowed(try s.cells[0].kernel.release(target, session, token, now))?
+    s.emit(.LeasesChanged)
+}
+
+/// A presence heartbeat. It also keeps the presentation in memory.
+pub fn Runtime.touch(rt: Runtime, id: str, session: str, name: str, slide: Option<str>) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+    let e = enter(rt, id)?
+    defer put_back(rt, move e)
+    let answer = e.slot.with_mutex { mut s => try touch_in(rt, mut s, e.id, session, name, slide) }
+    deliver(e)
+    answer?
+}
+
+priv fn touch_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, session: str, name: str, slide: Option<str>) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let now = wake(rt, mut s, id)?
+    if allowed(try s.cells[0].kernel.touch(session, name, slide, now))? { s.emit(.PresenceChanged) }
+}
+
+/// The current state, waking the presentation if needed.
+pub fn Runtime.view(rt: Runtime, id: str) -> View needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+    let e = enter(rt, id)?
+    defer put_back(rt, move e)
+    let answer = e.slot.with_mutex { mut s => try view_in(rt, mut s, e.id) }
+    deliver(e)
+    answer?
+}
+
+priv fn view_in(rt: Runtime, mut s: Slot, id: domain.PresentationId) -> View needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let now = wake(rt, mut s, id)?
+    let leases: Vec<LeaseView> = []
+    for l in s.cells[0].kernel.leases.held {
+        if l.expires_ns > now {
+            leases.push(LeaseView { target: l.target.key(), owner: l.owner.clone(), session: l.session.clone(), expires_in_ns: l.expires_ns - now })
+        }
+    }
+    let presence: Vec<domain.Presence> = []
+    for p in s.cells[0].kernel.presence { if p.seen_ns + domain.PRESENCE_NS > now { presence.push(p.clone()) } }
+    View {
+        generation: s.cells[0].origin.generation.clone(),
+        epoch: s.epoch,
+        seq: s.seq,
+        state: s.cells[0].kernel.state.clone(),
+        leases: move leases,
+        presence: move presence,
+        status: status_of(s.cells[0]),
+    }
+}
+
+priv fn status_of(c: Cell) -> Status {
+    Status {
+        accepted_rev: c.rev(),
+        materialized_rev: c.file.done_rev,
+        ready: c.is_ready(),
+        materialization_error: c.file.error.clone(),
+        remote_synced_rev: c.mark.confirmed_rev(),
+        remote_error: c.remote.error.clone(),
+        diverged: c.mark.diverged.clone(),
+        restart_rev: c.restart_rev,
+    }
+}
+
+// Divergence -----------------------------------------------------------------------------------
+
+/// Which of two histories a presentation goes on with.
+@derive(std.Json, Eq, Copy, Show)
+pub enum Keep {
+    /// This volume's. Its next upload replaces the remote pointer.
+    @std.Json(rename_all: "kebab-case") Local,
+    /// The remote store's. It replaces what is on this volume.
+    Remote,
+}
+
+/// Decides about the foreign history `seen`, which [[Status.diverged]] or [[Event.Diverged]] named,
+/// and returns the revision the presentation goes on with. Nothing else ever does.
+///
+/// The other history stays in the remote store as a snapshot, though nothing points at it: with
+/// [[Keep.Remote]], the local one is uploaded first. If the remote pointer moved on since, this
+/// fails with [[Error.NotDiverged]] and the caller looks again at [[Status.diverged]]. If it is
+/// gone, there is nothing to take over: [[Keep.Remote]] fails the same way, and only
+/// [[Keep.Local]] is left. Until one of them succeeds nothing is uploaded. Both need the remote store.
+pub fn Runtime.reconcile(rt: Runtime, id: str, seen: domain.Pointer, keep: Keep) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+    let e = enter(rt, id)?
+    defer put_back(rt, move e)
+    let answer = e.slot.with_mutex { mut s => try reconcile_in(rt, mut s, e.id, seen, keep) }
+    deliver(e)
+    let rev = answer?
+    signal_work(rt)
+    rev
+}
+
+priv fn reconcile_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, seen: domain.Pointer, keep: Keep) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let now = wake(rt, mut s, id)?
+    let mark = s.cells[0].mark.clone()
+    if mark.diverged != .Some(seen.clone()) { fail Error.NotDiverged { at: mark.diverged.clone() } }
+    if s.remote_running { fail Error.Unavailable { reason: "an upload is just ending" } }
+    // The remote store may take its time to answer, and whoever writes the file would have to wait
+    // for this lock to report back.
+    if s.file_running { fail Error.Unavailable { reason: "the file is just being written" } }
+    check_unmoved(rt, mut s, id, seen, keep)?
+    match keep {
+        .Local => {
+            let epoch = s.epoch
+            if !set_mark(rt, mut s, id, epoch, storage.RemoteMark { replaces: [seen.clone()] }) { fail Error.Unavailable { reason: "the local volume could not record the decision" } }
+            for c in mut s.cells { c.remote = Lane { done_rev: 0, due_ns: now } }
+        }
+        .Remote => take_remote(rt, mut s, id, seen)?,
+    }
+    let rev = s.cells[0].rev()
+    s.emit(.Reconciled(rev))
+    rev
+}
+
+/// Fails unless the remote pointer is still the one that the caller decided about. If it names
+/// another snapshot now, that is noted, for the next decision. If it is gone the mark stays as it
+/// is, because nobody has chosen this volume's history yet.
+priv fn check_unmoved(rt: Runtime, mut s: Slot, id: domain.PresentationId, seen: domain.Pointer, keep: Keep) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let latest = storage.RemoteStore.get_latest(id) catch { e => fail remote_failure(e) }
+    let there: Option<domain.Pointer> = if latest is .Some(l) { .Some(l.at.clone()) } else { .None }
+    if there == .Some(seen.clone()) || (there is .None && keep is .Local) { return }
+    if there is .Some(_) {
+        let epoch = s.epoch
+        if !set_mark(rt, mut s, id, epoch, storage.RemoteMark { diverged: there.clone() }) { fail Error.Unavailable { reason: "the local volume could not record the remote pointer" } }
+    }
+    fail Error.NotDiverged { at: there }
+}
+
+/// Replaces the local history with the remote one, after putting the local one where it can be found.
+priv fn take_remote(rt: Runtime, mut s: Slot, id: domain.PresentationId, seen: domain.Pointer) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let theirs = fetch(id, seen)?
+    let ours = s.cells[0].kernel.snapshot(id, s.cells[0].origin).seal()
+    match (try storage.RemoteStore.put_snapshot(id, ours.at, std.bytes.of_str(ours.text))) {
+        .Ok(_) => (),
+        // It is there already. Make sure that it really is before giving up the other copy.
+        .Err(.PreconditionFailed) => { let _ = fetch(id, ours.at)? }
+        .Err(e) => fail remote_failure(e),
+    }
+    let mark = storage.RemoteMark.synced(seen)
+    if (try storage.LocalStore.replace(id, theirs, mark)) is .Err(e) {
+        // All or nothing was stored. Look which. Two branches of one history can have the same state
+        // at the same revision, reached by different requests, so only all of it together says so.
+        match (try storage.LocalStore.open(id)) {
+            .Ok(.Some(l)) if l == storage.Loaded.of(theirs, mark) => (),
+            _ => {
+                let _ = recover(rt, mut s, id)
+                fail store_failure(e)
+            }
+        }
+    }
+    // Leases, presence and events of the other history mean nothing here.
+    begin(mut s, storage.Loaded.of(theirs, mark), next_epoch(rt))
+}
+
+/// Stores how far replication got, for an upload claimed in activation `epoch`. False if the
+/// presentation was loaded anew since, or if the disk refused, after which it is reloaded.
+priv fn set_mark(rt: Runtime, mut s: Slot, id: domain.PresentationId, epoch: u64, mark: storage.RemoteMark) -> bool needs { storage.LocalStore, std.sys.Clock } {
+    if !s.may_note(epoch) { return false }
+    if (try storage.LocalStore.mark_remote(id, mark)) is .Err(_) {
+        if recover(rt, mut s, id) == .Some(true) { let rev = s.cells[0].rev(); s.emit(.Recovered(rev)) }
+        return false
+    }
+    s.note(mark)
+    true
+}

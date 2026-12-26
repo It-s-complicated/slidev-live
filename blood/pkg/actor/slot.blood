@@ -1,0 +1,318 @@
+namespace actor
+
+/// Notices that wait in a slot while an earlier one is being delivered.
+priv const MAX_OUTBOX: u64 = 256
+
+/// One presentation while it is in memory. Everything here ends with the activation.
+@derive(Eq, Show)
+pub struct Cell {
+    pub origin: domain.Origin,
+    pub kernel: domain.Kernel,
+    /// Writes `slides.md`.
+    pub file: Lane,
+    /// Uploads snapshots.
+    pub remote: Lane,
+    /// What the local volume knows about the remote copy.
+    pub mark: storage.RemoteMark,
+    pub last_used_ns: u64,
+    /// Woken only to finish an upload, and used by nobody since. It leaves right after, and its
+    /// `slides.md` waits until somebody asks for the presentation.
+    pub background: bool,
+    /// The last revision whose `slides.md` needed a preview restart. A preview started for an
+    /// older one has to be restarted, however many events its supervisor missed.
+    pub restart_rev: u64 = 0,
+    /// Impact of a write that reported a failure but may have replaced the file.
+    pub owed_impact: domain.PreviewImpact = .Unchanged,
+}
+
+/// The place in the registry that one presentation ID always maps to.
+///
+/// This is the protocol of the actor, with no I/O: which work may start, and what its result
+/// means. The runtime calls it only under the slot's lock. Files and uploads happen outside that
+/// lock, so the two `*_running` flags belong to the slot, not to the cell. They outlive a cell that
+/// is dropped after a disk error, and no second writer can start while the first is still out.
+@derive(Eq, Show)
+pub struct Slot {
+    /// Empty while hibernating, otherwise exactly one. A list because Blood can change an element
+    /// in place but not the payload of an `Option`.
+    pub cells: Vec<Cell>,
+    pub file_running: bool = false,
+    pub remote_running: bool = false,
+    /// The cell was dropped after a disk error, possibly with work left or with a write nobody
+    /// knows the fate of. The reaper wakes it again, so that neither depends on somebody opening it.
+    pub orphaned: bool = false,
+    /// The current activation, or the last one.
+    pub epoch: u64 = 0,
+    /// The newest event of that activation.
+    pub seq: u64 = 0,
+    /// Events to deliver once the lock is free.
+    pub outbox: Vec<Notice> = [],
+}
+
+/// Whether a preview can start from `slides.md`.
+@derive(std.Json, Eq, Show)
+pub enum Readiness {
+    /// The file on disk was just compared and shows revision `rev` of history `generation`, which
+    /// is the accepted one.
+    ///
+    /// A supervisor starts its preview from that file and remembers the source it read. A preview
+    /// that was started before `restart_rev`, or in another `epoch`, may miss something only a
+    /// restart brings: compare the remembered source with [[domain.requires_preview_restart]].
+    @std.Json(rename_all: "kebab-case") Ready { generation: str, epoch: u64, rev: u64, restart_rev: u64 },
+    /// Not yet. Ask again soon.
+    Pending { reason: str },
+}
+
+/// Source to write: the document at `rev`.
+@derive(Eq, Show)
+pub struct FileJob { pub epoch: u64, pub rev: u64, pub document: domain.Document }
+
+/// A snapshot to upload, and what is known about the remote copy so far.
+@derive(Eq, Show)
+pub struct UploadJob { pub epoch: u64, pub snapshot: domain.Sealed, pub mark: storage.RemoteMark }
+
+/// What became of a presentation that was asked to leave memory.
+@derive(Eq, Copy, Show)
+pub enum Rest {
+    Stays,
+    /// It left, with nothing to upload.
+    Clean,
+    /// It left with edits to upload, which are in its file and still have to be.
+    Behind,
+}
+
+/// A cell for a presentation that was just read from storage. Whether `slides.md` is current is
+/// unknown, so the file lane starts from zero; unchanged bytes are never rewritten.
+pub fn Cell.start(l: storage.Loaded, now_ns: u64) -> Cell {
+    Cell {
+        origin: l.origin.clone(),
+        kernel: domain.Kernel.load(l.origin.generation, l.state.clone(), l.ledger.clone()),
+        file: Lane { done_rev: 0, due_ns: now_ns },
+        remote: Lane { done_rev: l.remote.confirmed_rev(), due_ns: now_ns },
+        mark: l.remote.clone(),
+        last_used_ns: now_ns,
+        background: false,
+    }
+}
+
+pub fn Cell.rev(c: Cell) -> u64 { c.kernel.state.rev }
+
+/// Whether `slides.md` is known to show the accepted revision.
+pub fn Cell.is_ready(c: Cell) -> bool { !c.file.is_behind(c.rev()) && c.file.error is .None }
+
+/// Makes a stored commit current and schedules the work that follows from it.
+pub fn Cell.accept(mut c: Cell, commit: domain.Commit, now_ns: u64, config: Config) {
+    c.kernel.install(commit.clone())
+    c.note_change(now_ns, config)
+}
+
+priv fn Cell.note_change(mut c: Cell, now_ns: u64, config: Config) {
+    let rev = c.kernel.state.rev
+    c.file.note_change(rev, now_ns, config.materialize_delay_ns)
+    c.remote.note_change(rev, now_ns, config.replicate_delay_ns)
+}
+
+/// Replaces the kernel's durable part with what storage really holds after a failed write. Leases
+/// and presence live in this process and are still good. Says whether that is more than before.
+pub fn Cell.reload(mut c: Cell, l: storage.Loaded, now_ns: u64, config: Config) -> bool {
+    let before = c.kernel.state.rev
+    c.kernel.state = l.state.clone()
+    c.kernel.ledger = l.ledger.clone()
+    c.kernel.leases.prune(c.kernel.state.document)
+    c.mark = l.remote.clone()
+    let ahead = c.kernel.state.rev > before
+    if ahead { c.note_change(now_ns, config) }
+    ahead
+}
+
+/// Whether anything is left that this process could still do for the remote copy.
+pub fn Cell.wants_upload(c: Cell) -> bool { c.mark.is_behind(c.rev()) }
+
+/// Whether somebody is editing or watching.
+pub fn Cell.is_attended(c: Cell, now_ns: u64) -> bool {
+    for l in c.kernel.leases.held { if l.expires_ns > now_ns { return true } }
+    for p in c.kernel.presence { if p.seen_ns + domain.PRESENCE_NS > now_ns { return true } }
+    false
+}
+
+priv fn Cell.is_idle(c: Cell, now_ns: u64, config: Config) -> bool { c.background || now_ns >= c.last_used_ns + config.idle_ns }
+
+pub fn Slot.new() -> Slot { Slot { cells: [] } }
+
+pub fn Slot.is_hot(s: Slot) -> bool { s.cells.len() > 0 }
+
+/// Puts a freshly loaded presentation into the slot. `epoch` has never been used.
+pub fn Slot.start(mut s: Slot, l: storage.Loaded, epoch: u64, now_ns: u64) {
+    s.cells = [Cell.start(l, now_ns)]
+    s.epoch = epoch
+    s.seq = 0
+    // After a disk error, a write may be in that nobody could confirm.
+    if s.orphaned { s.emit(.Recovered(l.state.rev)) }
+    s.orphaned = false
+}
+
+/// Drops the cell because storage is not usable right now.
+pub fn Slot.orphan(mut s: Slot) {
+    s.cells = []
+    s.orphaned = true
+}
+
+/// Whether the slot holds nothing worth keeping.
+pub fn Slot.is_vacant(s: Slot) -> bool {
+    !s.is_hot() && !s.file_running && !s.remote_running && !s.orphaned && s.outbox.len() == 0
+}
+
+// Events ---------------------------------------------------------------------------------------
+
+/// Notes an event, to be delivered after the lock is released.
+pub fn Slot.emit(mut s: Slot, event: Event) { s.emit_as("", event) }
+
+priv fn Slot.emit_as(mut s: Slot, presentation: str, event: Event) {
+    s.seq += 1
+    let full = s.outbox.len() >= MAX_OUTBOX
+    if full { s.outbox = [] }
+    s.outbox.push(Notice { presentation: presentation.clone(), epoch: s.epoch, seq: s.seq, event: if full { .Lagged } else { event.clone() } })
+}
+
+/// Takes the events to deliver now.
+pub fn Slot.take_notices(mut s: Slot, id: domain.PresentationId) -> Vec<Notice> {
+    let out = std.mem.take(mut s.outbox)
+    for n in mut out { n.presentation = id.text().to_owned() }
+    out
+}
+
+// Hibernation ----------------------------------------------------------------------------------
+
+/// Whether the cell can be dropped: nobody used it for a while, and its work is done or has just
+/// failed. Dropping it loses nothing but leases and presence, because the local file has every
+/// accepted edit and says what is not uploaded. Waiting for the remote store, which `remote_down`
+/// says is not answering, is done better without holding memory and an open file.
+pub fn Slot.can_hibernate(s: Slot, now_ns: u64, remote_down: bool, config: Config) -> bool {
+    if !s.is_hot() || s.file_running || s.remote_running { return false }
+    let c = s.cells[0]
+    let written = c.background || !c.file.is_behind(c.rev()) || c.file.failures > 0
+    let uploaded = !c.wants_upload() || c.remote.failures > 0 || remote_down
+    c.is_idle(now_ns, config) && written && uploaded
+}
+
+/// Drops a cell that [[Slot.can_hibernate]].
+pub fn Slot.hibernate(mut s: Slot, now_ns: u64, remote_down: bool, config: Config) -> Rest {
+    if s.can_hibernate(now_ns, remote_down, config) { s.leave() } else { .Stays }
+}
+
+/// Drops the cell to make room, unless somebody needs it. It may leave work behind.
+pub fn Slot.evict(mut s: Slot, now_ns: u64) -> Rest {
+    if !s.is_hot() || s.file_running || s.remote_running || s.cells[0].is_attended(now_ns) { return .Stays }
+    s.leave()
+}
+
+priv fn Slot.leave(mut s: Slot) -> Rest {
+    let rest: Rest = if s.cells[0].wants_upload() { .Behind } else { .Clean }
+    s.cells = []
+    s.emit(.Hibernated)
+    rest
+}
+
+/// Starts waiting work of an idle presentation at once instead of after its gathering delay.
+pub fn Slot.expedite(mut s: Slot, now_ns: u64, config: Config) {
+    for c in mut s.cells {
+        if c.is_idle(now_ns, config) {
+            if c.file.failures == 0 && c.file.due_ns > now_ns { c.file.due_ns = now_ns }
+            if c.remote.failures == 0 && c.remote.due_ns > now_ns { c.remote.due_ns = now_ns }
+        }
+    }
+}
+
+// slides.md ------------------------------------------------------------------------------------
+
+/// Claims the next write of `slides.md`, if one is due and none is running.
+pub fn Slot.begin_file(mut s: Slot, now_ns: u64) -> Option<FileJob> {
+    for c in s.cells { if c.background || !c.file.is_behind(c.rev()) || now_ns < c.file.due_ns { return .None } }
+    s.claim_file()
+}
+
+/// Claims a write of `slides.md` right now, even if it should be current, unless one is running.
+pub fn Slot.claim_file(mut s: Slot) -> Option<FileJob> {
+    if s.file_running || !s.is_hot() { return .None }
+    s.file_running = true
+    .Some(FileJob { epoch: s.epoch, rev: s.cells[0].rev(), document: s.cells[0].kernel.state.document.clone() })
+}
+
+priv fn stronger(a: domain.PreviewImpact, b: domain.PreviewImpact) -> domain.PreviewImpact {
+    if a is .Restart || b is .Restart { .Restart } else if a is .HotReload || b is .HotReload { .HotReload } else { .Unchanged }
+}
+
+/// Reports a finished write and returns what the preview has to do about it. If the presentation was
+/// loaded anew meanwhile, the write says nothing about its revision, and the file is compared again.
+pub fn Slot.finish_file(mut s: Slot, job: FileJob, impact: domain.PreviewImpact, error: Option<str>, now_ns: u64, config: Config) -> domain.PreviewImpact {
+    let rev = job.rev
+    s.file_running = false
+    let total = impact
+    if job.epoch != s.epoch {
+        for c in mut s.cells { c.owed_impact = stronger(impact, c.owed_impact) }
+        return total
+    }
+    for c in mut s.cells {
+        total = stronger(impact, c.owed_impact)
+        match error {
+            .None => {
+                c.owed_impact = .Unchanged
+                if total is .Restart { c.restart_rev = rev }
+                c.file.succeed(rev, c.rev(), now_ns, config.materialize_delay_ns)
+            }
+            .Some(reason) => {
+                c.owed_impact = total
+                // The file was found to be something else than this revision, whatever was believed.
+                if !c.file.is_behind(rev) { c.file.done_rev = 0 }
+                c.file.fail(reason, now_ns, config)
+            }
+        }
+    }
+    s.emit(match error { .None => .Materialized { rev, impact: total }, .Some(reason) => .MaterializeFailed(reason.clone()) })
+    total
+}
+
+/// What to tell somebody who asked for the file and had it written by `job`, which is finished. An
+/// edit may have been accepted while it was written, and then the file is out of date already.
+pub fn Slot.readiness(s: Slot, job: FileJob) -> Readiness {
+    if !s.is_hot() || s.epoch != job.epoch { return .Pending("the presentation was loaded anew") }
+    let c = s.cells[0]
+    if c.is_ready() { return .Ready { generation: c.origin.generation.clone(), epoch: s.epoch, rev: c.rev(), restart_rev: c.restart_rev } }
+    .Pending(c.file.error.clone() ?? "a newer revision is still to be written")
+}
+
+// Uploads --------------------------------------------------------------------------------------
+
+/// Claims the next upload, if one is due and none is running.
+pub fn Slot.begin_upload(mut s: Slot, id: domain.PresentationId, now_ns: u64) -> Option<UploadJob> {
+    if s.remote_running || !s.is_hot() { return .None }
+    let c = s.cells[0]
+    if !c.wants_upload() || now_ns < c.remote.due_ns { return .None }
+    let job = UploadJob { epoch: s.epoch, snapshot: c.kernel.snapshot(id, c.origin).seal(), mark: c.mark.clone() }
+    s.remote_running = true
+    .Some(job)
+}
+
+/// Whether a mark from an upload claimed in activation `epoch` still belongs to what is here.
+pub fn Slot.may_note(s: Slot, epoch: u64) -> bool { s.is_hot() && s.epoch == epoch }
+
+/// Takes over a mark that the local volume has stored.
+pub fn Slot.note(mut s: Slot, mark: storage.RemoteMark) { for c in mut s.cells { c.mark = mark.clone() } }
+
+/// Reports a finished upload.
+pub fn Slot.finish_upload(mut s: Slot, ending: Ending, now_ns: u64, config: Config) {
+    s.remote_running = false
+    for c in mut s.cells {
+        // The mark on the volume decides, not the ending: a note that seemed to fail may be there.
+        c.remote.done_rev = c.mark.confirmed_rev()
+        match ending {
+            .Unreachable(reason) | .Failed(reason) if c.wants_upload() => c.remote.fail(reason, now_ns, config),
+            _ => c.remote.succeed(c.remote.done_rev, c.rev(), now_ns, config.replicate_delay_ns),
+        }
+    }
+    s.emit(match ending {
+        .Synced(at) => .Replicated(at.rev),
+        .Foreign(at) => .Diverged(at.clone()),
+        .Unreachable(reason) | .Failed(reason) => .ReplicateFailed(reason.clone()),
+    })
+}

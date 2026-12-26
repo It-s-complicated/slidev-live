@@ -1,0 +1,492 @@
+namespace domain.kernel_tests
+
+priv const S: u64 = 1_000_000_000
+
+priv fn fresh() -> domain.Kernel fails { domain.Reject } {
+    domain.Kernel.load("g", domain.State.create(domain.starter_document("Deck"))?, domain.Ledger.new())
+}
+
+priv fn request(op_id: str, session: str, move op: domain.Op) -> domain.Request {
+    domain.Request { op_id: op_id.clone(), session: session.clone(), op }
+}
+
+priv fn at_rev(rev: u64, move edit: domain.Edit) -> domain.Op { .Edit { guard: .Revision(rev), edit } }
+
+/// Decides and installs, the way the actor does when storage succeeds.
+priv fn run(mut k: domain.Kernel, r: domain.Request, token: Option<str>, now: u64) -> domain.Outcome fails { domain.Reject } {
+    match k.decide(r, token, now)? {
+        .Replay(outcome) => outcome.clone(),
+        .Store(commit) => {
+            let outcome = commit.receipt.outcome.clone()
+            k.install(commit.clone())
+            outcome
+        }
+    }
+}
+
+priv fn intro() -> domain.Target { .Entry("intro") }
+
+priv fn write_intro(version: u64, text: str) -> domain.Op {
+    .Edit { guard: .Version(version), edit: .UpdateEntry { id: "intro", body: .Markdown(text.clone()) } }
+}
+
+test "deciding changes nothing until the commit is installed" {
+    let k = fresh()?
+    let before = k.clone()
+    let d = k.decide(request("op1", "a", at_rev(1, .InsertSlide { id: "s2", layout: .None, before: .None })), .None, 0)?
+    assert d is .Store(_)
+    assert k == before
+}
+
+test "structural edits conflict once the document moved, but not after a proposal" {
+    let k = fresh()?
+    let _ = run(mut k, request("op1", "ai", proposal(1, "p1")), .None, 0)?
+    assert k.state.rev == 2 && k.state.document_rev == 1
+    let done = run(mut k, request("op2", "a", at_rev(1, .InsertSlide { id: "s2", layout: .None, before: .Some("cover") })), .None, 0)?
+    assert done.rev == 3 && k.state.document.slides[0].id == "s2"
+    let late = try run(mut k, request("op3", "b", at_rev(2, .DeleteSlide("s2"))), .None, 0)
+    assert late is .Err(.RevisionConflict { expected: 2, actual: 3 })
+}
+
+test "versions move only for what changed and never repeat" {
+    let k = fresh()?
+    let _ = run(mut k, request("op1", "a", at_rev(1, .CreateEntry { id: "e", body: .Markdown("x") })), .None, 0)?
+    assert k.state.document.version_of(.Entry("e")) == .Some(2) && k.state.document.version_of(intro()) == .Some(1)
+    let _ = run(mut k, request("op2", "a", at_rev(2, .DeleteEntry("e"))), .None, 0)?
+    let _ = run(mut k, request("op3", "a", at_rev(3, .CreateEntry { id: "e", body: .Markdown("x") })), .None, 0)?
+    assert k.state.document.version_of(.Entry("e")) == .Some(4)
+}
+
+test "a content edit needs a live lease and the current version" {
+    let k = fresh()?
+    assert (try run(mut k, request("op1", "a", write_intro(1, "x")), .None, 0)) is .Err(.LeaseLost { .. })
+    let grant = k.acquire(intro(), "a", "Ada", "t1", 0)?
+    assert grant.version == 1
+    assert (try k.acquire(intro(), "b", "Bo", "t2", 0)) is .Err(.LeaseHeld { .. })
+    assert (try run(mut k, request("op2", "b", write_intro(1, "x")), .Some("t1"), 0)) is .Err(.LeaseLost { .. })
+    assert run(mut k, request("op3", "a", write_intro(1, "x")), .Some("t1"), 0)?.rev == 2
+    assert (try run(mut k, request("op4", "a", write_intro(1, "y")), .Some("t1"), 0)) is .Err(.VersionConflict { expected: 1, actual: 2, .. })
+    // The lease ends at its expiry instant, for its holder and for everybody else.
+    assert (try run(mut k, request("op5", "a", write_intro(2, "y")), .Some("t1"), 15 * S)) is .Err(.LeaseLost { .. })
+    assert (try k.renew(intro(), "a", "t1", 15 * S)) is .Err(.LeaseLost { .. })
+    let _ = k.acquire(intro(), "b", "Bo", "t2", 15 * S)?
+}
+
+test "renewing extends a lease and releasing frees it" {
+    let k = fresh()?
+    let _ = k.acquire(intro(), "a", "Ada", "t1", 0)?
+    assert k.renew(intro(), "a", "t1", 10 * S)? == 25 * S
+    assert k.leases.holder(intro(), 20 * S) is .Some(_)
+    assert (try k.release(intro(), "a", "other", 20 * S)) is .Err(.LeaseLost { .. })
+    k.release(intro(), "a", "t1", 20 * S)?
+    assert k.leases.holder(intro(), 20 * S) is .None
+}
+
+test "a live lease keeps out everybody, the holder's own session included" {
+    let k = fresh()?
+    let _ = k.acquire(intro(), "a", "Ada", "t1", 0)?
+    // Another tab, or somebody who read the session off the screen.
+    assert (try k.acquire(intro(), "a", "Ada", "t2", S)) is .Err(.LeaseHeld { owner: "Ada", .. })
+    let _ = k.renew(intro(), "a", "t1", S)?
+    assert run(mut k, request("op1", "a", write_intro(1, "x")), .Some("t1"), S)?.rev == 2
+    let _ = k.acquire(intro(), "a", "Ada", "t2", 16 * S)?
+    assert (try k.renew(intro(), "a", "t1", 16 * S)) is .Err(.LeaseLost { .. })
+}
+
+priv fn write_notes(version: u64, text: str) -> domain.Op {
+    .Edit { guard: .Version(version), edit: .UpdateNotes { slide: "cover", notes: text.clone() } }
+}
+
+test "arranging a slide and writing its notes do not disturb each other" {
+    let k = fresh()?
+    let grant = k.acquire(.Notes("cover"), "a", "Ada", "t1", 0)?
+    let _ = run(mut k, request("op1", "b", at_rev(1, .SetLayout { slide: "cover", layout: .Some(.TwoCols) })), .None, 0)?
+    let _ = run(mut k, request("op2", "b", at_rev(2, .RemovePlacement("cover-intro"))), .None, 0)?
+    let _ = run(mut k, request("op3", "a", write_notes(grant.version, "Hello")), .Some("t1"), 0)?
+    let cover = k.state.document.slides[0]
+    assert cover.version == 3 && cover.notes_version == 4 && cover.notes == "Hello"
+    assert (try run(mut k, request("op4", "a", write_notes(1, "Again")), .Some("t1"), 0)) is .Err(.VersionConflict { target: "notes:cover", expected: 1, actual: 4 })
+}
+
+test "nobody can delete what another session is editing" {
+    let k = fresh()?
+    let _ = run(mut k, request("op1", "a", at_rev(1, .InsertSlide { id: "s2", layout: .None, before: .None })), .None, 0)?
+    let _ = k.acquire(.Notes("s2"), "b", "Bo", "t1", 0)?
+    assert (try run(mut k, request("op2", "a", at_rev(2, .DeleteSlide("s2"))), .None, 0)) is .Err(.LeaseHeld { .. })
+    let _ = run(mut k, request("op3", "b", at_rev(2, .DeleteSlide("s2"))), .None, 0)?
+    assert k.leases.held.len() == 0
+}
+
+test "a retry returns the first outcome, even without its lease" {
+    let k = fresh()?
+    let _ = k.acquire(intro(), "a", "Ada", "t1", 0)?
+    let r = request("op1", "a", write_intro(1, "x"))
+    let first = run(mut k, r, .Some("t1"), 0)?
+    let after = k.clone()
+    assert run(mut k, r, .None, 60 * S)? == first
+    assert k == after
+    assert (try run(mut k, request("op1", "a", write_intro(1, "y")), .Some("t1"), 0)) is .Err(.OpIdReused { .. })
+    assert (try run(mut k, request("op1", "b", write_intro(1, "x")), .Some("t1"), 0)) is .Err(.OpIdReused { .. })
+}
+
+test "the ledger is bounded and a forgotten retry conflicts instead of applying twice" {
+    let k = fresh()?
+    let first = request("op1", "a", at_rev(1, .CreateEntry { id: "e", body: .Markdown("x") }))
+    let _ = run(mut k, first, .None, 0)?
+    for i in 0..domain.LEDGER_MAX_OPS {
+        let edit: domain.Edit = .SetDeck { title: "t${i}", theme: .Default, default_layout: .Default }
+        let _ = run(mut k, request("next${i}", "a", at_rev(k.state.rev, edit)), .None, 0)?
+    }
+    assert k.ledger.receipts.len() == domain.LEDGER_MAX_OPS && k.ledger.receipts[0].op_id == "next0"
+    let rev = k.state.rev
+    assert (try run(mut k, first, .None, 0)) is .Err(.RevisionConflict { .. })
+    assert k.state.rev == rev
+}
+
+priv fn proposal(generation: u64, id: str) -> domain.Op {
+    let edit: domain.Edit = .UpdateEntry { id: "intro", body: .Markdown("# ${id} ${generation}") }
+    .Propose { generation, draft: domain.Draft { id: id.clone(), author: "assistant", note: "shorter", base_rev: 1, guard: .Version(1), edit } }
+}
+
+/// What somebody who reads proposal `id` now would send back.
+priv fn read(k: domain.Kernel, id: str) -> domain.ProposalRef fails { std.NotFound } {
+    match k.state.proposal(id) { .Some(p) => p.name_in(k.history), .None => fail std.NotFound {} }
+}
+
+test "a stale proposal cannot be accepted and an accepted one disappears" {
+    let k = fresh()?
+    let _ = run(mut k, request("op1", "ai", proposal(1, "p1")), .None, 0)?
+    let _ = run(mut k, request("op2", "ai", proposal(2, "p2")), .None, 0)?
+    let (first, second) = (read(k, "p1")?, read(k, "p2")?)
+    let _ = k.acquire(intro(), "b", "Bo", "t1", 0)?
+    assert (try run(mut k, request("op3", "a", .AcceptProposal(first.clone())), .None, 0)) is .Err(.LeaseHeld { .. })
+    let accepted = run(mut k, request("op4", "a", .AcceptProposal(first)), .None, 20 * S)?
+    assert accepted.document_changed && k.state.proposals.len() == 1
+    assert (try run(mut k, request("op5", "a", .AcceptProposal(second.clone())), .None, 20 * S)) is .Err(.ProposalStale { .. })
+    let _ = run(mut k, request("op6", "a", .DiscardProposal(second)), .None, 20 * S)?
+    assert k.state.proposals.len() == 0
+    assert (try run(mut k, request("op7", "ai", proposal(3, "p3")), .None, 20 * S)) is .Err(.ProposalStale { .. })
+}
+
+test "approving a proposal never applies another one with the same ID" {
+    let k = fresh()?
+    let _ = run(mut k, request("op1", "ai", proposal(1, "p")), .None, 0)?
+    // A reviewer reads generation 1. Meanwhile it is discarded and replaced.
+    let seen = read(k, "p")?
+    let _ = run(mut k, request("op2", "b", .DiscardProposal(seen.clone())), .None, 0)?
+    let _ = run(mut k, request("op3", "ai", proposal(2, "p")), .None, 0)?
+    let now = read(k, "p")?
+    assert seen.generation == 1 && now.generation == 2
+    refuses(mut k, seen, now)
+    let _ = run(mut k, request("op4", "a", .AcceptProposal(now)), .None, 0)?
+    assert k.state.document.entries[0].body == .Markdown("# p 2")
+}
+
+/// Neither accepting nor discarding `seen` touches the proposal that is there instead.
+priv fn refuses(mut k: domain.Kernel, seen: domain.ProposalRef, there: domain.ProposalRef) needs { std.test.Asserts } {
+    let before = k.clone()
+    for late in [domain.Op.AcceptProposal(seen.clone()), .DiscardProposal(seen.clone())] {
+        assert (try run(mut k, request("late", "a", late.clone()), .None, 0)) == .Err(.ProposalReplaced { expected: seen.clone(), actual: there.clone() })
+    }
+    assert k == before
+}
+
+/// The first proposal of a presentation, always with the same ID and for the same version.
+priv fn suggestion(op_id: str, text: str) -> domain.Request {
+    let edit: domain.Edit = .UpdateEntry { id: "intro", body: .Markdown(text.clone()) }
+    request(op_id, "ai", .Propose { generation: 1, draft: domain.Draft { id: "p", author: "assistant", note: "", base_rev: 1, guard: .Version(1), edit } })
+}
+
+test "approving a proposal never applies the one of a history that replaced it" {
+    let ours = fresh()?
+    let _ = run(mut ours, suggestion("op1", "# Same"), .None, 0)?
+    let seen = read(ours, "p")?
+    // The other history has the same counters, and even the same request.
+    let theirs = domain.Kernel.load("g2", domain.State.create(domain.starter_document("Deck"))?, domain.Ledger.new())
+    let _ = run(mut theirs, suggestion("op1", "# Same"), .None, 0)?
+    let there = read(theirs, "p")?
+    assert there == domain.ProposalRef { history: "g2", ..seen.clone() }
+    refuses(mut theirs, seen, there)
+    assert run(mut theirs, request("op2", "a", .AcceptProposal(there)), .None, 0)?.document_changed
+}
+
+test "approving a proposal never applies one that was written after a volume was lost" {
+    // Both continue from the same uploaded snapshot, so every counter repeats.
+    let uploaded = fresh()?
+    let lost = uploaded.clone()
+    let _ = run(mut lost, suggestion("op1", "# Reviewed"), .None, 0)?
+    let seen = read(lost, "p")?
+    // A new request, with new content or the old one, or the old request ID for something else.
+    for (op_id, text) in [("op2", "# Other"), ("op2", "# Reviewed"), ("op1", "# Other")] {
+        let k = uploaded.clone()
+        let _ = run(mut k, suggestion(op_id, text), .None, 0)?
+        let there = read(k, "p")?
+        assert there.id == seen.id && there.generation == seen.generation && there.history == seen.history
+        refuses(mut k, seen, there)
+    }
+    // Only the very same request brings back what was reviewed.
+    let same = uploaded.clone()
+    let _ = run(mut same, suggestion("op1", "# Reviewed"), .None, 0)?
+    let _ = run(mut same, request("op3", "a", .AcceptProposal(seen)), .None, 0)?
+    assert same.state.document.entries[0].body == .Markdown("# Reviewed")
+}
+
+test "forgotten proposal operations cannot be repeated" {
+    let k = fresh()?
+    k.limits.ops = 2
+    let propose = request("op1", "ai", proposal(1, "p"))
+    let _ = run(mut k, propose, .None, 0)?
+    let discard = request("op2", "a", .DiscardProposal(read(k, "p")?))
+    let _ = run(mut k, discard, .None, 0)?
+    let _ = run(mut k, request("op3", "ai", proposal(2, "p")), .None, 0)?
+    let _ = run(mut k, request("op4", "ai", proposal(3, "q")), .None, 0)?
+    assert k.ledger.receipts.len() == 2 && k.ledger.receipts[0].op_id == "op3"
+    let before = k.clone()
+    assert (try run(mut k, propose, .None, 0)) is .Err(.ProposalConflict { expected: 1, actual: 4 })
+    assert (try run(mut k, discard, .None, 0)) is .Err(.ProposalReplaced { .. })
+    assert k == before
+}
+
+test "a forgotten edit that changed nothing changes nothing again" {
+    let k = fresh()?
+    k.limits.ops = 1
+    let same = request("op1", "a", at_rev(1, .SetDeck { title: "Deck", theme: .Default, default_layout: .Default }))
+    let _ = run(mut k, same, .None, 0)?
+    let _ = run(mut k, request("op2", "ai", proposal(1, "p")), .None, 0)?
+    let document = k.state.document.clone()
+    assert !run(mut k, same, .None, 0)?.document_changed
+    assert k.state.document == document && k.state.document_rev == 1
+}
+
+priv fn long(n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push("x") }
+    out
+}
+
+test "waiting proposals are bounded in bytes, not only in number" {
+    let k = fresh()?
+    let refused = false
+    for i in 1..=domain.MAX_PROPOSALS {
+        let edit: domain.Edit = .UpdateEntry { id: "intro", body: .Markdown(long(domain.MAX_TEXT)) }
+        let draft = domain.Draft { id: "p${i}", author: "assistant", note: "", base_rev: 1, guard: .Version(1), edit }
+        match (try run(mut k, request("op${i}", "ai", .Propose { generation: i, draft }), .None, 0)) {
+            .Ok(_) => (),
+            .Err(r) => { assert r == .Limit { what: "proposals", max: domain.MAX_PROPOSAL_BYTES }; refused = true; break }
+        }
+    }
+    assert refused && std.json.encode(k.state.proposals).len() <= domain.MAX_PROPOSAL_BYTES
+    k.state.validate()?
+}
+
+test "the ledger counts outcomes, and an outsized receipt is refused" {
+    let k = fresh()?
+    k.limits.bytes = 1_500
+    let _ = run(mut k, request("op1", "a", at_rev(1, .SetLayout { slide: "cover", layout: .Some(.TwoCols) })), .None, 0)?
+    for i in 0..20u64 {
+        let edit: domain.Edit = .InsertPlacement { id: "a-placement-with-a-rather-long-identifier-number-${i}", entry: "intro", slide: "cover", slot: .Right, before: .None }
+        let _ = run(mut k, request("add${i}", "a", at_rev(k.state.rev, edit)), .None, 0)?
+        let held: u64 = 0
+        for x in k.ledger.receipts { held += x.bytes(); assert x.bytes() >= x.op_id.len() + x.payload.len() + std.json.encode(x.outcome).len() }
+        assert held <= 1_500
+    }
+    let drop = request("drop", "a", at_rev(k.state.rev, .SetLayout { slide: "cover", layout: .None }))
+    k.limits.bytes = 1_000
+    let before = k.clone()
+    // A tiny request, but its outcome names twenty placements.
+    assert (try run(mut k, drop, .None, 0)) is .Err(.Limit { what: "receipt", .. })
+    assert k == before
+    k.limits.bytes = domain.LEDGER_MAX_BYTES
+    assert run(mut k, drop, .None, 0)?.removed_placements.len() == 20
+}
+
+test "a request too long to store is refused before it is looked at" {
+    let k = fresh()?
+    let edit: domain.Edit = .UpdateEntry { id: "intro", body: .Markdown(long(domain.MAX_REQUEST)) }
+    assert (try k.decide(request("op1", "a", .Edit { guard: .Version(1), edit }), .None, 0)) is .Err(.Limit { what: "request", .. })
+}
+
+/// A kernel with a waiting proposal, a changed document and three receipts.
+priv fn used() -> domain.Kernel fails { domain.Reject } {
+    let k = fresh()?
+    let _ = run(mut k, request("op1", "ai", proposal(1, "p")), .None, 0)?
+    let _ = run(mut k, request("op2", "a", at_rev(2, .InsertSlide { id: "s2", layout: .None, before: .None })), .None, 0)?
+    let _ = run(mut k, request("op3", "ai", proposal(2, "q")), .None, 0)?
+    k
+}
+
+/// A kernel whose receipts settle one proposal, bring another and remove placements.
+priv fn settled() -> domain.Kernel fails { domain.Reject, std.NotFound } {
+    let k = fresh()?
+    let _ = run(mut k, request("op1", "ai", proposal(1, "p")), .None, 0)?
+    let _ = run(mut k, request("op2", "a", .AcceptProposal(read(k, "p")?)), .None, 0)?
+    let _ = run(mut k, request("op3", "a", at_rev(3, .InsertPlacement { id: "again", entry: "intro", slide: "cover", slot: .Default, before: .None })), .None, 0)?
+    let _ = run(mut k, request("op4", "a", at_rev(4, .InsertSlide { id: "s2", layout: .None, before: .None })), .None, 0)?
+    let _ = run(mut k, request("op5", "a", at_rev(5, .DeleteSlide("cover"))), .None, 0)?
+    assert k.ledger.receipts[4].outcome.removed_placements.len() == 2 && k.ledger.receipts[4].outcome.unplaced_entries == ["intro"]
+    k
+}
+
+/// Rewrites the request of receipt `at`, which stays consistent with its operation ID.
+priv fn rewrite(mut k: domain.Kernel, at: u64, change: (mut domain.Request) -> () from {}) fails { std.json.Bad } {
+    let r = std.json.decode<domain.Request>(k.ledger.receipts[at].payload)?
+    change(mut r)
+    k.ledger.receipts[at].payload = r.payload()
+}
+
+priv fn is_sound(k: domain.Kernel) -> bool {
+    let origin = domain.Origin { generation: "g", op_id: "create", title: "Deck" }
+    (try domain.check_aggregate(origin, k.state, k.ledger)).is_ok()
+}
+
+test "a loaded aggregate has to be one the kernel could have written" {
+    assert is_sound(fresh()?) && is_sound(used()?)
+    for i in 0..18u64 {
+        let k = used()?
+        match i {
+            0 => k.state.document.deck.version = 0,
+            1 => k.state.document.slides[0].notes_version = 4,
+            2 => k.state.document_rev = 0,
+            3 => k.state.document_rev = 5,
+            4 => k.state.next_proposal = 2,
+            5 => k.state.next_proposal = 9,
+            6 => k.state.proposals[1].generation = 1,
+            7 => k.state.proposals[0].draft.id = "q",
+            8 => k.state.proposals[1] = moved(k.state.proposals[1], 4)?,
+            9 => k.state.proposals[0].draft.guard = .Revision(1),
+            10 => k.state.rev = 5,
+            11 => k.ledger = domain.Ledger.new(),
+            12 => k.ledger.receipts[0].op_id = "op2",
+            13 => k.ledger.receipts[0].payload = k.ledger.receipts[1].payload.clone(),
+            14 => k.ledger.receipts[1].outcome.rev = 2,
+            15 => k.ledger.receipts[1].outcome.document_changed = false,
+            16 => k.ledger.receipts[0].payload = "{",
+            _ => { let first = k.ledger.receipts[0].clone(); k.ledger.receipts.push(first) }
+        }
+        std.test.assert_eq("damage ${i}", is_sound(k), false)
+    }
+}
+
+/// `p` as if its author had read revision `rev`.
+priv fn moved(p: domain.Proposal, rev: u64) -> domain.Proposal fails { domain.Reject, std.NotFound } {
+    let k = fresh()?
+    k.state.next_proposal = p.generation
+    k.state.rev = rev
+    let _ = run(mut k, request(p.op_id, "ai", .Propose { generation: p.generation, draft: domain.Draft { base_rev: rev, ..p.draft.clone() } }), .None, 0)?
+    match k.state.proposal(p.draft.id) { .Some(x) => x, .None => fail std.NotFound {} }
+}
+
+test "a stored proposal has to be older than the presentation, and unaltered" {
+    for i in 0..7u64 {
+        let k = used()?
+        match i {
+            // Its own revision at the earliest, so the one it was based on is older still.
+            0 => {
+                k.state.proposals[1] = moved(k.state.proposals[1], 4)?
+                let draft = k.state.proposals[1].draft.clone()
+                rewrite(mut k, 2) { mut r => r.op = .Propose { generation: 2, draft: draft.clone() } }?
+            }
+            1 => k.state.proposals[0].draft.note = "longer",
+            2 => k.state.proposals[0].checksum = "1",
+            3 => k.state.proposals[0].checksum = "",
+            4 => k.state.proposals[0].op_id = "op9",
+            5 => k.state.proposals[0].op_id = "not an id",
+            // Everything about the proposal is right, but this is not what the request said.
+            _ => k.state.proposals[1] = moved(k.state.proposals[1], 1)?,
+        }
+        if i < 6 { std.test.assert_eq("damage ${i}", (try k.state.validate()).is_err(), true) }
+        std.test.assert_eq("damage ${i}", is_sound(k), i == 6)
+    }
+}
+
+test "receipts have to be ones the kernel could have written" {
+    assert is_sound(settled()?)
+    for i in 0..19u64 {
+        let k = if i < 5 { used()? } else { settled()? }
+        let first = k.ledger.receipts[0].outcome.clone()
+        match i {
+            0 => rewrite(mut k, 0) { mut r => r.session = "" }?,
+            1 => rewrite(mut k, 1) { mut r => r.session = "two words" }?,
+            // The generations of proposals follow each other, and end where the next one starts.
+            2 => rewrite(mut k, 0) { mut r => if r.op is .Propose { draft, .. } { r.op = .Propose { generation: 2, draft: draft.clone() } } }?,
+            3 => rewrite(mut k, 2) { mut r => if r.op is .Propose { draft, .. } { r.op = .Propose { generation: 3, draft: draft.clone() } } }?,
+            // One that was never settled cannot be gone.
+            4 => { k.state.proposals = [] }
+            // Settled in another history, never made, or not what was proposed.
+            5 => rewrite(mut k, 1) { mut r => if r.op is .AcceptProposal(p) { r.op = .AcceptProposal(domain.ProposalRef { history: "g2", ..p.clone() }) } }?,
+            6 => rewrite(mut k, 1) { mut r => if r.op is .AcceptProposal(p) { r.op = .AcceptProposal(domain.ProposalRef { generation: 2, ..p.clone() }) } }?,
+            7 => rewrite(mut k, 1) { mut r => if r.op is .AcceptProposal(p) { r.op = .AcceptProposal(domain.ProposalRef { generation: 0, ..p.clone() }) } }?,
+            8 => rewrite(mut k, 1) { mut r => if r.op is .AcceptProposal(p) { r.op = .AcceptProposal(domain.ProposalRef { checksum: "1", ..p.clone() }) } }?,
+            // Settled twice.
+            9 => { let op = std.json.decode<domain.Request>(k.ledger.receipts[1].payload)?.op; rewrite(mut k, 2) { mut r => r.op = op.clone() }? }
+            // Settled, and waiting all the same.
+            10 => k.state.proposals = used()?.state.proposals.slice(0, 1),
+            // A proposal alone changes nothing, and neither does an edit that changed nothing.
+            11 => k.ledger.receipts[0].outcome = domain.Outcome { document_changed: true, ..first },
+            12 => k.ledger.receipts[0].outcome.removed_placements = ["cover-intro"],
+            13 => k.ledger.receipts[4].outcome.removed_placements = ["cover-intro", "cover-intro"],
+            14 => k.ledger.receipts[4].outcome.removed_placements = ["cover-intro", "a b"],
+            15 => k.ledger.receipts[4].outcome.removed_placements = [""],
+            16 => k.ledger.receipts[4].outcome.unplaced_entries = ["intro", "intro"],
+            17 => k.ledger.receipts[4].outcome.unplaced_entries = ["../intro"],
+            _ => k.ledger.receipts[4].outcome.removed_placements = [],
+        }
+        std.test.assert_eq("damage ${i}", is_sound(k), false)
+    }
+}
+
+test "a damaged generation that nothing can follow is refused like any other" {
+    let most = std.u64.MAX
+    for i in 0..5u64 {
+        let k = if i < 3 { used()? } else { settled()? }
+        match i {
+            // The newest proposal, which is looked at first, and one before it.
+            0 => rewrite(mut k, 2) { mut r => if r.op is .Propose { draft, .. } { r.op = .Propose { generation: std.u64.MAX, draft: draft.clone() } } }?,
+            1 => rewrite(mut k, 0) { mut r => if r.op is .Propose { draft, .. } { r.op = .Propose { generation: std.u64.MAX, draft: draft.clone() } } }?,
+            2 => k.state.proposals[1].generation = most,
+            3 => rewrite(mut k, 0) { mut r => if r.op is .Propose { draft, .. } { r.op = .Propose { generation: std.u64.MAX, draft: draft.clone() } } }?,
+            _ => rewrite(mut k, 1) { mut r => if r.op is .AcceptProposal(p) { r.op = .AcceptProposal(domain.ProposalRef { generation: std.u64.MAX, ..p.clone() }) } }?,
+        }
+        let origin = domain.Origin { generation: "g", op_id: "create", title: "Deck" }
+        std.test.assert_eq("damage ${i}", (try domain.check_aggregate(origin, k.state, k.ledger)) is .Err(.Invalid { .. }), true)
+    }
+}
+
+test "changing a layout reports what it removed" {
+    let k = fresh()?
+    let ops: Vec<domain.Edit> = [
+        .SetLayout { slide: "cover", layout: .Some(.TwoCols) },
+        .CreateEntry { id: "side", body: .Markdown("x") },
+        .InsertPlacement { id: "p", entry: "side", slide: "cover", slot: .Right, before: .None },
+    ]
+    for i in 0..ops.len() { let _ = run(mut k, request("op${i}", "a", at_rev(k.state.rev, ops[i].clone())), .None, 0)? }
+    let out = run(mut k, request("last", "a", at_rev(k.state.rev, .SetLayout { slide: "cover", layout: .None })), .None, 0)?
+    assert out.removed_placements == ["p"] && out.unplaced_entries == ["side"]
+}
+
+test "moving slides and placements keeps identity and order" {
+    let k = fresh()?
+    let ops: Vec<domain.Edit> = [
+        .InsertSlide { id: "b", layout: .None, before: .None },
+        .InsertSlide { id: "c", layout: .None, before: .None },
+        .MoveSlide { id: "c", before: .Some("cover") },
+        .MovePlacement { id: "cover-intro", slide: "b", slot: .Default, before: .None },
+        .InsertPlacement { id: "again", entry: "intro", slide: "b", slot: .Default, before: .Some("cover-intro") },
+    ]
+    for i in 0..ops.len() { let _ = run(mut k, request("op${i}", "a", at_rev(k.state.rev, ops[i].clone())), .None, 0)? }
+    let d = k.state.document
+    assert d.slides[0].id == "c" && d.slides[1].id == "cover" && d.slides[2].id == "b"
+    assert d.slides[2].placements[0].id == "again" && d.slides[2].placements[1].id == "cover-intro"
+    let itself = request("bad", "a", at_rev(k.state.rev, .MoveSlide { id: "b", before: .Some("b") }))
+    assert (try k.decide(itself, .None, 0)) is .Err(.Invalid { .. })
+}
+
+test "presence reports only changes others can see" {
+    let k = fresh()?
+    assert k.touch("a", "Ada", .None, 0)?
+    assert !k.touch("a", "Ada", .None, 5 * S)?
+    assert k.touch("a", "Ada", .Some("cover"), 6 * S)?
+    assert k.touch("b", "Bo", .None, 40 * S)?
+    assert k.presence.len() == 1
+    assert !k.expire_presence(69 * S) && k.expire_presence(70 * S) && k.presence.len() == 0
+}

@@ -1,0 +1,165 @@
+namespace domain
+
+/// Accepted operations remembered for retries.
+pub const LEDGER_MAX_OPS: u64 = 256
+
+/// Bytes of receipts the ledger keeps before it forgets its oldest operations.
+pub const LEDGER_MAX_BYTES: u64 = 1_048_576
+
+/// How much a [[Ledger]] remembers.
+@derive(Eq, Copy, Show)
+pub struct LedgerLimits {
+    pub ops: u64 = LEDGER_MAX_OPS,
+    pub bytes: u64 = LEDGER_MAX_BYTES,
+}
+
+/// One accepted operation: the exact request bytes and the outcome a retry gets back.
+@derive(std.Json, Eq, Show)
+pub struct Receipt {
+    pub op_id: str,
+    pub payload: str,
+    pub outcome: Outcome,
+}
+
+/// The newest receipts, oldest first, one for each of the newest revisions without a gap.
+///
+/// A retry gets its first outcome back for as long as its receipt is here: for at least the last
+/// [[LEDGER_MAX_OPS]] operations, or fewer if together they exceed [[LEDGER_MAX_BYTES]].
+///
+/// Forgetting an older one is safe, because every operation that changed something also broke its
+/// own guard. A later retry is refused, never applied twice:
+///
+/// - an edit moved the revision or the version it names;
+/// - a proposal used up the generation it names, so a discarded one cannot come back;
+/// - accepting or discarding removed the generation it names, and no other proposal gets it again.
+///
+/// Only an edit that changed nothing can be accepted a second time, and it changes nothing again.
+@derive(std.Json, Eq, Show)
+pub struct Ledger { pub receipts: Vec<Receipt> }
+
+pub fn Ledger.new() -> Ledger { Ledger { receipts: [] } }
+
+/// The bytes that identify a request: who asked for what. The lease token is not part of a
+/// [[Request]], so a retry after a reconnect still matches and no token is ever stored.
+pub fn Request.payload(r: Request) -> str { std.json.encode(r) }
+
+/// What a receipt occupies: its request, and an outcome that names everything the operation removed.
+pub fn Receipt.bytes(r: Receipt) -> u64 {
+    // The numbers, field names and punctuation of an outcome take at most this much.
+    let n = r.op_id.len() + r.payload.len() + 160
+    for id in r.outcome.removed_placements { n += id.len() + 3 }
+    for id in r.outcome.unplaced_entries { n += id.len() + 3 }
+    n
+}
+
+/// The first outcome of `r`, `.None` if it is new, or a refusal if its ID was used for
+/// something else. The comparison is on the full payload, so there is no hash to collide.
+pub fn Ledger.find(l: Ledger, r: Request) -> Option<Outcome> fails { Reject } {
+    for x in l.receipts {
+        if x.op_id == r.op_id {
+            if x.payload != r.payload() { fail Reject.OpIdReused { op_id: r.op_id.clone() } }
+            return .Some(x.outcome.clone())
+        }
+    }
+    .None
+}
+
+/// The operation IDs of the oldest receipts that have to go to make room for `next`.
+pub fn Ledger.displaced(l: Ledger, next: Receipt, limits: LedgerLimits) -> Vec<str> {
+    let bytes = next.bytes()
+    for x in l.receipts { bytes += x.bytes() }
+    let count = l.receipts.len() + 1
+    let out: Vec<str> = []
+    for x in l.receipts {
+        if count <= limits.ops && bytes <= limits.bytes { break }
+        bytes -= x.bytes()
+        count -= 1
+        out.push(x.op_id.clone())
+    }
+    out
+}
+
+/// Adds a receipt and forgets the oldest ones, which `displaced` names.
+pub fn Ledger.record(mut l: Ledger, move receipt: Receipt, displaced: Vec<str>) {
+    if displaced.len() > 0 { l.receipts = l.receipts.slice(displaced.len(), l.receipts.len()) }
+    l.receipts.push(receipt)
+}
+
+/// Fails unless this can be the ledger of `s` in `history`: one receipt for each of its newest
+/// revisions, each with the request it names and an outcome such a request can have.
+pub fn Ledger.validate(l: Ledger, s: State, history: str) fails { Reject } {
+    let n = l.receipts.len()
+    if n > LEDGER_MAX_OPS { fail Reject.Limit { what: "receipts", max: LEDGER_MAX_OPS } }
+    // Revision 1 is the creation, which has no receipt. Every later one brought its own.
+    if n > s.rev - 1 || (n == 0 && s.rev > 1) { fail invalid("receipts", "the ledger does not fit the revision") }
+    let bytes: u64 = 0
+    let seen: Set<str> = Set.new()
+    let requests: Vec<Request> = []
+    for i in 0..n {
+        let x = l.receipts[i]
+        check_id(x.op_id, "op_id")?
+        if !seen.insert(x.op_id.clone()) { fail Reject.AlreadyExists { kind: "receipt", id: x.op_id.clone() } }
+        let rev = s.rev - (n - 1 - i)
+        if x.outcome.rev != rev { fail invalid("receipts", "the ledger has a gap") }
+        if x.outcome.document_changed && rev > s.document_rev || !x.outcome.document_changed && rev == s.document_rev {
+            fail invalid("receipts", "an outcome disagrees with the document")
+        }
+        bytes += x.bytes()
+        if bytes > LEDGER_MAX_BYTES { fail Reject.Limit { what: "receipts", max: LEDGER_MAX_BYTES } }
+        let r = std.json.decode<Request>(x.payload) catch { std.json.Bad { .. } => fail invalid("receipts", "a request is not valid JSON") }
+        if r.op_id != x.op_id { fail invalid("receipts", "a receipt names another request") }
+        check_id(r.session, "session")?
+        check_outcome(x.outcome, r.op)?
+        requests.push(r)
+    }
+    check_generations(requests, s, history)?
+}
+
+/// Fails unless `op` can have had this outcome.
+priv fn check_outcome(o: Outcome, op: Op) fails { Reject } {
+    check_distinct(o.removed_placements, "placement")?
+    check_distinct(o.unplaced_entries, "entry")?
+    let removes = o.removed_placements.len() > 0
+    if o.document_changed && op is .Propose { .. } | .DiscardProposal { .. } { fail invalid("receipts", "a proposal alone does not change the document") }
+    // An entry leaves the slides only with its last placement.
+    if (removes && !o.document_changed) || (o.unplaced_entries.len() > 0 && !removes) { fail invalid("receipts", "an outcome contradicts itself") }
+}
+
+priv fn check_distinct(ids: Vec<str>, kind: str) fails { Reject } {
+    let seen: Set<str> = Set.new()
+    for id in ids {
+        check_id(id, kind)?
+        if !seen.insert(id.clone()) { fail Reject.AlreadyExists { kind: kind.clone(), id: id.clone() } }
+    }
+}
+
+/// Fails unless `requests`, the newest ones, account for the proposals of `s`: they used one
+/// generation after the other up to [[State.next_proposal]], and each of those proposals either
+/// waits or was settled once.
+priv fn check_generations(requests: Vec<Request>, s: State, history: str) fails { Reject } {
+    let waiting: Map<u64, Proposal> = Map.new()
+    for p in s.proposals { waiting.insert(p.generation, p.clone()) }
+    let settled: Map<u64, ProposalRef> = Map.new()
+    let odd = invalid("receipts", "the requests do not fit the proposals")
+    // Going back in time, the next generation as it was after the request at hand.
+    let next = s.next_proposal
+    for i in 1..=requests.len() {
+        let r = requests[requests.len() - i]
+        match r.op {
+            .AcceptProposal { proposal } | .DiscardProposal { proposal } => {
+                let g = proposal.generation
+                if proposal.history != history || g == 0 || g >= next || waiting.contains(g) || settled.contains(g) { fail odd.clone() }
+                settled.insert(g, proposal.clone())
+            }
+            .Propose { generation, draft } => {
+                // Below `next` first: a damaged generation may be the largest number there is.
+                if generation == 0 || generation >= next || generation + 1 != next { fail odd.clone() }
+                next = generation
+                let p = Proposal.new(generation, r.op_id, draft)
+                let known = waiting.lookup(generation) == .Some(p.clone()) || settled.lookup(generation) == .Some(p.name_in(history))
+                if !known { fail odd.clone() }
+            }
+            .Edit { .. } => (),
+        }
+    }
+}

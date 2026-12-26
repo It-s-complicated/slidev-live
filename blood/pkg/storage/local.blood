@@ -1,0 +1,133 @@
+namespace storage
+
+/// Why local storage could not answer.
+@derive(Eq, Show)
+pub enum StoreError {
+    /// The disk refused, is full or is locked. After a failed write nobody knows whether it
+    /// landed: open the presentation again and look.
+    Unavailable { reason: str },
+    /// The file is damaged or not ours. Never repaired or replaced automatically, because it may
+    /// hold the only copy of an acknowledged edit.
+    Corrupt { reason: str },
+    /// The stored revision is not the one this write builds on: somebody else wrote.
+    Conflict { expected: u64 },
+    /// The presentation is not open, or another task is using it.
+    NotOpen,
+}
+
+/// What this volume knows about the remote copy, kept next to the data it describes. A remote
+/// pointer that none of this explains was written by somebody else.
+@derive(std.Json, Eq, Show)
+pub struct RemoteMark {
+    /// The newest snapshot known to be complete in the remote store and pointed at.
+    pub confirmed: Option<domain.Pointer> = .None,
+    /// The newest snapshot this volume may have pointed the remote store at. Written before the
+    /// pointer. While it differs from `confirmed`, that request may still land at any time.
+    pub intent: Option<domain.Pointer> = .None,
+    /// A foreign pointer. Uploading has stopped, across restarts, until somebody decides.
+    pub diverged: Option<domain.Pointer> = .None,
+    /// Pointers to overtake with the next upload, and never to take for a good copy: the foreign one
+    /// somebody decided to replace, and pointers of this volume's own whose snapshot turned out to
+    /// be damaged or missing. The remote store may still name one of them, or be about to.
+    pub replaces: Vec<domain.Pointer> = [],
+}
+
+/// The mark of a volume whose newest upload was `at`.
+pub fn RemoteMark.synced(at: domain.Pointer) -> RemoteMark { RemoteMark { confirmed: .Some(at.clone()), intent: .Some(at.clone()) } }
+
+/// The newest revision that survives losing this volume, or 0.
+pub fn RemoteMark.confirmed_rev(m: RemoteMark) -> u64 { if m.confirmed is .Some(p) { p.rev } else { 0 } }
+
+/// Whether a volume at `rev` has something to upload and may.
+pub fn RemoteMark.is_behind(m: RemoteMark, rev: u64) -> bool { m.diverged is .None && m.confirmed_rev() < rev }
+
+/// Whether this volume accounts for the remote pointer `p`. Equal revisions prove nothing: the
+/// generation and the content have to be the same too.
+pub fn RemoteMark.explains(m: RemoteMark, p: domain.Pointer) -> bool {
+    m.confirmed == .Some(p.clone()) || m.intent == .Some(p.clone()) || m.replaces.contains(p)
+}
+
+/// Fails unless this can be the mark of a volume that holds `history` up to `rev`.
+priv fn RemoteMark.check(m: RemoteMark, history: str, rev: u64) fails { StoreError } {
+    let known: Vec<domain.Pointer> = m.replaces.clone()
+    for p in [m.confirmed.clone(), m.intent.clone(), m.diverged.clone()] { if p is .Some(at) { known.push(at.clone()) } }
+    for at in known { if !at.is_well_formed() { fail unfit("it names no snapshot") } }
+    if m.diverged is .Some(_) {
+        // Finding another history voids everything known before, and only a decision ends that.
+        if known.len() > 1 { fail unfit("it is both diverged and not") }
+        return
+    }
+    for p in [m.confirmed.clone(), m.intent.clone()] {
+        let .Some(at) = p else { continue }
+        if at.generation != history { fail unfit("it belongs to another history") }
+        if at.rev > rev { fail unfit("it is ahead of the presentation") }
+        if m.replaces.contains(at) { fail unfit("it both trusts and distrusts a pointer") }
+    }
+    let .Some(confirmed) = m.confirmed else { return }
+    // Whatever is confirmed was noted as an intent first. One revision has one content.
+    let ordered = if m.intent is .Some(intent) { confirmed.rev < intent.rev || confirmed == intent } else { false }
+    if !ordered { fail unfit("what is confirmed was never intended") }
+}
+
+priv fn unfit(why: str) -> StoreError { StoreError.Corrupt { reason: "the remote mark does not fit: ${why}" } }
+
+/// What a presentation's local file holds.
+@derive(Eq, Show)
+pub struct Loaded {
+    pub origin: domain.Origin,
+    pub state: domain.State,
+    pub ledger: domain.Ledger,
+    pub remote: RemoteMark,
+}
+
+/// What a snapshot becomes on a volume.
+pub fn Loaded.of(s: domain.Snapshot, remote: RemoteMark) -> Loaded {
+    Loaded { origin: s.origin.clone(), state: s.state.clone(), ledger: s.ledger.clone(), remote: remote.clone() }
+}
+
+/// Fails unless everything loaded belongs together. In particular, a mark ahead of the state would
+/// claim that edits are uploaded which are not, and so would one that names other content at the
+/// revision of the state.
+pub fn Loaded.validate(l: Loaded, id: domain.PresentationId) fails { StoreError } {
+    match (try domain.check_aggregate(l.origin, l.state, l.ledger)) {
+        .Ok(_) => (),
+        .Err(r) => fail StoreError.Corrupt { reason: "$r" },
+    }
+    l.remote.check(l.origin.generation, l.state.rev)?
+    // Whatever is confirmed at this revision is the intent too, so that one says it for both.
+    if l.remote.intent is .Some(at) && at.rev == l.state.rev && at != l.pointer(id) { fail unfit("it names other content at this revision") }
+}
+
+/// The name of the snapshot that presentation `id` has while it holds `l`.
+priv fn Loaded.pointer(l: Loaded, id: domain.PresentationId) -> domain.Pointer {
+    domain.Snapshot { format: domain.SNAPSHOT_FORMAT, presentation: id.text().to_owned(), origin: l.origin.clone(), state: l.state.clone(), ledger: l.ledger.clone() }.seal().at
+}
+
+/// Local durable storage, one independent file per presentation.
+///
+/// Every write is durable when it returns. After any error the presentation is closed, and
+/// [[LocalStore.open]] reads back whatever really was stored. One task at a time may use a
+/// presentation; the actor's per-presentation lock guarantees that, and a second user is refused
+/// with [[StoreError.NotOpen]] instead of being interleaved.
+pub shareable service LocalStore {
+    /// Opens or reopens a presentation and validates all of it. `.None` if this volume has never
+    /// stored it.
+    fn open(id: domain.PresentationId) -> Option<Loaded> fails { StoreError };
+    /// Stores a presentation this volume does not have yet, new or copied from the remote store.
+    fn seed(id: domain.PresentationId, snapshot: domain.Snapshot, remote: RemoteMark) fails { StoreError };
+    /// Stores another history over an open presentation: all of it or nothing.
+    fn replace(id: domain.PresentationId, snapshot: domain.Snapshot, remote: RemoteMark) fails { StoreError };
+    /// Stores one accepted operation: state, receipt and log entry together or not at all.
+    fn commit(id: domain.PresentationId, commit: domain.Commit) fails { StoreError };
+    fn mark_remote(id: domain.PresentationId, mark: RemoteMark) fails { StoreError };
+    fn close(id: domain.PresentationId);
+    /// Up to `limit` presentations on this volume whose IDs sort after `after`, in order.
+    fn list(after: str, limit: u64) -> Vec<domain.PresentationId> fails { StoreError };
+    /// Like [[LocalStore.list]], but only presentations that may be behind, which takes no longer
+    /// the more others there are. None that [[LocalStore.is_behind]] is left out, provided that was
+    /// asked about each of them once since the volume was last cut off from power.
+    fn list_behind(after: str, limit: u64) -> Vec<domain.PresentationId> fails { StoreError };
+    /// Whether the remote store lacks something of this presentation and may get it. This reads the
+    /// mark, corrects what [[LocalStore.list_behind]] says, and leaves the presentation closed.
+    fn is_behind(id: domain.PresentationId) -> bool fails { StoreError };
+}
