@@ -2,10 +2,10 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { createServer } from 'node:http'
-import { text } from 'node:stream/consumers'
+import { buffer } from 'node:stream/consumers'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 const tmp = await mkdtemp((process.env.TMPDIR || '/var/tmp') + '/live-smoke-')
@@ -14,11 +14,22 @@ const origin = 'http://127.0.0.1:39720', preview = 'http://127.0.0.1:39722'
 const objects = new Map(), calls = []
 const occupied = createServer((_, res) => res.writeHead(503).end())
 const delayed = Promise.withResolvers()
+const slowViewers = Promise.withResolvers()
+let activeViewers = 0, stallReady, deliverReady, manifestFailure, frozenLatest
 const latest = '/mock/presentations/demo/latest'
 const store = createServer(async (req, res) => {
   calls.push(req.method + ' ' + req.url)
   const old = objects.get(req.url)
   if (req.method === 'GET') {
+    if (req.url === manifestFailure) {
+      manifestFailure = null
+      return res.writeHead(503).end()
+    }
+    if (req.url.startsWith('/mock/presentations/slow-viewer-')) {
+      if (++activeViewers === 4) slowViewers.resolve()
+      await sleep(1750)
+      activeViewers--
+    }
     if (req.url === '/mock/presentations/slow/latest') {
       delayed.resolve()
       await sleep(1750)
@@ -29,7 +40,17 @@ const store = createServer(async (req, res) => {
   if (old ? req.headers['if-match'] !== old.etag : req.headers['if-none-match'] !== '*')
     return res.writeHead(412).end()
   const etag = '"' + calls.length + '"'
-  objects.set(req.url, { etag, body: await text(req) })
+  if (req.url === frozenLatest) return res.writeHead(503).end()
+  if (req.url === stallReady) {
+    const body = await buffer(req)
+    deliverReady = () => {
+      assert.equal(req.headers['if-match'], objects.get(req.url).etag)
+      objects.set(req.url, { etag, body })
+    }
+    stallReady = null
+    return res.destroy()
+  }
+  objects.set(req.url, { etag, body: await buffer(req) })
   res.writeHead(200, { etag }).end()
 })
 store.listen(0, '127.0.0.1')
@@ -38,9 +59,12 @@ const env = { PATH: process.env.PATH, TMPDIR: tmp, S3_ENDPOINT: 'http://127.0.0.
   AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test', AWS_REGION: 'test', CELLD_BUCKET: 's3://mock' }
 let child
 const localEnv = { PATH: env.PATH, TMPDIR: tmp }
-async function start({ data = 'data', runner, proxy = false, remote = true, disposable = false } = {}) {
+async function start({ data = 'data', runner, builder, publicViewers, proxy = false, remote = true, disposable = false } = {}) {
   const args = ['--listen', '127.0.0.1:39720', '--data-dir', tmp + '/' + data,
     '--preview-port-start', '39721', '--preview-port-end', '39722']
+  args.push('--artifacts-dir', tmp + '/' + data + '-artifacts')
+  if (builder) args.push('--slidev-build', builder)
+  if (publicViewers) args.push('--public-viewers')
   if (!disposable) args.push('--workspace-dir', tmp + '/work')
   if (runner === 'off') args.push('--no-preview')
   else if (runner) args.push('--slidev-runner', runner)
@@ -97,12 +121,20 @@ try {
   await mkdir(tmp + '/work/sibling', { recursive: true })
   await symlink(tmp + '/work', tmp + '/alias')
   for (const flags of [
+    ['--data-dir', tmp, '--workspace-dir', '/var/tmp/other-work'],
+    ['--artifacts-dir', tmp, '--workspace-dir', '/var/tmp/other-work'],
     ['--data-dir', tmp + '/work', '--workspace-dir', tmp + '/work/deck'],
     ['--data-dir', tmp + '/alias/db', '--workspace-dir', tmp + '/work'],
     ['--data-dir', tmp + '/work', '--workspace-dir', tmp + '/alias'],
+    ['--workspace-dir', tmp + '/work', '--artifacts-dir', tmp + '/alias/build'],
+    ['--data-dir', tmp + '/db', '--artifacts-dir', tmp + '/db/r'],
     ['--listen', '127.0.0.1:3045'], ['--trust-proxy-header', 'Host', '--public-origin', origin],
     ['--trust-proxy-header', 'X User', '--public-origin', origin], ['--public-origin', 'https://bad.example/path'],
   ]) assert.equal(spawnSync(binary, flags, { env, timeout: 2000 }).status, 2, flags.join(' '))
+  for (const flag of ['--data-dir', '--artifacts-dir', '--workspace-dir']) {
+    assert.equal(spawnSync(binary, [flag, tmp + '/work'], { env: { ...env, TMPDIR: tmp + '/alias' }, timeout: 2000 }).status, 2)
+  }
+  assert.equal(spawnSync(binary, [], { env: { ...env, TMPDIR: resolve('..') }, timeout: 2000 }).status, 2)
   console.log('PASS rejected overlapping paths, listen port, malformed trust header and public origin')
   await writeFile(tmp + '/pnpm-workspace.yaml', 'packages: [work/*]\n')
   occupied.listen(39721, '127.0.0.1')
@@ -191,6 +223,14 @@ try {
   assert(ms < 250, 'blocked reactor for ' + ms + 'ms')
   await slow
   console.log('PASS health and resident snapshot during 1750ms S3 read in ' + Math.round(ms) + 'ms')
+  const rush = Promise.all(Array.from({ length: 6 }, (_, i) => fetch(origin + '/v/slow-viewer-' + i, { headers })))
+  await Promise.race([slowViewers.promise, rush.then(() => { throw Error('missing concurrent viewer reads') })])
+  const startRead = performance.now()
+  await Promise.all([fetch(origin + '/healthz').then(r => r.json()), api('p/demo/snapshot', user, null, 200, headers).then(r => r.json())])
+  const elapsed = performance.now() - startRead
+  assert(elapsed < 100, 'viewer pool starved editor for ' + elapsed + 'ms')
+  assert((await rush).every(r => r.status === 404))
+  console.log('PASS health and resident editor during six slow viewers in ' + Math.round(elapsed) + 'ms')
   objects.set('/mock/presentations/broken/latest', { etag: '"bad"', body: '{}' })
   const broken = await api('p/broken/snapshot', user, null, 503, headers)
   assert.match((await broken.json()).message, /Damaged/)
@@ -226,6 +266,8 @@ try {
   await stop('SIGTERM')
   assert.deepEqual(await workspaces(), [])
   await slowPreview()
+  await publications()
+  await publicationFaults()
 } finally {
   occupied.close()
   if (child?.exitCode === null) await stop('SIGTERM')
@@ -366,4 +408,510 @@ async function slowPreview() {
   for (const line of before) assert.throws(() => process.kill(Number(line.split(' ')[1]), 0), { code: 'ESRCH' })
   await stop('SIGTERM')
   console.log('PASS simultaneous unresponsive children, responsive health, reap and reserved ports')
+}
+
+async function publications() {
+  const builder = tmp + '/builder.mjs'
+  await writeFile(builder, `
+    if (process.argv[3].includes('-r2-g')) process.exit(1)
+    await import(${JSON.stringify(resolve('scripts/slidev-build.mjs'))})
+  `)
+  await start({ data: 'publishing', builder })
+  const viewer = '/v/show/1'
+  const get = (path, method = 'GET', headers = {}) => fetch(origin + path, { method, headers, redirect: 'manual' })
+  const redirect = async () => {
+    const res = await get(viewer)
+    assert.equal(res.status, 302)
+    assert.equal(res.headers.get('cache-control'), 'no-store')
+    assert.equal(res.headers.get('location'), pinned + '1')
+  }
+  assert.equal((await get(viewer)).status, 404)
+  const user = await (await api('sessions', null, {}, 201)).json()
+  await api('decks', user, { op_id: 'start', id: 'show', title: 'Ready demo' }, 201)
+  const stream = events(user, 'show')
+  const initial = await until(stream, x => x.preview.preview_state === 'Ready')
+  const { generation } = initial.view
+  let pid, pinned
+  const send = (body, code) => api('p/show/commands', user, body, code)
+  const publish = { publish: { op_id: 'first', expected_rev: 1, expected_generation: generation } }
+  const { chromium } = await import('playwright-core')
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
+  try {
+    const editor = await browser.newPage()
+    await editor.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: value => { window.copied = value } } })
+    })
+    editor.setDefaultTimeout(20000)
+    await editor.goto(origin + '/p/show')
+    await editor.locator('#publish:enabled').waitFor()
+    const frame = editor.frameLocator('#stage iframe')
+    await frame.getByText('New presentation', { exact: true }).first().waitFor()
+    pid = await (await send(publish, 202)).json()
+    assert.equal(pid.split('~')[0], 'pub-1-r1-g' + generation)
+    assert.match(pid, /~\d+$/)
+    pinned = '/v/show/r/' + pid + '/'
+    await until(stream, x => x.view.publications.history[0]?.status === 'Building')
+    await editor.locator('#build').getByText('Building…').waitFor()
+    const t = performance.now()
+    const target = { entry: { id: 'intro' } }
+    const { token } = await (await send({ acquire: { target } })).json()
+    const edit = { 'update-entry': { id: 'intro', body: { markdown: { text: '# Live revision two' } } } }
+    await send({ submit: { generation, op_id: 'update', token, op: { edit: { guard: { version: { version: 1 } }, edit } } } })
+    assert.equal((await get('/healthz')).status, 200)
+    const ms = performance.now() - t
+    assert(ms < 1000, 'health and live editing blocked for ' + ms)
+    const changed = await until(stream, x => x.view.state.rev === 2)
+    assert.equal(changed.view.publications.history[0].status, 'Building')
+    assert.equal(await (await send(publish, 202)).json(), pid)
+    await frame.getByText('Live revision two', { exact: true }).first().waitFor()
+    console.log('PASS HTTP health, lease and edit during build in ' + Math.round(ms) + 'ms, real preview shows rev 2')
+    const result = await until(stream, x => x.view.publications.history[0]?.status.Ready || x.view.publications.history[0]?.status.Failed)
+    assert.equal(result.view.publications.ready_publication_id, pid, JSON.stringify(result.view.publications))
+    await redirect()
+    assert.equal((await get('/v/show')).headers.get('location'), pinned + '1')
+    assert.equal((await get(pinned.slice(0, -1))).headers.get('location'), pinned)
+    assert.equal((await get(pinned)).status, 200)
+    assert.equal((await get(pinned + 'presenter/1')).status, 200)
+    for (const suffix of ['0', 'foo', 'missing.js', 'assets/nothing.css', 'x.map', 'manifest.json'])
+      assert.equal((await get(pinned + suffix)).status, 404, suffix)
+    for (const suffix of ['%2fetc', 'assets//x']) assert([400, 404].includes((await get(pinned + suffix)).status))
+    assert.equal((await get(viewer, 'POST')).status, 405)
+    const html = await get(pinned + '1')
+    assert.equal(html.headers.get('cache-control'), 'public, max-age=60')
+    assert.match(await html.text(), /slidev:version/)
+    const page = await browser.newPage()
+    const assets = [], errors = []
+    page.on('response', r => { if (/\.(css|js)$/.test(r.url())) assets.push(r) })
+    page.on('pageerror', e => errors.push(e.message))
+    await page.goto(origin + viewer)
+    await page.getByText('New presentation', { exact: true }).first().waitFor()
+    assert.equal(page.url(), origin + pinned + '1')
+    for (const type of ['.js', '.css']) assert(assets.some(r => r.url().endsWith(type)))
+    for (const r of assets) {
+      assert(r.url().startsWith(origin + pinned + 'assets/'), r.url())
+      assert.equal(r.status(), 200)
+      assert.equal(r.headers()['cache-control'], 'public, max-age=31536000, immutable')
+      assert.equal(r.headers()['x-content-type-options'], 'nosniff')
+    }
+    for (const [label, target] of [['Share Ready Link', viewer], ['Pinned Link', pinned + '1']]) {
+      await editor.getByText(label, { exact: true }).click()
+      assert.equal(await editor.evaluate(() => window.copied), origin + target)
+    }
+    const attempts = []
+    await editor.route('**/api/p/show/commands', async route => {
+      const body = route.request().postDataJSON()
+      if (!body.publish) return route.continue()
+      attempts.push(body.publish)
+      if (attempts.length === 1) {
+        assert.equal((await route.fetch()).status(), 202)
+        return route.abort()
+      }
+      return route.continue()
+    })
+    await editor.locator('#publish').click()
+    const retry = editor.getByRole('button', { name: 'Retry Publish' })
+    await retry.waitFor()
+    const title = { 'set-deck': { title: 'After lost response', theme: 'default', default_layout: 'default' } }
+    await send({ submit: { generation, op_id: 'advance', token: null, op: { edit: { guard: { revision: { rev: 2 } }, edit: title } } } })
+    await editor.waitForFunction(() => document.getElementById('title').value === 'After lost response')
+    await retry.click()
+    await editor.getByRole('button', { name: 'Publish Ready' }).waitFor()
+    assert.equal(attempts.length, 2)
+    assert.deepEqual(attempts[0], attempts[1])
+    assert.equal(attempts[1].expected_rev, 2)
+    assert.equal((await (await api('p/show/snapshot', user)).json()).view.publications.history.length, 2)
+    console.log('PASS Chromium publish retry reuses original operation and guards')
+    await until(stream, x => x.view.publications.history[1]?.status.Failed)
+    await editor.getByText('Slidev build failed', { exact: true }).waitFor()
+    await redirect()
+    await page.reload()
+    await page.getByText('New presentation', { exact: true }).first().waitFor()
+    assert.deepEqual(errors, [])
+    console.log('PASS real static Slidev HTML, ' + assets.length + ' Chromium JS/CSS responses, failed rev 2 preserves ready rev 1')
+    await stream.return()
+  } finally { await browser.close() }
+  await stop('SIGTERM')
+  await start({ data: 'viewer', runner: 'off', proxy: true })
+  assert.equal((await get(viewer)).status, 401)
+  assert.equal((await get(pinned + '1')).status, 401)
+  const privatePage = await get(pinned + '1', 'GET', { 'X-User': 'Ada' })
+  assert.equal(privatePage.status, 200)
+  assert.equal(privatePage.headers.get('cache-control'), 'private, no-store')
+  await stop('SIGTERM')
+  await start({ data: 'viewer', runner: 'off', proxy: true, publicViewers: true })
+  const offset = calls.length
+  await redirect()
+  assert.equal((await get(pinned + '1', 'HEAD')).status, 200)
+  assert.match(await (await get(pinned + '1')).text(), /slidev:version/)
+  const png = [...objects.keys()].find(k => k.startsWith('/mock/presentations/show/builds/') && k.endsWith('.png'))
+  const binary = await get(pinned + png.split('/' + pid + '/')[1])
+  assert.deepEqual(Buffer.from(await binary.arrayBuffer()), objects.get(png).body)
+  assert(calls.slice(offset).every(k => /^GET \/mock\/presentations\/show\/(ready\.json|builds\/)/.test(k)))
+  assert.deepEqual(await readdir(tmp + '/viewer').catch(e => e.code === 'ENOENT' ? [] : Promise.reject(e)), [])
+  const headers = { 'X-User': 'Ada' }
+  const session = await (await api('sessions', null, {}, 201, headers)).json()
+  const restored = await (await api('p/show/snapshot', session, null, 200, headers)).json()
+  assert.equal(restored.view.publications.ready_publication_id, pid)
+  assert(restored.view.publications.history[1].status.Failed)
+  await stop('SIGTERM')
+  console.log('PASS authenticated and public viewer policy, cold binary S3 assets, no actor DB or latest reads, snapshot restore')
+}
+
+async function eventually(read, what) {
+  for (let i = 0; i < 250; i++) {
+    const value = await read()
+    if (value) return value
+    await sleep(50)
+  }
+  throw Error('timeout waiting for ' + what)
+}
+
+async function publicationFaults() {
+  const builder = tmp + '/stub.mjs', slow = tmp + '/slow.mjs'
+  await writeFile(builder, `
+    import { mkdir, readFile, writeFile } from 'node:fs/promises'
+    const dir = process.argv[2]
+    await mkdir(dir + '/dist')
+    await writeFile(dir + '/dist/index.html', await readFile(dir + '/slides.md'))
+    console.log('["index.html"]')
+  `)
+  await writeFile(slow, `
+    import { writeFile } from 'node:fs/promises'
+    await writeFile(${JSON.stringify(tmp + '/started')}, JSON.stringify([process.pid, process.argv[2]]))
+    await new Promise(resolve => setTimeout(resolve, 4000))
+    await import('./stub.mjs')
+  `)
+  let user
+  async function boot(data, script = builder, remote = true) {
+    await start({ data, runner: 'off', builder: script, remote })
+    user = await (await api('sessions', null, {}, 201)).json()
+  }
+  const create = (id, title) => api('decks', user, { id, title, op_id: 'create' }, 201)
+  const snapshot = async id => (await (await api('p/' + id + '/snapshot', user)).json()).view
+  const send = (id, body, status) => api('p/' + id + '/commands', user, body, status)
+  async function publish(id, op_id) {
+    const { generation, state } = await snapshot(id)
+    return (await send(id, { publish: { op_id, expected_rev: state.rev, expected_generation: generation } }, 202)).json()
+  }
+  const settled = (id, pid) => eventually(async () => {
+    const view = await snapshot(id)
+    const p = view.publications.history.find(x => x.pub_id === pid)
+    assert(!p?.status.Failed, JSON.stringify(p))
+    return view.publications.ready_publication_id === pid
+  }, pid)
+  const get = path => fetch(origin + '/v/' + path, { redirect: 'manual' })
+  const pin = (id, pid) => id + '/r/' + pid + '/1'
+  const redirect = async (id, pid) => assert.equal((await get(id)).headers.get('location'), '/v/' + pin(id, pid))
+  const started = () => eventually(() => readFile(tmp + '/started', 'utf8').then(JSON.parse).catch(() => null), 'slow build')
+  const absent = path => assert.rejects(stat(path), { code: 'ENOENT' })
+  for (const signal of ['SIGTERM', 'SIGKILL']) {
+    const id = signal.toLowerCase()
+    await rm(tmp + '/started', { force: true })
+    await boot(id, slow, false)
+    await create(id, signal)
+    const pid = await publish(id, 'resume')
+    const [processId, scratch] = await started()
+    if (signal === 'SIGTERM') {
+      const t = performance.now()
+      await stop(signal)
+      const elapsed = performance.now() - t
+      assert(elapsed < 1500, 'slow shutdown ' + elapsed)
+      assert.throws(() => process.kill(processId, 0), { code: 'ESRCH' })
+      await absent(scratch)
+      console.log('PASS SIGTERM interrupted four-second build in ' + Math.round(elapsed) + 'ms')
+    } else {
+      const exited = once(child, 'exit')
+      child.kill(signal)
+      await exited
+      child = null
+      await eventually(async () => {
+        try {
+          process.kill(processId, 0)
+          // A container init may defer collecting an already-dead orphan.
+          return (await readFile('/proc/' + processId + '/stat', 'utf8')).includes(') Z ')
+        } catch (e) { return ['ESRCH', 'ENOENT'].includes(e.code) }
+      }, 'orphaned builder shutdown')
+      await stat(scratch + '/slides.md')
+    }
+    await boot(id, builder, false)
+    await absent(scratch)
+    await settled(id, pid)
+    await redirect(id, pid)
+    await stop('SIGTERM')
+    console.log('PASS ' + signal + ' scratch cleanup and SQLite recovery')
+  }
+  await boot('late')
+  await create('late', 'Delayed')
+  const a = await publish('late', 'a')
+  await settled('late', a)
+  stallReady = '/mock/presentations/late/ready.json'
+  const b = await publish('late', 'b')
+  await eventually(() => deliverReady, 'dropped conditional PUT')
+  manifestFailure = '/mock/presentations/late/builds/' + b + '/manifest.json'
+  await eventually(() => !manifestFailure, 'manifest retry after dropped PUT')
+  assert((await snapshot('late')).publications.history[1].status.Promoting)
+  await redirect('late', a)
+  deliverReady()
+  await redirect('late', b)
+  assert.equal((await get(pin('late', b))).status, 200)
+  await settled('late', b)
+  await stop('SIGTERM')
+  await boot('cold-late')
+  await redirect('late', b)
+  const offset = calls.length
+  const pages = await Promise.all(Array.from({ length: 4 }, () => get(pin('late', b))))
+  assert(pages.every(r => r.status === 200))
+  assert.equal(calls.slice(offset).filter(k => k.endsWith('/manifest.json')).length, 1)
+  for (const pid of [a, b]) assert.equal((await get(pin('late', pid))).status, 200)
+  await stop('SIGTERM')
+  console.log('PASS delayed ready PUT, dropped response, manifest 503, late delivery and cold committed pins')
+
+  const replicated = (prefix, pid, phase = 'Ready') => eventually(() => {
+    const latest = objects.get(prefix + 'latest')
+    if (!latest) return
+    const at = JSON.parse(latest.body)
+    const book = JSON.parse(objects.get(prefix + at.generation + '/' + at.rev + '-' + at.checksum).body).state.publications
+    const publication = book?.history.at(-1)
+    if (publication?.pub_id !== pid) return
+    if (publication.status === phase || publication.status[phase]) return book
+  }, prefix + pid + ' snapshot at ' + phase)
+  async function editTitle(id, title) {
+    const { generation, state } = await snapshot(id)
+    const edit = { 'set-deck': { title, theme: 'default', default_layout: 'default' } }
+    await send(id, { submit: { generation, op_id: 'edit' + state.rev, token: null,
+      op: { edit: { guard: { revision: { rev: state.rev } }, edit } } } })
+  }
+  async function deliverAfterCrash() {
+    await eventually(() => deliverReady, 'dropped conditional PUT on lagging volume')
+    const exited = once(child, 'exit')
+    child.kill('SIGKILL')
+    assert.deepEqual(await exited, [null, 'SIGKILL'])
+    child = null
+    deliverReady()
+    deliverReady = null
+    frozenLatest = null
+  }
+  {
+    const id = 'lag', prefix = '/mock/presentations/lag/'
+    const gate = tmp + '/gated.mjs'
+    await writeFile(gate, `
+      import { existsSync } from 'node:fs'
+      import { setTimeout as sleep } from 'node:timers/promises'
+      if (process.argv[3].includes('-r2-g'))
+        while (!existsSync(${JSON.stringify(tmp + '/release')})) await sleep(20)
+      await import('./stub.mjs')
+    `)
+    await boot(id, gate)
+    await create(id, 'A')
+    const first = await publish(id, 'a')
+    await settled(id, first)
+    await replicated(prefix, first)
+    await editTitle(id, 'Second revision')
+    const second = await publish(id, 'b')
+    const saved = await replicated(prefix, second, 'Building')
+    assert.equal(saved.history[1].status, 'Building')
+    frozenLatest = prefix + 'latest'
+    stallReady = prefix + 'ready.json'
+    deliverReady = null
+    await writeFile(tmp + '/release', '')
+    await deliverAfterCrash()
+    assert.equal((await replicated(prefix, second, 'Building')).history[1].status, 'Building')
+    const root = prefix + 'builds/' + second + '/'
+    assert(!objects.has(root + 'published.json'))
+    await boot('cold-lag')
+    await redirect(id, second)
+    assert.equal((await get(pin(id, second))).status, 200)
+    const offset = calls.length
+    manifestFailure = root + 'manifest.json'
+    assert.equal((await snapshot(id)).publications.history[1].status, 'Building')
+    await eventually(() => !manifestFailure, 'cold worker manifest 503')
+    await settled(id, second)
+    assert((await snapshot(id)).publications.history[1].status.Ready)
+    assert(!calls.slice(offset).includes('PUT ' + prefix + 'ready.json'))
+    assert.equal(JSON.parse(objects.get(root + 'published.json').body).pub_id, second)
+    await redirect(id, second)
+    await editTitle(id, 'Third revision')
+    const third = await publish(id, 'c')
+    await settled(id, third)
+    await redirect(id, third)
+    await stop('SIGTERM')
+    await boot('cold-after-third')
+    await redirect(id, third)
+    const page = await get(pin(id, second))
+    assert.equal(page.status, 200)
+    assert.match(await page.text(), /Second revision/)
+    await stop('SIGTERM')
+    console.log('PASS lagging Building snapshot, delayed PUT after SIGKILL, cold manifest 503, Ready and sealed pin after C')
+  }
+  {
+    const id = 'pre-capture', prefix = '/mock/presentations/pre-capture/'
+    await boot(id)
+    await create(id, 'A')
+    const first = await publish(id, 'a')
+    await settled(id, first)
+    await replicated(prefix, first)
+    frozenLatest = prefix + 'latest'
+    await editTitle(id, 'Only in B')
+    stallReady = prefix + 'ready.json'
+    const second = await publish(id, 'b')
+    await deliverAfterCrash()
+    const root = prefix + 'builds/' + second + '/'
+    const previous = JSON.parse(objects.get(prefix + 'ready.json').body).current
+    assert.equal(previous.pub_id, second)
+    assert.equal(previous.pub_seq, 2)
+    assert.deepEqual((await replicated(prefix, first)).history.map(p => p.pub_id), [first])
+    await boot('cold-' + id)
+    assert.deepEqual((await snapshot(id)).publications.history.map(p => p.pub_id), [first])
+    await redirect(id, second)
+    assert.equal((await get(pin(id, second))).status, 200)
+    assert(!objects.has(root + 'published.json'))
+    await editTitle(id, 'C')
+    const offset = calls.length
+    const third = await publish(id, 'c')
+    await settled(id, third)
+    await redirect(id, third)
+    const book = await replicated(prefix, third)
+    assert.deepEqual(book.history.map(p => p.pub_seq), [1, 3])
+    const writes = calls.slice(offset)
+    const manifest = writes.indexOf('GET ' + root + 'manifest.json')
+    const seal = writes.indexOf('PUT ' + root + 'published.json')
+    assert(manifest >= 0 && manifest < seal && seal < writes.indexOf('PUT ' + prefix + 'ready.json'))
+    assert.deepEqual(JSON.parse(objects.get(root + 'published.json').body), previous)
+    assert.equal((await get(pin(id, second))).status, 200)
+    await stop('SIGTERM')
+    await boot('after-' + id)
+    assert.equal((await snapshot(id)).publications.ready_publication_id, third)
+    const fourth = await publish(id, 'd')
+    await settled(id, fourth)
+    await redirect(id, fourth)
+    const page = await get(pin(id, second))
+    assert.equal(page.status, 200)
+    assert.match(await page.text(), /Only in B/)
+    await stop('SIGTERM')
+    console.log('PASS snapshot before B capture, PUT after SIGKILL, first C gets sequence 3 and B stays pinned through D')
+  }
+  {
+    const id = 'backup', prefix = '/mock/presentations/backup/'
+    await boot(id)
+    await create(id, 'Original')
+    const first = await publish(id, 'a')
+    await settled(id, first)
+    await replicated(prefix, first)
+    const { generation } = await snapshot(id)
+    await stop('SIGTERM')
+    for (const suffix of ['', '-artifacts'])
+      await cp(tmp + '/' + id + suffix, tmp + '/restored' + suffix, { recursive: true })
+    await boot(id)
+    await editTitle(id, 'Discarded branch')
+    const discarded = await publish(id, 'publish-two')
+    await settled(id, discarded)
+    await replicated(prefix, discarded)
+    const previous = JSON.parse(objects.get(prefix + 'ready.json').body).current
+    assert.equal(previous.pub_id, discarded)
+    await stop('SIGTERM')
+    await boot('restored')
+    assert.equal((await snapshot(id)).generation, generation)
+    await editTitle(id, 'Surviving branch')
+    const seen = await eventually(async () => (await snapshot(id)).status.diverged, 'backup divergence')
+    assert.equal(seen.generation, generation)
+    assert.equal(seen.rev, 2)
+    await send(id, { reconcile: { seen, expected_local_rev: 2, keep: 'local' } })
+    await redirect(id, first)
+    await stop('SIGTERM')
+    await boot('restored')
+    const next = await publish(id, 'publish-two')
+    assert.notEqual(next, discarded)
+    await settled(id, next)
+    assert.equal(await publish(id, 'publish-two'), next)
+    const view = await snapshot(id)
+    assert(view.publications.ready_pub_seq > previous.pub_seq)
+    assert.equal(view.publications.history.at(-1).source_rev, 2)
+    assert(view.publications.history.at(-1).status.Ready)
+    await redirect(id, next)
+    assert.equal((await replicated(prefix, next)).ready_publication_id, next)
+    await stop('SIGTERM')
+    await boot('backup-cold-viewer')
+    assert.equal((await snapshot(id)).publications.ready_publication_id, next)
+    assert.equal(await publish(id, 'publish-two'), next)
+    const page = await get(pin(id, next))
+    assert.equal(page.status, 200)
+    const text = await page.text()
+    assert.match(text, /Surviving branch/)
+    assert.doesNotMatch(text, /Discarded branch/)
+    assert.match(await (await get(pin(id, discarded))).text(), /Discarded branch/)
+    await stop('SIGTERM')
+    console.log('PASS same-generation SQLite and artifact backup, divergent revision 2, Keep.Local and distinct surviving pin')
+  }
+
+  for (const keep of ['remote', 'local', 'slow']) {
+    const id = 'fork-' + keep, prefix = '/mock/presentations/' + id + '/'
+    const latest = prefix + 'latest', ready = prefix + 'ready.json'
+    await boot(id + '-foreign')
+    await create(id, 'Foreign')
+    const foreign = await publish(id, 'same')
+    await settled(id, foreign)
+    await stop('SIGTERM')
+    const foreignLatest = objects.get(latest), foreignReady = objects.get(ready)
+    objects.delete(latest)
+    objects.delete(ready)
+    await rm(tmp + '/started', { force: true })
+    await boot(id, keep === 'slow' ? slow : builder)
+    await create(id, 'Ours')
+    const ours = await publish(id, 'same')
+    assert.notEqual(ours, foreign)
+    if (keep === 'slow') await started()
+    else {
+      await settled(id, ours)
+      await stop('SIGTERM')
+      await boot(id)
+    }
+    const before = await snapshot(id)
+    // No ready conflict can mask a missing actor fence on the slow path.
+    if (keep !== 'slow') objects.set(ready, foreignReady)
+    if (keep === 'local') {
+      const failedId = await publish(id, 'conflict')
+      await eventually(async () => (await snapshot(id)).publications.history.at(-1).status.Failed, 'ready conflict')
+      assert(objects.has(prefix + 'builds/' + failedId + '/manifest.json'))
+      assert.equal((await get(pin(id, failedId))).status, 404)
+      await stop('SIGTERM')
+      await boot('cold-failed')
+      assert.equal((await get(pin(id, failedId))).status, 404)
+      await stop('SIGTERM')
+      await boot(id)
+      // The winning local bundle must also survive a missing remote copy.
+      for (const key of objects.keys()) if (key.startsWith(prefix + 'builds/' + ours + '/')) objects.delete(key)
+    }
+    objects.set(latest, foreignLatest)
+    const edit = { 'set-deck': { title: 'Edited here', theme: 'default', default_layout: 'default' } }
+    await send(id, { submit: { generation: before.generation, op_id: 'change', token: null,
+      op: { edit: { guard: { revision: { rev: 1 } }, edit } } } })
+    const seen = await eventually(async () => (await snapshot(id)).status.diverged, 'divergence')
+    if (keep === 'slow') {
+      await eventually(() => objects.has(prefix + 'builds/' + ours + '/manifest.json'), 'staged slow build')
+      assert.equal((await get(id)).status, 404)
+      assert.equal((await snapshot(id)).publications.history[0].status, 'Building')
+      assert.equal((await get(pin(id, ours))).status, 404)
+    }
+    await send(id, { reconcile: { seen, expected_local_rev: 2, keep: keep === 'local' ? 'local' : 'remote' } })
+    const chosen = keep === 'local' ? ours : foreign
+    const view = await snapshot(id)
+    assert.equal(view.publications.ready_publication_id, chosen)
+    assert.equal(view.state.document.deck.title, keep === 'local' ? 'Edited here' : 'Foreign')
+    assert.equal(JSON.parse(await readFile(tmp + '/' + id + '-artifacts/' + id + '/ready.json')).current.pub_id, chosen)
+    await redirect(id, chosen)
+    assert.match(await (await get(pin(id, foreign))).text(), /Foreign/)
+    if (keep !== 'slow') assert.match(await (await get(pin(id, ours))).text(), /Ours/)
+    else assert.equal((await get(pin(id, ours))).status, 404)
+    const next = await publish(id, 'after')
+    await settled(id, next)
+    await redirect(id, next)
+    assert.equal((await get(pin(id, chosen))).status, 200)
+    await stop('SIGTERM')
+    await boot('cold-' + id)
+    await redirect(id, next)
+    assert.equal((await get(pin(id, chosen))).status, 200)
+    assert.equal((await snapshot(id)).publications.ready_publication_id, next)
+    await stop('SIGTERM')
+    console.log('PASS competing generations, pinned visibility, ' + keep + ' reconciliation and subsequent publication')
+  }
 }

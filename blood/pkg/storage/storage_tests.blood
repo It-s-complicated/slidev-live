@@ -700,3 +700,21 @@ test "only a well-formed pointer is read" {
     }
     assert storage.snapshot_key(deck()?, point("g", 3)) == "presentations/deck/g/3-3"
 }
+
+test "impossible compact receipt is corrupt on SQLite load and canonical snapshot open" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let s = snapshot("deck", "gen")?
+        let book = domain.Publications {}
+        let _ = book.capture(s.state, "gen", "one", 1)?
+        let _ = book.capture(s.state, "gen", "two", 1)?
+        let .Some(bogus) = domain.PublicationId.parse("pub-9-r1-ggen") else { fail std.NotFound {} }
+        book.receipts[1].pub_id = bogus.clone()
+        s.state.publications = .Some(book.clone())
+        let bad = s.seal()
+        assert (try domain.Snapshot.open(std.bytes.of_str(bad.text), deck()?, bad.at)) is .Err(_)
+        let db = storage.Db.open("/bogus.sqlite", deck()?)?
+        defer storage.Db.close(move db)
+        db.seed(s, .{})?
+        assert (try db.load()) is .Err(.Corrupt(_))
+    }
+}

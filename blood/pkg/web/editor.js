@@ -129,7 +129,55 @@ function deckEdit(fields, rev, history) {
   const { title, theme, default_layout } = doc.deck
   return edit({ 'set-deck': { title, theme, default_layout, ...fields } }, rev, history)
 }
+let publishing = false, pendingPublish
+function readyLink(text, href) {
+  const a = el('a', text)
+  Object.assign(a, { href, target: '_blank', rel: 'noopener noreferrer' })
+  return a
+}
+function copyReady(label, path) {
+  return button(label, async () => {
+    await navigator.clipboard.writeText(new URL(path, location.origin).href)
+    message('Copied ' + path)
+  })
+}
+function renderPublications() {
+  const { history, ready_url, ready_publication_id } = view.publications
+  const ready = history.find(p => p.pub_id === ready_publication_id)
+  const building = history.some(p => ['Pending', 'Building'].includes(p.status) || p.status.Promoting)
+  const dirty = titleBase || [...edits.values()].some(f => f.dirty || f.saving)
+  $('publish').textContent = pendingPublish && !publishing ? 'Retry Publish' : 'Publish Ready'
+  $('publish').disabled = !!(!online || publishing || view.status.diverged || !pendingPublish &&
+    (building || dirty || ready && ready.source_rev >= view.state.document_rev))
+  $('build').textContent = building || publishing ? 'Building…' : dirty ? 'Save changes first' :
+    ready ? 'Live · rev ' + ready.source_rev : 'Unpublished'
+  $('links').replaceChildren()
+  if (ready) $('links').append(copyReady('Share Ready Link', ready_url), copyReady('Pinned Link', ready.pinned_url),
+    readyLink('Open Ready ↗', ready_url))
+  $('revisions').replaceChildren(...history.toReversed().map(p => {
+    const row = el('div', '', 'row')
+    const status = typeof p.status === 'string' ? p.status : Object.keys(p.status)[0]
+    row.append(el('strong', 'Rev ' + p.source_rev), tag(status, status === 'Failed' ? 'warn' : status === 'Ready' ? 'good' : ''))
+    if (status === 'Ready') row.append(readyLink('Open ↗', p.pinned_url), copyReady('Copy pinned', p.pinned_url))
+    if (status === 'Failed') row.append(el('small', p.status.Failed.reason))
+    return row
+  }))
+}
+$('publish').onclick = attempt(async () => {
+  publishing = true
+  renderPublications()
+  try {
+    pendingPublish ??= { op_id: uid(), expected_rev: view.state.rev, expected_generation: view.generation }
+    await command({ publish: pendingPublish })
+    pendingPublish = undefined
+  } catch (error) {
+    if ([400, 404, 409, 422].includes(error.status)) pendingPublish = undefined
+    throw error
+  } finally { publishing = false; renderPublications() }
+})
+
 function renderHeader() {
+  renderPublications()
   document.title = doc.deck.title + ' · Slidev Live'
   if (!titleBase) $('title').value = doc.deck.title
   $('theme').value = doc.deck.theme
@@ -433,6 +481,7 @@ function renderForm(container, key, kind, accepted, version) {
       control.oninput = () => {
         form.fields[field] = control.value
         form.dirty = true
+        renderPublications()
         retain(key, form.fields)
         schedule(form)
         container.lastChild.lastChild.textContent = 'Unsaved'

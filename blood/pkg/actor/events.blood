@@ -13,6 +13,7 @@ pub enum Event {
     /// The holder of `target` extended its lease.
     LeaseRenewed { target: str, session: str, expires_in_ns: u64 },
     PresenceChanged,
+    PublicationsChanged,
     /// `slides.md` now shows `rev`.
     Materialized { rev: u64, impact: domain.PreviewImpact },
     MaterializeFailed { reason: str },

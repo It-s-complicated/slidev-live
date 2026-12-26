@@ -37,6 +37,7 @@ pub struct Slot {
     /// in place but not the payload of an `Option`.
     pub cells: Vec<Cell>,
     pub file_running: bool = false,
+    pub build_running: bool = false,
     pub remote_running: bool = false,
     /// The cell was dropped after a disk error, possibly with work left or with a write nobody
     /// knows the fate of. The reaper wakes it again, so that neither depends on somebody opening it.
@@ -126,7 +127,7 @@ pub fn Cell.reload(mut c: Cell, l: storage.Loaded, now_ns: u64, config: Config) 
 }
 
 /// Whether anything is left that this process could still do for the remote copy.
-pub fn Cell.wants_upload(c: Cell) -> bool { c.mark.is_behind(c.rev()) }
+pub fn Cell.wants_upload(c: Cell) -> bool { !c.mark.repair_ready && c.mark.behind_state(c.kernel.state) }
 
 /// Whether somebody is editing or watching.
 pub fn Cell.is_attended(c: Cell, now_ns: u64) -> bool {
@@ -159,7 +160,7 @@ pub fn Slot.orphan(mut s: Slot) {
 
 /// Whether the slot holds nothing worth keeping.
 pub fn Slot.is_vacant(s: Slot) -> bool {
-    !s.is_hot() && !s.file_running && !s.remote_running && !s.orphaned && s.outbox.len() == 0
+    !s.is_hot() && !s.file_running && !s.build_running && !s.remote_running && !s.orphaned && s.outbox.len() == 0
 }
 
 // Events ---------------------------------------------------------------------------------------
@@ -188,7 +189,7 @@ pub fn Slot.take_notices(mut s: Slot, id: domain.PresentationId) -> Vec<Notice> 
 /// accepted edit and says what is not uploaded. Waiting for the remote store, which `remote_down`
 /// says is not answering, is done better without holding memory and an open file.
 pub fn Slot.can_hibernate(s: Slot, now_ns: u64, remote_down: bool, config: Config) -> bool {
-    if !s.is_hot() || s.file_running || s.remote_running { return false }
+    if !s.is_hot() || s.file_running || s.build_running || s.remote_running { return false }
     let c = s.cells[0]
     let written = c.background || !c.file.is_behind(c.rev()) || c.file.failures > 0
     let uploaded = !c.wants_upload() || c.remote.failures > 0 || remote_down
@@ -202,7 +203,7 @@ pub fn Slot.hibernate(mut s: Slot, now_ns: u64, remote_down: bool, config: Confi
 
 /// Drops the cell to make room, unless somebody needs it. It may leave work behind.
 pub fn Slot.evict(mut s: Slot, now_ns: u64) -> Rest {
-    if !s.is_hot() || s.file_running || s.remote_running || s.cells[0].is_attended(now_ns) { return .Stays }
+    if !s.is_hot() || s.file_running || s.build_running || s.remote_running || s.cells[0].is_attended(now_ns) { return .Stays }
     s.leave()
 }
 

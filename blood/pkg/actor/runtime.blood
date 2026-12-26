@@ -63,6 +63,7 @@ pub struct View {
     pub leases: Vec<LeaseView>,
     pub presence: Vec<domain.Presence>,
     pub status: Status,
+    pub publications: Summary = Summary {},
 }
 
 priv struct Entry {
@@ -103,6 +104,7 @@ pub struct Runtime {
     priv config: Config,
     priv registry: std.sync.Mutex<Registry>,
     priv meter: std.sync.Mutex<Meter>,
+    priv builds: std.sync.Mutex<Backlog>,
     priv backlog: std.sync.Mutex<Backlog>,
     priv issued: std.sync.Atomic<u64>,
     priv file_wake: std.sync.Channel<u8>,
@@ -116,6 +118,7 @@ pub fn Runtime.new(move config: Config) -> Runtime {
         config,
         registry: std.sync.Mutex.new<Registry>(Registry { entries: storage.Table.new() }),
         meter: std.sync.Mutex.new<Meter>(Meter { requested: 0, background: 0, epoch: 0 }),
+        builds: std.sync.Mutex.new<Backlog>(Backlog.new()),
         backlog: std.sync.Mutex.new<Backlog>(Backlog.new()),
         issued: std.sync.Atomic.new<u64>(0),
         file_wake: std.sync.Channel.new<u8>(1),
@@ -308,6 +311,16 @@ priv fn fetch(id: domain.PresentationId, at: domain.Pointer) -> domain.Snapshot 
 /// Copies the snapshot at `at` onto a volume that does not have the presentation.
 priv fn restore(id: domain.PresentationId, at: domain.Pointer) -> storage.Loaded needs { storage.LocalStore, storage.RemoteStore } fails { Error } {
     let snapshot = fetch(id, at)?
+    // A ready PUT can land even if latest predates its capture. Seed the
+    // reservation atomically, retaining at as the last replicated version.
+    let ready = storage.RemoteStore.get_artifact(id, .Ready) catch { e => fail remote_failure(e) }
+    if ready is .Some(obj) {
+        let .Some(record) = storage.parse_ready(obj.bytes) else { fail Error.Damaged("Invalid ready pointer") }
+        if record.current is .Some(p) && p.source_generation == at.generation {
+            let book = snapshot.state.publications.clone() ?? domain.Publications {}
+            if book.reserve(p.pub_seq) { snapshot.state.publications = .Some(book) }
+        }
+    }
     let mark = storage.RemoteMark.synced(at)
     match (try storage.LocalStore.seed(id, snapshot, mark)) { .Ok(_) => storage.Loaded.of(snapshot, mark), .Err(e) => fail store_failure(e) }
 }
@@ -366,6 +379,7 @@ priv fn wake_up(mut s: Slot, id: domain.PresentationId, epoch: u64) needs { stor
 priv fn activate(rt: Runtime, mut s: Slot, id: domain.PresentationId) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
     if s.is_hot() { return }
     placed(rt, .Request) { epoch => try wake_up(mut s, id, epoch) }?
+    schedule_build(rt, s, id)
     // There may be work that an earlier process left behind.
     signal_work(rt)
 }
@@ -457,6 +471,7 @@ priv fn create_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, snapshot:
     if there.op_id != snapshot.origin.op_id { fail Error.AlreadyExists }
     if there.title != snapshot.origin.title { fail Error.Rejected { reject: .OpIdReused { op_id: there.op_id.clone() } } }
     let _ = attend(rt, mut s)?
+    schedule_build(rt, s, id)
     if made { s.emit(.Committed { rev: snapshot.state.rev, session: "", op_id: snapshot.origin.op_id.clone(), document_changed: true }) }
 }
 
@@ -600,7 +615,7 @@ pub fn Runtime.view(rt: Runtime, id: str) -> View needs { storage.LocalStore, st
 
 priv fn view_in(rt: Runtime, mut s: Slot, id: domain.PresentationId) -> View needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
     let now = wake(rt, mut s, id)?
-    current_view(s, now)
+    current_view(s, id, now)
 }
 
 /// Pulls never wake a deck or wait behind a request. A cold deck needs a fresh
@@ -610,11 +625,11 @@ pub fn Runtime.poll_view(rt: Runtime, id: domain.PresentationId) -> Option<Optio
     defer put_back(rt, move e)
     e.slot.try_with_mutex { mut s =>
         if !s.is_hot() || s.cells[0].background { return Option<View>.None }
-        .Some(current_view(s, std.sys.Clock.now()))
+        .Some(current_view(s, id, std.sys.Clock.now()))
     }
 }
 
-priv fn current_view(s: Slot, now: u64) -> View {
+priv fn current_view(s: Slot, id: domain.PresentationId, now: u64) -> View {
     let leases: Vec<LeaseView> = []
     for l in s.cells[0].kernel.leases.held {
         if l.expires_ns > now {
@@ -627,7 +642,8 @@ priv fn current_view(s: Slot, now: u64) -> View {
         generation: s.cells[0].origin.generation.clone(),
         epoch: s.epoch,
         seq: s.seq,
-        state: s.cells[0].kernel.state.clone(),
+        state: s.cells[0].kernel.state.draft(),
+        publications: summary(s.cells[0].kernel.state, id),
         leases: move leases,
         presence: move presence,
         status: status_of(s.cells[0]),
@@ -685,7 +701,7 @@ pub fn Runtime.inspect(rt: Runtime, id: str) -> Comparison needs { storage.Local
 /// fails with [[Error.NotDiverged]] and the caller looks again at [[Status.diverged]]. If it is
 /// gone, there is nothing to take over: [[Keep.Remote]] fails the same way, and only
 /// [[Keep.Local]] is left. Until one of them succeeds nothing is uploaded. Both need the remote store.
-pub fn Runtime.reconcile(rt: Runtime, id: str, expected_local_rev: u64, seen: domain.Pointer, keep: Keep) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+pub fn Runtime.reconcile(rt: Runtime, id: str, expected_local_rev: u64, seen: domain.Pointer, keep: Keep) -> u64 needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
     let e = enter(rt, id)?
     defer put_back(rt, move e)
     let answer = e.slot.with_mutex { mut s => try reconcile_in(rt, mut s, e.id, expected_local_rev, seen, keep) }
@@ -695,7 +711,7 @@ pub fn Runtime.reconcile(rt: Runtime, id: str, expected_local_rev: u64, seen: do
     rev
 }
 
-priv fn reconcile_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, expected_local_rev: u64, seen: domain.Pointer, keep: Keep) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+priv fn reconcile_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, expected_local_rev: u64, seen: domain.Pointer, keep: Keep) -> u64 needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
     let now = wake(rt, mut s, id)?
     let actual = s.cells[0].rev()
     if actual != expected_local_rev { fail Error.Rejected(.RevisionConflict { expected: expected_local_rev, actual }) }
@@ -706,15 +722,19 @@ priv fn reconcile_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, expect
     // for this lock to report back.
     if s.file_running { fail Error.Unavailable { reason: "the file is just being written" } }
     check_unmoved(rt, mut s, id, seen, keep)?
+    // Also cover a local decision whose commit response is lost.
+    enqueue(rt, id, 0)
     match keep {
         .Local => {
             let epoch = s.epoch
-            if !set_mark(rt, mut s, id, epoch, storage.RemoteMark { replaces: [seen.clone()] }) { fail Error.Unavailable { reason: "the local volume could not record the decision" } }
+            if !set_mark(rt, mut s, id, epoch, storage.RemoteMark { repair_ready: true, replaces: [seen.clone()] }) { fail Error.Unavailable { reason: "the local volume could not record the decision" } }
             for c in mut s.cells { c.remote = Lane { done_rev: 0, due_ns: now } }
         }
         .Remote => take_remote(rt, mut s, id, seen)?,
     }
+    repair_ready(rt, mut s, id)?
     let rev = s.cells[0].rev()
+    schedule_build(rt, s, id)
     s.emit(.Reconciled(rev))
     rev
 }
@@ -745,6 +765,7 @@ priv fn take_remote(rt: Runtime, mut s: Slot, id: domain.PresentationId, seen: d
         .Err(e) => fail remote_failure(e),
     }
     let mark = storage.RemoteMark.synced(seen)
+    mark.repair_ready = true
     if (try storage.LocalStore.replace(id, theirs, mark)) is .Err(e) {
         // All or nothing was stored. Look which. Two branches of one history can have the same state
         // at the same revision, reached by different requests, so only all of it together says so.

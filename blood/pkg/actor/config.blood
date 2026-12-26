@@ -5,6 +5,7 @@ namespace actor
 pub struct Config {
     /// Holds one directory per presentation, each with its `slides.md`.
     pub workspace_dir: str,
+    pub artifacts_dir: str = "",
     /// How long to gather edits before writing `slides.md`.
     pub materialize_delay_ns: u64 = 50_000_000,
     /// How long to gather edits before uploading a snapshot.

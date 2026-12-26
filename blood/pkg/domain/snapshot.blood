@@ -3,10 +3,9 @@ namespace domain
 /// The version of the snapshot encoding. A reader refuses any other.
 pub const SNAPSHOT_FORMAT: u64 = 3
 
-/// The longest encoded snapshot. Every valid presentation fits: its state is at most
-/// [[MAX_STATE]], and quoting its ledger at most doubles [[LEDGER_MAX_BYTES]]. Longer input is
-/// refused before it is parsed.
-pub const MAX_SNAPSHOT: u64 = 4_194_304
+/// Space for MAX_STATE, MAX_PUBLICATIONS_BYTES, the quoted ledger and framing.
+/// Longer input is refused before parsing.
+pub const MAX_SNAPSHOT: u64 = 16_777_216
 
 /// Where a presentation comes from. It is written once and never changes.
 @derive(std.Json, Eq, Show)
@@ -39,13 +38,14 @@ pub struct Pointer {
     pub generation: str,
     pub rev: u64,
     pub checksum: str,
+    @std.Json(omit_empty) pub publication_version: Option<u64> = .None,
 }
 
 /// Whether `p` can name a snapshot at all: its parts end up in object keys, and the checksum is one
 /// that [[Snapshot.seal]] could have written.
 pub fn Pointer.is_well_formed(p: Pointer) -> bool {
     let sum = std.num.parse_u64(p.checksum) ?? 0
-    is_item_id(p.generation) && p.rev > 0 && p.checksum == "${sum}"
+    is_item_id(p.generation) && p.rev > 0 && p.publication_version != .Some(0) && p.checksum == "${sum}"
 }
 
 /// A snapshot as it is uploaded.
@@ -63,6 +63,7 @@ pub fn check_aggregate(origin: Origin, state: State, ledger: Ledger) fails { Rej
     check_id(origin.op_id, "op_id")?
     check_line(origin.title, "title", MAX_TITLE)?
     state.validate()?
+    if state.publications is .Some(b) { b.validate(state.rev, origin.generation)? }
     ledger.validate(state, origin.generation)?
 }
 
@@ -72,7 +73,7 @@ pub fn check_aggregate(origin: Origin, state: State, ledger: Ledger) fails { Rej
 /// [[SNAPSHOT_FORMAT]] and a new version of the local files.
 pub fn Snapshot.seal(s: Snapshot) -> Sealed {
     let text = std.json.encode(s)
-    Sealed { at: Pointer { generation: s.origin.generation.clone(), rev: s.state.rev, checksum: checksum(text) }, text }
+    Sealed { at: Pointer { generation: s.origin.generation.clone(), rev: s.state.rev, publication_version: if s.state.publications is .Some(b) { .Some(b.version) } else { .None }, checksum: checksum(text) }, text }
 }
 
 priv fn checksum(text: str) -> str { "${std.hash.xxh64(std.bytes.of_str(text), 0)}" }
@@ -85,7 +86,7 @@ pub fn Snapshot.open(bytes: [u8], presentation: PresentationId, at: Pointer) -> 
     let s = std.json.decode<Snapshot>(text) catch { std.json.Bad { .. } => fail BadSnapshot { reason: "the snapshot is not valid JSON" } }
     if s.format != SNAPSHOT_FORMAT { fail BadSnapshot { reason: "unsupported snapshot format ${s.format}" } }
     if s.presentation != presentation.text() { fail BadSnapshot { reason: "the snapshot belongs to another presentation" } }
-    if s.origin.generation != at.generation || s.state.rev != at.rev { fail BadSnapshot { reason: "the snapshot is not the one its pointer names" } }
+    if s.origin.generation != at.generation || s.state.rev != at.rev || s.state.publication_version() != (at.publication_version ?? 0) { fail BadSnapshot { reason: "the snapshot is not the one its pointer names" } }
     try { check_aggregate(s.origin, s.state, s.ledger)? } catch { r => fail BadSnapshot { reason: "$r" } }
     // Sealed again it has to get the same name, or a volume that takes it over would not believe
     // that this is what the remote store has.

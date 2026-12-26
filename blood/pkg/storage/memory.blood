@@ -105,6 +105,22 @@ pub layer LocalStore.Memory: LocalStore, LocalControl {
         }
         std.tasks.fiber_yield()
     }
+    fn publish(id: domain.PresentationId, before: domain.State, book: domain.Publications) fails { StoreError } {
+        disk.with_mutex { mut d => memory_write(mut d, id) { mut l =>
+            if l.state != before { return .Err(.Conflict { expected: before.rev }) }
+            l.state.publications = .Some(book.clone())
+            .Ok(())
+        }? }
+    }
+    fn scan(id: domain.PresentationId) -> (bool, bool) fails { StoreError } {
+        disk.with_mutex { mut d =>
+            if !d.readable { fail StoreError.Unavailable { reason: "injected" } }
+            let .Some(i) = memory_index(d, id) else { return (false, false) }
+            d.files[i].open = false
+            let l = d.files[i].loaded
+            (l.remote.behind_state(l.state), l.state.has_build() || l.remote.repair_ready)
+        }
+    }
     fn mark_remote(id: domain.PresentationId, mark: RemoteMark) fails { StoreError } {
         disk.with_mutex { mut d => memory_write(mut d, id) { mut l => l.remote = mark.clone(); .Ok(()) }? }
     }
@@ -123,7 +139,7 @@ pub layer LocalStore.Memory: LocalStore, LocalControl {
         disk.with_mutex { mut d =>
             if !d.readable { fail StoreError.Unavailable { reason: "injected" } }
             let ids: Vec<domain.PresentationId> = []
-            for f in d.files { if f.loaded.remote.is_behind(f.loaded.state.rev) { ids.push(f.id.clone()) } }
+            for f in d.files { if f.loaded.remote.behind_state(f.loaded.state) { ids.push(f.id.clone()) } }
             page(ids, after, limit)
         }
     }
@@ -132,7 +148,7 @@ pub layer LocalStore.Memory: LocalStore, LocalControl {
             if !d.readable { fail StoreError.Unavailable { reason: "injected" } }
             let .Some(i) = memory_index(d, id) else { return false }
             d.files[i].open = false
-            d.files[i].loaded.remote.is_behind(d.files[i].loaded.state.rev)
+            d.files[i].loaded.remote.behind_state(d.files[i].loaded.state)
         }
     }
     fn fail_next(fault: WriteFault) { disk.with_mutex { mut d => d.fault = fault; d.writes = 1 } }

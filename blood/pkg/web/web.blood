@@ -7,6 +7,8 @@ pub struct Config {
     pub proxy: str,
     pub default_deck: str,
     pub remote: bool,
+    pub artifacts: publish.Config,
+    pub public_viewers: bool,
     pub preview: preview.Config,
     pub actor: actor.Config,
     pub css: str,
@@ -97,6 +99,11 @@ priv fn page(id: str) -> http.Response {
     <div id="stage"><span id="placeholder">Waiting for Slidev…</span></div>
     <div class="row"><button id="previous" aria-label="Previous slide">←</button><span id="index"></span><button id="next" aria-label="Next slide">→</button></div>
     <div id="people"></div>
+    <section id="publications">
+      <div class="row"><h2>Ready Revisions</h2><span id="build" class="tag" role="status"></span>
+        <button id="publish" class="primary" disabled>Publish Ready</button></div>
+      <div class="row" id="links"></div><div id="revisions"></div>
+    </section>
   </section>
 </main><script type="module" src="/editor.js"></script></body></html>
 """? } catch { e => return http.Response.error_json(500, "markup", "$e") }
@@ -104,12 +111,18 @@ priv fn page(id: str) -> http.Response {
 }
 
 priv fn route(rt: actor.Runtime, state: std.sync.Mutex<App>, cfg: Config, req: http.Request) -> http.Outcome
-needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events }
+needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events }
 fails { actor.Error, http.Answered } {
     if http.unmatched_response(req) is .Some(answer) { return .Reply(answer.clone()) }
     if req.route_id == 1 { return .Reply(http.Response.json(200, Health { ok: true })) }
     if !allowed(req, cfg) { return .Reply(http.Response.status(403)) }
     let identity = if cfg.proxy == "" { "" } else { unique(req, cfg.proxy) }
+    if req.route_id == 13 {
+        let protected = cfg.proxy != "" && !cfg.public_viewers
+        if protected && identity == "" { return .Reply(http.Response.status(401)) }
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        return .Reply(viewer(cfg.artifacts, path, protected) catch { publish.Failure { .. } => http.Response.status(503) })
+    }
     if cfg.proxy != "" && identity == "" { return .Reply(http.Response.status(401)) }
     let name = req.param(0) ?? ""
     match req.route_id {
@@ -155,7 +168,7 @@ fails { actor.Error, http.Answered } {
 }
 
 priv layer Requests(rt: actor.Runtime, cfg: Config, state: std.sync.Mutex<App>): http.WorkerHandler
-needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events } {
+needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         route(rt, state, cfg, req) catch {
             http.Answered(answer) => .Reply(answer.clone()),
@@ -170,6 +183,7 @@ needs { http.WorkerHandler, actor.Subscriptions, std.sys.Clock } {
     defer cleanup(move streams)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/v/*path", 13, http.RoutePolicy { body_plan: .Worker {} })?
         b.add(.Get, "/healthz", 1)?
         b.add(.Get, "/", 2)?
         b.add(.Get, "/p/{id}", 3)?
@@ -195,9 +209,13 @@ needs { http.WorkerHandler, actor.Subscriptions, std.sys.Clock } {
                 }
             }
         }
-        head.headers.set("Cache-Control", "no-store") ?? ()
+        if meta.route_id != 13 || head.status != 200 { head.headers.set("Cache-Control", "no-store") ?? () }
         head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
         head.headers.set("Referrer-Policy", "no-referrer") ?? ()
+        if meta.route_id == 13 {
+            head.headers.set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'") ?? ()
+            return
+        }
         head.headers.set("Content-Security-Policy", "default-src 'self'; frame-src http: https:; frame-ancestors 'none'; base-uri 'none'") ?? ()
     }
     fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -228,12 +246,14 @@ needs { std.tasks.Tasks, actor.Subscriptions, storage.LocalStore, storage.Remote
 fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 64 } })?
     defer pool.release()
+    let viewers = http.WorkerPool.new(http.WorkerConfig { workers: 4, offload: http.OffloadOptions { max_in_flight: 32 } })?
+    defer viewers.release()
     let state = std.sync.Mutex.new<App>(App { sessions: [], pending: Set.new(), statuses: Map.new() })
     defer { let _ = std.sync.Mutex.into_inner(move state) }
-    run(config, rt, signals, state, pool)?
+    run(config, rt, signals, state, pool, viewers)?
 }
 
-priv fn run(config: Config, rt: actor.Runtime, signals: std.sys.SignalWatcher, state: std.sync.Mutex<App>, pool: http.WorkerPool)
+priv fn run(config: Config, rt: actor.Runtime, signals: std.sys.SignalWatcher, state: std.sync.Mutex<App>, pool: http.WorkerPool, viewers: http.WorkerPool)
 needs { std.tasks.Tasks, actor.Subscriptions, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Fs, std.sys.Random, actor.Events, preview.runner.PreviewHost, std.sys.Net, std.sys.Poll, std.sys.Signals }
 fails { std.sys.IoError, http.RouteConflict } {
     let stop = std.sync.Channel.new<u8>(1)
@@ -243,14 +263,17 @@ fails { std.sys.IoError, http.RouteConflict } {
     provide { Requests(rt, config, state), http.SseHub.None, http.PipeLane.None } {
         scope {
             let jobs = fork { pool.run() }
+            let reads = fork { viewers.run() }
             let previews = fork { supervise(rt, config, state, stop) }
             defer {
                 stop.close()
                 pool.close()
+                viewers.close()
+                std.tasks.Task.join_ok(move reads)
                 std.tasks.Task.join_ok(move jobs)
                 std.tasks.Task.join_ok(move previews)
             }
-            provide { Editor(rt, config, state), http.WorkerLane.FromPool(pool) } {
+            provide { Editor(rt, config, state), Pools(pool, viewers) } {
                 server.run_on_signals(signals)?
             }
         }

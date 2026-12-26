@@ -1,0 +1,54 @@
+namespace storage
+
+@derive(std.Json, Eq, Show)
+pub struct Asset { pub path: str, pub size: u64, pub checksum: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Manifest { pub pointer: domain.BundlePointer, pub files: Vec<Asset>, pub built_at_ms: u64 }
+
+pub fn sum(bytes: [u8]) -> str { "${std.hash.xxh64(bytes, 0)}" }
+
+pub fn Manifest.validate(m: Manifest, pid: domain.PublicationId) -> Option<u64> {
+    if !valid_pointer(m.pointer) { return .None }
+    if m.pointer.pub_id != pid || m.files.len() > domain.MAX_FILES || m.pointer.artifact_checksum != sum(std.json.encode(m.files)) { return .None }
+    let paths: Set<str> = Set.new()
+    let total: u64 = 0
+    for f in m.files {
+        if !safe_path(f.path) || f.path == "manifest.json" || f.path == "published.json" || !paths.insert(f.path.clone()) ||
+            f.size > domain.MAX_ASSET || f.path == "index.html" && f.size == 0 { return .None }
+        total += f.size
+    }
+    if !paths.contains("index.html") || total > domain.MAX_BUNDLE { return .None }
+    .Some(total)
+}
+
+priv fn cached_file(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(stat) = (try std.sys.Fs.stat(path)) else { return .None }
+    if stat.kind != .File || stat.len > limit || (std.sys.Fs.resolve(path) ?? "") != path { return .None }
+    (try std.sys.Fs.read(path)).ok()
+}
+
+/// A selected local-only publication may never have reached this bucket.
+/// Upload verified assets create-only, then its manifest, before reconciliation
+/// can redirect a cold reader to it.
+pub fn ensure_bundle(dir: str, id: domain.PresentationId, p: domain.BundlePointer) -> bool needs { std.sys.Fs, RemoteStore } {
+    let key = Artifact.File { publication: p.pub_id.clone(), path: "manifest.json" }
+    let .Ok(obj) = (try RemoteStore.get_artifact(id, key)) else { return false }
+    let root = "$dir/${id.text()}/r/${p.pub_id.text()}"
+    let bytes = if obj is .Some(remote) { remote.bytes.clone() } else {
+        if dir.is_empty() { return false }
+        let .Some(local) = cached_file("$root/manifest.json", 262144) else { return false }
+        local.clone()
+    }
+    if bytes.len() > 262144 { return false }
+    let .Ok(text) = (try std.text.from_utf8_slice(bytes)) else { return false }
+    let .Ok(m) = (try std.json.decode<Manifest>(text)) else { return false }
+    if m.pointer != p || m.validate(p.pub_id) is .None { return false }
+    if obj is .Some(_) { return true }
+    for f in m.files {
+        let .Some(data) = cached_file("$root/${f.path}", f.size) else { return false }
+        if data.len() != f.size || sum(data) != f.checksum { return false }
+        if !create_artifact(id, .File { publication: p.pub_id.clone(), path: f.path.clone() }, data) { return false }
+    }
+    create_artifact(id, key, bytes)
+}

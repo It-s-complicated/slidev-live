@@ -7,6 +7,10 @@ pub layer RemoteStore.Disabled: RemoteStore {
     fn put_latest(_id: domain.PresentationId, _to: domain.Pointer, _expected: Option<str>) -> str fails { RemoteError } {
         fail RemoteError.Unavailable("local only")
     }
+    fn get_artifact(_id: domain.PresentationId, _object: Artifact) -> Option<Object> fails { RemoteError } { .None }
+    fn put_artifact(_id: domain.PresentationId, _object: Artifact, _bytes: [u8], _expected: Option<str>) fails { RemoteError } {
+        fail RemoteError.Unavailable("disabled")
+    }
     fn put_snapshot(_id: domain.PresentationId, _at: domain.Pointer, _bytes: [u8]) fails { RemoteError } {
         fail RemoteError.Unavailable("local only")
     }

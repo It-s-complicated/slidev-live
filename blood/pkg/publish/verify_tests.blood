@@ -1,0 +1,396 @@
+/// Two overlapping publications following a known good revision. Explore every
+/// interleaving, including a crash between the pointer CAS and local commit.
+namespace publish.verify_tests
+
+@derive(Copy, Eq, Hash)
+priv enum Stage { Pending, Building, Uploading, ReadTag, Compare, Commit, Ready, Failed, Lost }
+
+@derive(Copy, Eq, Hash)
+priv struct Job {
+    stage: Stage = .Pending,
+    captured: u8,
+    frozen: u8,
+    tag: u8 = 0,
+    uploaded: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct World {
+    draft: u8 = 2,
+    jobs: [Job; 2],
+    pointer: u8 = 1,
+    local: u8 = 1,
+    crashed: bool = false,
+    regressed: bool = false,
+    bad_cas: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Act { Edit, Tick, Progress { job: u64 }, Fail { job: u64 }, Crash }
+
+@derive(Copy, Eq)
+priv enum Bug { None, Mutable, FailedClears, UploadSkipped, OlderWins, IgnoreTag, CrashClears, NoRecovery }
+
+@derive(Copy)
+priv struct Model { bug: Bug }
+
+priv fn done(job: Job) -> bool { job.stage is .Ready | .Failed }
+
+impl verify.Model<World, Act> for Model {
+    fn init(_m: Self, mut out: Vec<World>) {
+        out.push(World { jobs: [Job { captured: 1, frozen: 1 }, Job { captured: 2, frozen: 2 }] })
+    }
+    fn actions(_m: Self, s: World, mut out: Vec<Act>) {
+        out.push(.Tick)
+        if s.draft == 2 { out.push(.Edit) }
+        if !s.crashed { out.push(.Crash) }
+        for i in 0..2 {
+            if !done(s.jobs[i]) && s.jobs[i].stage != .Lost { out.push(.Progress(i)) }
+            if s.jobs[i].stage is .Building | .Uploading { out.push(.Fail(i)) }
+        }
+    }
+    fn step(m: Self, s: World, a: Act) -> Option<World> {
+        let w = s
+        match a {
+            .Tick => (),
+            .Edit => {
+                w.draft = 3
+                if m.bug == .Mutable { w.jobs[0].frozen = w.draft }
+            }
+            .Crash => {
+                w.crashed = true
+                if m.bug == .CrashClears { w.local = 0 }
+                for i in 0..2 {
+                    if done(w.jobs[i]) { continue }
+                    // Manifest survives. Re-read the pointer to settle a lost CAS response.
+                    w.jobs[i].stage = if m.bug == .NoRecovery { .Lost } else if w.jobs[i].uploaded { .ReadTag } else { .Pending }
+                }
+            }
+            .Fail(i) => {
+                w.jobs[i].stage = .Failed
+                if m.bug == .FailedClears { w.pointer = 0 }
+            }
+            .Progress(i) => {
+                let seq = i.to_u8() + 2
+                let j = s.jobs[i]
+                match j.stage {
+                    .Pending => w.jobs[i].stage = .Building,
+                    .Building => w.jobs[i].stage = .Uploading,
+                    .Uploading => {
+                        w.jobs[i].uploaded = m.bug != .UploadSkipped
+                        w.jobs[i].stage = .ReadTag
+                    }
+                    .ReadTag => {
+                        w.jobs[i].tag = w.pointer
+                        w.jobs[i].stage = if w.pointer >= seq { .Commit } else { .Compare }
+                    }
+                    .Compare => {
+                        if j.tag != w.pointer && m.bug != .IgnoreTag { w.jobs[i].stage = .ReadTag }
+                        else {
+                            w.bad_cas = j.tag != w.pointer
+                            w.pointer = seq
+                            w.jobs[i].stage = .Commit
+                        }
+                    }
+                    .Commit => {
+                        if m.bug == .OlderWins || seq > w.local { w.local = seq }
+                        w.jobs[i].stage = .Ready
+                    }
+                    _ => return .None,
+                }
+            }
+        }
+        w.regressed = w.local < s.local || w.pointer < s.pointer
+        .Some(w)
+    }
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        if s.bad_cas { broken.push(verify.FailureId.invariant("publication", .Custom("etag"))) }
+        if s.regressed { broken.push(verify.FailureId.invariant("publication", .Custom("regression"))) }
+        let newest: u8 = 1
+        for i in 0..2 {
+            let j = s.jobs[i]
+            if j.captured != j.frozen { broken.push(verify.FailureId.invariant("publication", .Custom("source"))) }
+            if j.stage == .Ready { newest = i.to_u8() + 2 }
+            if (j.stage == .Ready || s.pointer == i.to_u8() + 2) && !j.uploaded {
+                broken.push(verify.FailureId.invariant("publication", .Custom("incomplete")))
+            }
+        }
+        if newest != s.local || s.local > s.pointer { broken.push(verify.FailureId.invariant("publication", .Custom("regression"))) }
+    }
+}
+
+impl verify.Named<Act> for Model { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+
+@derive(Copy, Eq, Hash)
+priv enum Goal { Settled }
+
+@derive(Copy, Eq, Hash)
+priv enum Law { Worker }
+
+impl verify.Temporal<World, Act, Goal, Law> for Model {
+    fn holds(_m: Self, _p: Goal, s: World) -> bool { done(s.jobs[0]) && done(s.jobs[1]) && s.local == s.pointer }
+    fn law(_m: Self, a: Act) -> Option<Law> { if a is .Progress(_) { .Some(.Worker) } else { .None } }
+    fn law_bit(_m: Self, _law: Law) -> u8 { 0 }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Goal>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.AlwaysEventually { pred: .Settled })
+        fair.push(.Weak { law: .Worker })
+    }
+}
+
+priv fn spec(bug: Bug) -> verify.Spec<Model, World, Act, verify.Exact<Model, World>> {
+    verify.spec<Model, World, Act>(Model { bug })
+}
+
+test "publication safety and eventual settlement under fair delivery" {
+    let sp = spec(.None)
+    let explored = sp.try_explore(.{ name: "publication" })
+    explored.verdict.assert_proved()
+    if explored.verdict is .Proved { stats: .Graph { states, edges, .. } } { assert (states, edges) == (460, 1674) }
+    sp.liveness(explored.space, .{ name: "publication" })
+}
+
+priv fn mutant(name: str, bug: Bug, harm: str) -> verify.BreakVerdict {
+    verify.breaks(name, spec(bug).try_explore(.{ name: "publication" }).verdict, op: .Some("publication"), kind: .Some(.Custom(harm.clone())))
+}
+
+test "publication safety and liveness catch each planted bug" {
+    let sp = spec(.NoRecovery)
+    let space = sp.explore(.{ name: "publication" })
+    verify.assert_all_break([
+        mutant("edit", .Mutable, "source"),
+        mutant("failure", .FailedClears, "regression"),
+        mutant("upload", .UploadSkipped, "incomplete"),
+        mutant("order", .OlderWins, "regression"),
+        mutant("conflict", .IgnoreTag, "etag"),
+        mutant("crash", .CrashClears, "regression"),
+        verify.breaks("lost", sp.try_liveness(space, .{ name: "publication" }), op: .None, kind: .Some(.Liveness)),
+    ])
+}
+
+/// Complement the two-job ordering model with a competing history. B and X
+/// both have sequence 2 and revision 2. Only their generations differ.
+/// Branch is a different revision 2 made from A in B's generation.
+@derive(Copy, Eq, Hash)
+priv enum Pin { A, B, X, C, Branch }
+
+@derive(Copy, Eq, Hash)
+priv enum Phase { Pending, Building, Staged, Promoting, Ready, Failed, Discarded, Absent, Replacing }
+
+@derive(Copy, Eq, Hash)
+priv enum Owner { Local, Diverged, RepairLocal, RepairRemote, KeptLocal, KeptRemote, Backup, RepairBackup, KeptBackup }
+
+@derive(Copy, Eq, Hash)
+priv struct History {
+    phase: Phase = .Pending,
+    owner: Owner = .Local,
+    editor: Pin = .A,
+    cache: Pin = .A,
+    remote: Pin = .A,
+    tag: u8 = 1,
+    expected: u8 = 0,
+    delayed: u8 = 0,
+    sent: bool = false,
+    staged: bool = false,
+    sealed: bool = false,
+    unauthorized: bool = false,
+    cold: bool = false,
+    next_seq: u8 = 2,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Event { Work, Delay, Deliver, Manifest503, Conflict, Diverge, KeepLocal, KeepRemote, Fence, Crash, ColdRestore, RestoreA, PublishC, RestoreBackup, PublishBranch }
+
+@derive(Copy, Eq)
+priv enum Fault { None, FailUncertain, Collision, StaleCache, IgnoreDivergence, ExposeStage, SkipFence, FailCold, LosePin, BranchCollision, ReuseSequence, SkipReservation, SkipSeal }
+
+@derive(Copy)
+priv struct Protocol { fault: Fault }
+
+priv fn active(s: History) -> bool { s.owner is .Local | .KeptLocal }
+
+priv fn path(p: Pin, fault: Fault, next_seq: u8) -> (u8, u8, u8) {
+    let generation: u8 = if p == .X && fault != .Collision { 2 } else { 1 }
+    let seq: u8 = if p == .Branch { next_seq } else { 2 }
+    let digest: u8 = if p == .Branch && fault != .BranchCollision { 2 } else { 1 }
+    (generation, seq, digest)
+}
+
+priv fn land(mut s: History, expected: u8) {
+    if expected != s.tag { return }
+    s.remote = .B
+    s.tag += 1
+}
+
+impl verify.Model<History, Event> for Protocol {
+    fn init(_m: Self, mut out: Vec<History>) { out.push(History {}) }
+    fn actions(m: Self, s: History, mut out: Vec<Event>) {
+        out.push(.Crash)
+        if s.delayed != 0 { out.push(.Deliver) }
+        if s.owner == .Local && !s.cold {
+            out.push(.Diverge)
+            if s.phase == .Promoting && s.sent && s.delayed == 0 && s.remote == .B && !s.sealed {
+                out.push(.ColdRestore)
+                out.push(.RestoreA)
+            }
+            // A backup may encounter either staged files or a completed publication.
+            if s.phase is .Staged | .Ready && s.delayed == 0 { out.push(.RestoreBackup) }
+        }
+        if s.cold && s.phase == .Building { out.push(.Manifest503) }
+        if s.cold && (s.phase == .Absent || s.editor == .B) { out.push(.PublishC) }
+        if s.owner == .Backup { out.push(.KeepLocal) }
+        if s.owner == .KeptBackup && s.editor == .A { out.push(.PublishBranch) }
+        if s.owner == .Diverged { out.push(.KeepLocal); out.push(.KeepRemote) }
+        if s.owner is .RepairLocal | .RepairRemote | .RepairBackup { out.push(.Fence) }
+        if active(s) || s.owner == .Diverged && m.fault == .IgnoreDivergence {
+            if !(s.phase is .Ready | .Failed | .Discarded | .Absent) { out.push(.Work) }
+            if s.phase == .Staged { out.push(.Conflict) }
+            if s.phase == .Promoting && !s.sent { out.push(.Delay) }
+            if s.phase == .Promoting && s.sent && s.remote != .B { out.push(.Manifest503) }
+        }
+    }
+    fn step(m: Self, s: History, a: Event) -> Option<History> {
+        let w = s
+        match a {
+            .Crash => (), // Durable phase, both pointers and network survive.
+            .ColdRestore => {
+                // Only Building was replicated. The delivered CAS and files survive.
+                w.cold = true
+                w.cache = .A
+                w.phase = .Building
+                w.expected = 0
+                w.next_seq = 3
+            }
+            .RestoreA => {
+                // latest predates B. There is no local job to finish its seal.
+                w.cold = true
+                w.cache = .A
+                w.phase = .Absent
+                w.expected = 0
+                if m.fault != .SkipReservation { w.next_seq = 3 }
+            }
+            .PublishC => w.phase = .Replacing,
+            .RestoreBackup => {
+                w.owner = .Backup
+                w.phase = .Discarded
+                w.cache = .A
+                w.editor = .A
+            }
+            .PublishBranch => {
+                w.remote = .Branch
+                w.cache = .Branch
+                w.editor = .Branch
+            }
+            .Diverge => w.owner = .Diverged,
+            .KeepLocal => w.owner = if s.owner == .Backup { .RepairBackup } else { .RepairLocal },
+            .KeepRemote => { w.owner = .RepairRemote; w.editor = .X; w.phase = .Discarded }
+            .Fence => {
+                if s.remote == .B { w.sealed = true }
+                if m.fault != .SkipFence { w.tag += 1 }
+                w.remote = w.editor
+                if m.fault != .StaleCache { w.cache = w.editor }
+                if s.owner == .RepairBackup {
+                    if s.remote == .B && m.fault != .ReuseSequence { w.next_seq = 3 }
+                    w.owner = .KeptBackup
+                } else { w.owner = if s.owner == .RepairLocal { .KeptLocal } else { .KeptRemote } }
+                if w.phase == .Promoting { w.expected = w.tag }
+            }
+            .Conflict => w.phase = .Failed,
+            .Delay => { w.delayed = w.expected; w.sent = true; w.unauthorized = !active(s) }
+            .Deliver => { land(mut w, s.delayed); w.delayed = 0 }
+            .Manifest503 => if (s.cold && m.fault == .FailCold) || (!s.cold && m.fault == .FailUncertain) { w.phase = .Failed },
+            .Work => match s.phase {
+                .Replacing => {
+                    if !s.sealed && m.fault != .SkipSeal { w.sealed = true }
+                    else {
+                        w.remote = .C
+                        w.tag += 1
+                        w.cache = .C
+                        w.editor = .C
+                        w.phase = .Ready
+                        if m.fault == .LosePin { w.sealed = false }
+                    }
+                }
+                .Pending => w.phase = .Building,
+                .Building => {
+                    if s.remote == .B { w.phase = .Promoting }
+                    else { w.staged = true; w.phase = .Staged }
+                }
+                .Staged => { w.phase = .Promoting; w.expected = w.tag }
+                .Promoting => {
+                    if s.remote != .B {
+                        w.unauthorized = !active(s)
+                        land(mut w, s.expected)
+                    } else if s.cache != .B { w.cache = .B }
+                    else if !s.sealed { w.sealed = true }
+                    else { w.editor = .B; w.phase = .Ready }
+                }
+                _ => return .None,
+            }
+        }
+        .Some(w)
+    }
+    fn check(m: Self, s: History, mut broken: Vec<verify.FailureId>) {
+        if s.phase == .Failed && s.remote == .B { broken.push(verify.FailureId.invariant("ready", .Custom("late"))) }
+        if s.staged && path(.B, m.fault, s.next_seq) == path(.X, m.fault, s.next_seq) { broken.push(verify.FailureId.invariant("ready", .Custom("identity"))) }
+        if s.phase == .Replacing && s.next_seq <= 2 { broken.push(verify.FailureId.invariant("ready", .Custom("collision"))) }
+        if s.remote == .C && !s.sealed { broken.push(verify.FailureId.invariant("ready", .Custom("pin"))) }
+        if s.editor == .Branch {
+            if path(.B, m.fault, s.next_seq) == path(.Branch, m.fault, s.next_seq) {
+                broken.push(verify.FailureId.invariant("ready", .Custom("branch")))
+            }
+            if s.sealed && s.next_seq <= 2 { broken.push(verify.FailureId.invariant("ready", .Custom("sequence"))) }
+        }
+        if s.owner == .KeptRemote && (s.remote != .X || s.cache != .X || s.editor != .X) {
+            broken.push(verify.FailureId.invariant("ready", .Custom("winner")))
+        }
+        if s.unauthorized { broken.push(verify.FailureId.invariant("ready", .Custom("diverged"))) }
+        let visible = s.staged && (s.remote == .B || s.sealed || m.fault == .ExposeStage)
+        if visible && s.phase == .Failed && s.remote != .B { broken.push(verify.FailureId.invariant("ready", .Custom("staged"))) }
+        if s.remote == .B && !visible || s.editor == .B && !s.sealed { broken.push(verify.FailureId.invariant("ready", .Custom("gap"))) }
+    }
+}
+
+impl verify.Named<Event> for Protocol { fn action_name(_m: Self, a: Event) -> str { "$a" } }
+
+impl verify.Temporal<History, Event, Goal, Law> for Protocol {
+    fn holds(_m: Self, _p: Goal, s: History) -> bool {
+        s.owner is .Diverged | .Backup || s.phase == .Absent ||
+            (s.phase is .Ready | .Failed | .Discarded && s.cache == s.editor && s.remote == s.editor)
+    }
+    fn law(_m: Self, a: Event) -> Option<Law> { if a is .Work | .Fence { .Some(.Worker) } else { .None } }
+    fn law_bit(_m: Self, _law: Law) -> u8 { 0 }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Goal>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.AlwaysEventually { pred: .Settled })
+        fair.push(.Weak { law: .Worker })
+    }
+}
+
+priv fn protocol(fault: Fault) -> verify.Spec<Protocol, History, Event, verify.Exact<Protocol, History>> {
+    verify.spec<Protocol, History, Event>(Protocol { fault })
+}
+
+priv fn detect(fault: Fault, kind: str) -> verify.BreakVerdict {
+    verify.breaks(kind, protocol(fault).try_explore(.{ name: "ready" }).verdict, op: .Some("ready"), kind: .Some(.Custom(kind.clone())))
+}
+
+test "publication delayed delivery, staged visibility and competing generation fences" {
+    let sp = protocol(.None)
+    let explored = sp.try_explore(.{ name: "ready" })
+    explored.verdict.assert_proved()
+    if explored.verdict is .Proved { stats: .Graph { states, edges, .. } } { assert (states, edges) == (140, 357) }
+    sp.liveness(explored.space, .{ name: "ready" })
+    verify.assert_all_break([
+        detect(.FailUncertain, "late"),
+        detect(.FailCold, "late"),
+        detect(.LosePin, "pin"),
+        detect(.SkipReservation, "collision"),
+        detect(.SkipSeal, "pin"),
+        detect(.BranchCollision, "branch"),
+        detect(.ReuseSequence, "sequence"),
+        detect(.Collision, "identity"),
+        detect(.StaleCache, "winner"),
+        detect(.SkipFence, "winner"),
+        detect(.IgnoreDivergence, "diverged"),
+        detect(.ExposeStage, "staged"),
+    ])
+}

@@ -1,0 +1,284 @@
+namespace domain
+
+pub const HISTORY: u64 = 8
+pub const MAX_PUBLICATIONS_BYTES: u64 = 10_485_760
+pub const MAX_FILES: u64 = 512
+pub const MAX_BUNDLE: u64 = 67_108_864
+pub const MAX_ASSET: u64 = 8_388_608
+
+@derive(std.Json, Eq, Show)
+@std.Json(transparent)
+pub struct PublicationId {
+    priv value: str,
+}
+
+pub fn PublicationId.text(id: PublicationId) -> str { id.value.clone() }
+
+priv fn publication_parts(value: str) -> Option<(u64, str)> {
+    // A tilde cannot occur in a generation. Existing pins without a digest
+    // remain readable, including generations containing hyphens.
+    let fields = value.split("~")
+    if fields.len() > 2 { return .None }
+    if fields.len() == 2 {
+        let digest = std.num.parse_u64(fields[1]) ?? 0
+        if fields[1] != "$digest" { return .None }
+    }
+    let parts = fields[0].split("-")
+    if parts.len() < 4 || parts[0] != "pub" || !parts[2].starts_with("r") { return .None }
+    let seq = std.num.parse_u64(parts[1]) ?? 0
+    let rev = std.num.parse_u64(parts[2][1..]) ?? 0
+    let suffix = std.text.join(parts.slice(3, parts.len()), "-")
+    if !suffix.starts_with("g") || !is_item_id(suffix[1..]) || seq == 0 || rev == 0 || fields[0] != "pub-$seq-r$rev-$suffix" { return .None }
+    .Some((seq, suffix[1..].clone()))
+}
+
+pub fn PublicationId.parse(value: str) -> Option<PublicationId> {
+    if publication_parts(value) is .None { return .None }
+    .Some(PublicationId { value: value.clone() })
+}
+
+priv fn publication_id(seq: u64, rev: u64, generation: str, source_sum: Option<str>, op_id: str) -> PublicationId {
+    let base = "pub-$seq-r$rev-g$generation"
+    let .Some(sum) = source_sum else { return PublicationId { value: base } }
+    let digest = checksum("$base~$sum~$op_id")
+    PublicationId { value: "$base~$digest" }
+}
+
+pub fn PublicationId.matches(id: PublicationId, seq: u64, generation: str) -> bool {
+    publication_parts(id.value) == .Some((seq, generation.clone()))
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Pinned {
+    pub slidev: str = "53.0.0",
+    pub theme: Theme,
+    pub theme_version: str = "0.25.0",
+    pub layouts: Vec<Layout>,
+    pub lock_sha256: str = "9a668dd0b83aac38ad782ba3020004e662ed98d48fefc2269b483c3a366b03fc",
+    pub bar_chart_sha256: str = "82ff2d9d05352cab714f2f88d2656cf6b1b72de03e572ee33cee061b3e11d687",
+    pub link_card_sha256: str = "ccee8db158f839c41ed62fb1dd75d590df89b593d3473b90c24312140fa52d5c",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BundlePointer {
+    pub pub_id: PublicationId,
+    pub pub_seq: u64,
+    pub source_generation: str,
+    pub source_checksum: str,
+    pub artifact_checksum: str,
+}
+
+pub fn Publication.pointer(p: Publication, artifact_checksum: str) -> BundlePointer {
+    BundlePointer { pub_id: p.pub_id.clone(), pub_seq: p.pub_seq, source_generation: p.source_generation.clone(),
+        source_checksum: p.source_checksum.clone(), artifact_checksum: artifact_checksum.clone() }
+}
+
+@derive(std.Json, Eq, Show)
+pub enum BuildStatus {
+    Pending,
+    Building,
+    Promoting { expected_etag: Option<str>, target_pointer: BundlePointer, serial: u64,
+        file_count: u64, total_bytes: u64, built_at_ms: u64 },
+    Ready { artifact_checksum: str, file_count: u64, total_bytes: u64, built_at_ms: u64 },
+    Failed { reason: str, failed_at_ms: u64 },
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Publication {
+    pub pub_id: PublicationId,
+    pub pub_seq: u64,
+    pub op_id: str,
+    pub source_rev: u64,
+    pub source_generation: str,
+    pub source_checksum: str,
+    pub frozen_slides_md: str,
+    pub pinned_manifest: Pinned,
+    pub status: BuildStatus,
+}
+
+/// Keep compact receipts after the source ages out, within the same retry window as edits.
+@derive(std.Json, Eq, Show)
+pub struct Published {
+    pub op_id: str,
+    pub pub_id: PublicationId,
+    pub source_rev: u64,
+    @std.Json(omit_empty) pub source_checksum: Option<str> = .None,
+    // A discarded branch or a lagging snapshot can leave a sequence gap.
+    @std.Json(omit_empty) pub skipped: Option<u64> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Publications {
+    pub receipts: Vec<Published> = [],
+    pub version: u64 = 0,
+    pub ready_publication_id: Option<PublicationId> = .None,
+    pub ready_pub_seq: u64 = 0,
+    pub history: Vec<Publication> = [],
+    @std.Json(omit_empty) pub reserved_through: Option<u64> = .None,
+}
+
+pub fn Publications.job(b: Publications) -> Option<Publication> {
+    for p in b.history { if p.status is .Pending | .Building | .Promoting { .. } { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn State.publication_version(s: State) -> u64 {
+    if s.publications is .Some(b) { b.version } else { 0 }
+}
+
+pub fn State.draft(s: State) -> State {
+    State { rev: s.rev, document_rev: s.document_rev, document: s.document.clone(), proposals: s.proposals.clone(), next_proposal: s.next_proposal }
+}
+
+priv fn Publications.last_seq(b: Publications) -> u64 {
+    if b.history.is_empty() { 0 } else { b.history[b.history.len() - 1].pub_seq }
+}
+
+/// Reserve sequences observed in ready.json but absent from this history.
+/// Replaying a restore or repair must not consume another sequence.
+pub fn Publications.reserve(mut b: Publications, through: u64) -> bool {
+    if through <= (b.reserved_through ?? b.last_seq()) { return false }
+    b.reserved_through = .Some(through)
+    b.version = std.num.max(b.version + 1, through)
+    true
+}
+
+/// Replay precedes the draft guard. The actor has already checked the history.
+pub fn Publications.capture(mut b: Publications, state: State, generation: str, op_id: str, expected_rev: u64) -> PublicationId fails { Reject } {
+    check_id(op_id, "op_id")?
+    for r in b.receipts {
+        if r.op_id == op_id {
+            if r.source_rev != expected_rev { fail Reject.OpIdReused(op_id.clone()) }
+            return r.pub_id.clone()
+        }
+    }
+    for p in b.history {
+        if p.op_id == op_id {
+            if p.source_rev != expected_rev || p.source_generation != generation { fail Reject.OpIdReused(op_id.clone()) }
+            return p.pub_id.clone()
+        }
+    }
+    if expected_rev != state.rev { fail Reject.RevisionConflict { expected: expected_rev, actual: state.rev } }
+    let last = b.last_seq()
+    let seq = (b.reserved_through ?? last) + 1
+    let source = render(state.document)
+    let sum = checksum(source)
+    let id = publication_id(seq, expected_rev, generation, .Some(sum.clone()), op_id)
+    let layouts: Vec<Layout> = []
+    for s in state.document.slides { layouts.push(state.document.layout_of(s)) }
+    let entry = Publication {
+        pub_id: id.clone(), pub_seq: seq, op_id: op_id.clone(), source_rev: expected_rev, source_generation: generation.clone(),
+        source_checksum: sum.clone(), frozen_slides_md: move source,
+        pinned_manifest: Pinned { theme: state.document.deck.theme, layouts }, status: .Pending,
+    }
+    let next = b.clone()
+    if next.receipts.len() == LEDGER_MAX_OPS { next.receipts = next.receipts.slice(1, LEDGER_MAX_OPS) }
+    next.receipts.push(Published { op_id: op_id.clone(), pub_id: id.clone(), source_rev: expected_rev,
+        source_checksum: .Some(sum), skipped: if seq > last + 1 { .Some(seq - last - 1) } else { .None } })
+    next.reserved_through = .None
+    next.history.push(move entry)
+    next.version += 1
+    // Reserve room for every active job's terminal status. Never evict active work or the ready pointer.
+    while next.history.len() > HISTORY || std.json.encode(next).len() + HISTORY * 1024 > MAX_PUBLICATIONS_BYTES {
+        let discard: u64 = 0
+        for p in next.history {
+            if p.pub_seq != next.ready_pub_seq && !(p.status is .Pending | .Building | .Promoting { .. }) { discard = p.pub_seq; break }
+        }
+        if discard == 0 { fail Reject.Limit { what: "publication backlog", max: HISTORY } }
+        next.history.retain { p => p.pub_seq != discard }
+    }
+    b = move next
+    id
+}
+
+pub fn Publications.transition(mut b: Publications, id: PublicationId, status: BuildStatus) fails { Reject } {
+    for p in mut b.history {
+        if p.pub_id != id { continue }
+        if !(p.status is .Pending && status is .Building) &&
+            !(p.status is .Building && status is .Promoting { .. } | .Failed { .. }) &&
+            !(p.status is .Promoting { .. } && status is .Ready { .. } | .Failed { .. } | .Promoting { .. }) {
+            fail invalid("publication", "invalid transition")
+        }
+        if status is .Ready { .. } && p.pub_seq > b.ready_pub_seq {
+            b.ready_pub_seq = p.pub_seq
+            b.ready_publication_id = .Some(id.clone())
+        }
+        p.status = status.clone()
+        b.version += 1
+        return
+    }
+    fail Reject.Missing { kind: "publication", id: id.text() }
+}
+
+pub fn Publications.validate(b: Publications, rev: u64, generation: str) fails { Reject } {
+    let bad = invalid("publication", "inconsistent publication history")
+    if b.history.len() > HISTORY || std.json.encode(b).len() > MAX_PUBLICATIONS_BYTES ||
+        b.version >= std.u64.MAX - 32 || b.receipts.len() > LEDGER_MAX_OPS { fail bad.clone() }
+    let latest = b.last_seq()
+    if b.reserved_through is .Some(n) && (n <= latest || n > b.version) { fail bad.clone() }
+    if b.history.is_empty() {
+        if b.reserved_through is .None || !b.receipts.is_empty() || b.ready_publication_id is .Some(_) || b.ready_pub_seq != 0 { fail bad }
+        return
+    }
+    // Receipts form a contiguous suffix except for explicitly journaled gaps.
+    if latest == 0 || latest > b.version || b.receipts.is_empty() { fail bad.clone() }
+    let base = latest
+    for r in b.receipts {
+        let gap = r.skipped ?? 0
+        if r.skipped == .Some(0) || gap >= base { fail bad.clone() }
+        base -= gap + 1
+    }
+    if base != 0 && b.receipts.len() < LEDGER_MAX_OPS { fail bad.clone() }
+    let seq = base
+    let received: Map<str, PublicationId> = Map.new()
+    let prior: u64 = 0
+    for r in b.receipts {
+        seq += (r.skipped ?? 0) + 1
+        check_id(r.op_id, "op_id")?
+        if received.contains(r.op_id) || r.source_rev == 0 || r.source_rev < prior || r.source_rev > rev ||
+            r.pub_id != publication_id(seq, r.source_rev, generation, r.source_checksum, r.op_id) { fail bad.clone() }
+        prior = r.source_rev
+        received.insert(r.op_id.clone(), r.pub_id.clone())
+    }
+    prior = 0
+    let ready: Option<PublicationId> = .None
+    let highest: u64 = 0
+    let last: u64 = 0
+    let ops: Set<str> = Set.new()
+    for p in b.history {
+        check_id(p.op_id, "op_id")?
+        if !ops.insert(p.op_id.clone()) || p.source_generation != generation || p.source_rev == 0 || p.source_rev > rev ||
+            p.pub_seq <= last || p.source_rev < prior || p.pub_seq > latest ||
+            p.pub_id != publication_id(p.pub_seq, p.source_rev, generation,
+                if p.pub_id.text().contains("~") { .Some(p.source_checksum.clone()) } else { .None }, p.op_id) ||
+            p.frozen_slides_md.len() > MAX_RENDERED || p.source_checksum != checksum(p.frozen_slides_md) ||
+            p.pinned_manifest.layouts.len() > MAX_SLIDES || p.pinned_manifest.layouts.is_empty() { fail bad.clone() }
+        if p.pub_seq > base {
+            if received.get_cloned(p.op_id) != .Some(p.pub_id.clone()) { fail bad.clone() }
+        } else if received.contains(p.op_id) || p.source_rev > b.receipts[0].source_rev { fail bad.clone() }
+        prior = p.source_rev
+        last = p.pub_seq
+        match p.status {
+            .Ready { artifact_checksum, file_count, total_bytes, .. } => {
+                if file_count == 0 || file_count > MAX_FILES || total_bytes == 0 || total_bytes > MAX_BUNDLE || artifact_checksum.is_empty() { fail bad.clone() }
+                ready = .Some(p.pub_id.clone())
+                highest = last
+            }
+            .Promoting { expected_etag, target_pointer, serial, file_count, total_bytes, .. } => {
+                if serial == 0 || target_pointer != p.pointer(target_pointer.artifact_checksum) || target_pointer.artifact_checksum.is_empty() ||
+                    file_count == 0 || file_count > MAX_FILES || total_bytes == 0 || total_bytes > MAX_BUNDLE { fail bad.clone() }
+                if expected_etag is .Some(tag) && (tag.is_empty() || tag.len() > 256) { fail bad.clone() }
+            }
+            .Failed { reason, .. } => check_line(reason, "failure", 256)?,
+            _ => (),
+        }
+    }
+    if highest != b.ready_pub_seq || ready != b.ready_publication_id { fail bad }
+}
+
+pub fn State.has_build(s: State) -> bool {
+    if s.publications is .Some(b) {
+        for p in b.history { if p.status is .Pending | .Building | .Promoting { .. } { return true } }
+    }
+    false
+}

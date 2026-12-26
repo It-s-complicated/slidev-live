@@ -37,7 +37,59 @@ priv fn latest(r: Reply) -> Option<storage.Latest> fails { storage.RemoteError }
     .Some(storage.Latest { at, etag: r.etag.clone() })
 }
 
+/// Only overlapping requests share an immutable manifest read. Remove the
+/// entry at the last release, so a failed read never poisons a later retry.
+priv struct Flight { result: std.sync.Shared<std.sync.Mutex<Option<Result<Reply, storage.RemoteError>>>> }
+
+priv fn release(move f: Flight) {
+    let Flight { result } = move f
+    std.sync.Shared.release_mutex(move result)
+}
+
+priv fn manifest(helper: str, call: Call, flights: std.sync.Mutex<storage.Table<Flight>>) -> Reply
+needs { std.sys.Process } fails { storage.RemoteError } {
+    let f = flights.with { mut t =>
+        match move (t.with(call.key) { e => Flight { result: e.result.share() } }) {
+            .Some(existing) => return move existing,
+            .None => (),
+        }
+        let result = std.sync.Shared.new_mutex<Option<Result<Reply, storage.RemoteError>>>(.None)
+        t.put(call.key, Flight { result: result.share() })
+        Flight { result: move result }
+    }
+    let reply = f.result.with_mutex { mut cached =>
+        if cached is .Some(r) { return r.clone() }
+        let r = try invoke(helper, call)
+        cached = .Some(r.clone())
+        r
+    }
+    release(move f)
+    let last: Option<Flight> = flights.with { mut t =>
+        if (t.with(call.key) { e => std.sync.Shared.strong_count(e.result) }) == .Some(1) { t.take(call.key) } else { .None }
+    }
+    match move last { .Some(e) => release(move e), .None => () }
+    reply?
+}
+
+priv fn cleanup(move flights: std.sync.Mutex<storage.Table<Flight>>) {
+    storage.Table.drain(std.sync.Mutex.into_inner(move flights)) { move e => release(move e) }
+}
+
 pub layer Node(helper: str): storage.RemoteStore needs { std.sys.Process } {
+    let flights: std.sync.Mutex<storage.Table<Flight>> = std.sync.Mutex.new<storage.Table<Flight>>(storage.Table.new())
+    defer cleanup(move flights)
+
+    fn get_artifact(id: domain.PresentationId, object: storage.Artifact) -> Option<storage.Object> fails { storage.RemoteError } {
+        let call = Call { op: "get_artifact", key: object.key(id) }
+        let r = if call.key.ends_with("/manifest.json") { manifest(helper, call, flights)? } else { invoke(helper, call)? }
+        if r.status == "NotFound" { return .None }
+        let bytes = std.enc.base64_decode_vec(r.body, .Standard) catch { _ => fail corrupt() }
+        .Some(storage.Object { bytes, etag: r.etag.clone() })
+    }
+    fn put_artifact(id: domain.PresentationId, object: storage.Artifact, bytes: [u8], expected: Option<str>) fails { storage.RemoteError } {
+        let r = invoke(helper, Call { op: "put_artifact", key: object.key(id), body: std.enc.base64_str(bytes, .Standard), expected: expected.clone() })?
+        if r.status != "Ok" { fail unavailable() }
+    }
     fn get_latest(id: domain.PresentationId) -> Option<storage.Latest> fails { storage.RemoteError } {
         latest(invoke(helper, Call { op: "get_latest", key: storage.latest_key(id) })?)?
     }

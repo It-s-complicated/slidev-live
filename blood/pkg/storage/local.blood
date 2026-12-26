@@ -19,6 +19,8 @@ pub enum StoreError {
 /// pointer that none of this explains was written by somebody else.
 @derive(std.Json, Eq, Show)
 pub struct RemoteMark {
+    /// A reconciliation committed locally still owes a conditional ready fence.
+    pub repair_ready: bool = false,
     /// The newest snapshot known to be complete in the remote store and pointed at.
     pub confirmed: Option<domain.Pointer> = .None,
     /// The newest snapshot this volume may have pointed the remote store at. Written before the
@@ -47,8 +49,14 @@ pub fn RemoteMark.explains(m: RemoteMark, p: domain.Pointer) -> bool {
     m.confirmed == .Some(p.clone()) || m.intent == .Some(p.clone()) || m.replaces.contains(p)
 }
 
-/// Fails unless this can be the mark of a volume that holds `history` up to `rev`.
-priv fn RemoteMark.check(m: RemoteMark, history: str, rev: u64) fails { StoreError } {
+/// Draft and publication updates can independently require a new snapshot.
+pub fn RemoteMark.behind_state(m: RemoteMark, state: domain.State) -> bool {
+    if m.diverged is .Some(_) { return false }
+    if m.confirmed is .Some(at) { return at.rev < state.rev || (at.publication_version ?? 0) < state.publication_version() }
+    true
+}
+
+priv fn RemoteMark.check(m: RemoteMark, history: str, rev: u64, version: u64) fails { StoreError } {
     let known: Vec<domain.Pointer> = m.replaces.clone()
     for p in [m.confirmed.clone(), m.intent.clone(), m.diverged.clone()] { if p is .Some(at) { known.push(at.clone()) } }
     for at in known { if !at.is_well_formed() { fail unfit("it names no snapshot") } }
@@ -60,12 +68,17 @@ priv fn RemoteMark.check(m: RemoteMark, history: str, rev: u64) fails { StoreErr
     for p in [m.confirmed.clone(), m.intent.clone()] {
         let .Some(at) = p else { continue }
         if at.generation != history { fail unfit("it belongs to another history") }
-        if at.rev > rev { fail unfit("it is ahead of the presentation") }
+        if at.rev > rev || (at.publication_version ?? 0) > version { fail unfit("it is ahead of the presentation") }
         if m.replaces.contains(at) { fail unfit("it both trusts and distrusts a pointer") }
     }
     let .Some(confirmed) = m.confirmed else { return }
-    // Whatever is confirmed was noted as an intent first. One revision has one content.
-    let ordered = if m.intent is .Some(intent) { confirmed.rev < intent.rev || confirmed == intent } else { false }
+    // The pair of draft and publication versions uniquely names the local state.
+    let ordered = if m.intent is .Some(intent) {
+        let from_version = confirmed.publication_version ?? 0
+        let to_version = intent.publication_version ?? 0
+        confirmed == intent || (confirmed.rev <= intent.rev && from_version <= to_version &&
+            (confirmed.rev < intent.rev || from_version < to_version))
+    } else { false }
     if !ordered { fail unfit("what is confirmed was never intended") }
 }
 
@@ -93,9 +106,9 @@ pub fn Loaded.validate(l: Loaded, id: domain.PresentationId) fails { StoreError 
         .Ok(_) => (),
         .Err(r) => fail StoreError.Corrupt { reason: "$r" },
     }
-    l.remote.check(l.origin.generation, l.state.rev)?
+    l.remote.check(l.origin.generation, l.state.rev, l.state.publication_version())?
     // Whatever is confirmed at this revision is the intent too, so that one says it for both.
-    if l.remote.intent is .Some(at) && at.rev == l.state.rev && at != l.pointer(id) { fail unfit("it names other content at this revision") }
+    if l.remote.intent is .Some(at) && at.rev == l.state.rev && (at.publication_version ?? 0) == l.state.publication_version() && at != l.pointer(id) { fail unfit("it names other content at this revision") }
 }
 
 /// The name of the snapshot that presentation `id` has while it holds `l`.
@@ -119,6 +132,8 @@ pub shareable service LocalStore {
     fn replace(id: domain.PresentationId, snapshot: domain.Snapshot, remote: RemoteMark) fails { StoreError };
     /// Stores one accepted operation: state, receipt and log entry together or not at all.
     fn commit(id: domain.PresentationId, commit: domain.Commit) fails { StoreError };
+    fn publish(id: domain.PresentationId, before: domain.State, book: domain.Publications) fails { StoreError };
+    fn scan(id: domain.PresentationId) -> (bool, bool) fails { StoreError };
     fn mark_remote(id: domain.PresentationId, mark: RemoteMark) fails { StoreError };
     fn close(id: domain.PresentationId);
     /// Up to `limit` presentations on this volume whose IDs sort after `after`, in order.

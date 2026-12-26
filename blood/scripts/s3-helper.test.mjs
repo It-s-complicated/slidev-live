@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { text } from 'node:stream/consumers'
+import { buffer, text } from 'node:stream/consumers'
 
 test('only signed object requests, immutable snapshots and ETag compare-and-swap', async t => {
   const objects = new Map(), requests = []
@@ -15,7 +15,7 @@ test('only signed object requests, immutable snapshots and ETag compare-and-swap
       if (!old) return res.writeHead(404).end()
       return res.writeHead(200, { etag: old.etag }).end(old.body)
     }
-    const body = await text(req)
+    const body = await buffer(req)
     if (old ? req.headers['if-match'] !== old.etag : req.headers['if-none-match'] !== '*')
       return res.writeHead(412).end()
     const etag = '"' + requests.length + '"'
@@ -49,8 +49,28 @@ test('only signed object requests, immutable snapshots and ETag compare-and-swap
   assert.equal((await call('get_latest', '', null, '../latest')).status, 'Unavailable')
   assert.equal((await call('get_latest')).status, 'Unavailable')
   assert.equal(requests.length, 12)
+  const asset = 'presentations/demo/builds/pub-1-r1-ggen/assets/modules/font.woff2'
+  const ready = 'presentations/demo/ready.json'
+  const bytes = Buffer.from([255, 0, 123, 80]).toString('base64')
+  const pointer = Buffer.from('{"pub_id":"pub-1-r1-ggen"}').toString('base64')
+  assert.equal((await call('get_artifact', '', null, ready)).status, 'NotFound')
+  assert.equal((await call('put_artifact', bytes, null, asset)).status, 'Ok')
+  assert.equal((await call('put_artifact', bytes, null, asset)).status, 'PreconditionFailed')
+  assert.equal((await call('get_artifact', '', null, asset)).body, bytes)
+  assert.equal((await call('put_artifact', bytes, '"14"', asset)).status, 'Unavailable')
+  assert.equal((await call('get_artifact', '', null, asset + '/../bad')).status, 'Unavailable')
+  const tag = (await call('put_artifact', pointer, null, ready)).etag
+  assert.equal((await call('put_artifact', pointer, null, ready)).status, 'PreconditionFailed')
+  assert.equal((await call('put_artifact', pointer, tag, ready)).status, 'Ok')
+  assert.equal((await call('put_artifact', pointer, tag, ready)).status, 'PreconditionFailed')
+  assert.equal((await call('get_artifact', '', null, ready)).body, pointer)
+  const branched = asset.replace('ggen/', 'ggen~18446744073709551615/')
+  assert.equal((await call('put_artifact', bytes, null, branched)).status, 'Ok')
+  assert.equal((await call('get_artifact', '', null, branched)).body, bytes)
+  assert.equal((await call('get_artifact', '', null, asset.replace('ggen/', 'ggen~01/'))).status, 'Unavailable')
+  assert.equal(requests.length, 23)
   for (const req of requests) {
-    assert.match(req.url, /^\/bucket\/private\/presentations\/demo\/(latest|gen\/1-123)$/)
+    assert.match(req.url, /^\/bucket\/private\/presentations\/demo\/(latest|gen\/1-123|ready\.json|builds\/pub-1-r1-ggen(?:~18446744073709551615)?\/assets\/modules\/font\.woff2)$/)
     assert.match(req.headers.authorization, /^AWS4-HMAC-SHA256 Credential=test\/.+\/test\/s3\/aws4_request, SignedHeaders=.*Signature=[0-9a-f]{64}$/)
   }
 })

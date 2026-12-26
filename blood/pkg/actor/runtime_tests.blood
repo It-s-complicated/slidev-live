@@ -1608,6 +1608,10 @@ test "a file that an edit overtook while it was written is not ready" {
 priv layer Slow: storage.RemoteStore, Gate {
     let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     let closed: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(true)
+    fn get_artifact(_id: domain.PresentationId, _object: storage.Artifact) -> Option<storage.Object> fails { storage.RemoteError } { .None }
+    fn put_artifact(_id: domain.PresentationId, _object: storage.Artifact, _bytes: [u8], _expected: Option<str>) fails { storage.RemoteError } {
+        fail storage.RemoteError.Unavailable("disabled")
+    }
     fn put_snapshot(_id: domain.PresentationId, _at: domain.Pointer, _bytes: [u8]) fails { storage.RemoteError } {}
     fn get_snapshot(_id: domain.PresentationId, _at: domain.Pointer) -> Option<Vec<u8>> fails { storage.RemoteError } { .None }
     fn put_latest(_id: domain.PresentationId, _to: domain.Pointer, _expected_etag: Option<str>) -> str fails { storage.RemoteError } { "1" }

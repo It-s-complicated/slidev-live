@@ -6,6 +6,7 @@ Workspace {
         "pkg/actor"
         "pkg/s3"
         "pkg/preview"
+        "pkg/publish"
         "pkg/web"
         "apps/server"
     ]

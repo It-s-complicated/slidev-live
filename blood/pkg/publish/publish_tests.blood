@@ -1,0 +1,431 @@
+namespace publish
+
+priv layer Fake: BuildHost {
+    fn build(job: actor.Build) -> Vec<File> fails { Failure } {
+        [File { path: "index.html", bytes: std.bytes.of_str(job.publication.frozen_slides_md) },
+            File { path: "assets/logo.png", bytes: [0, 255, 17] }]
+    }
+}
+
+test "publication captures a durable revision and replicates independently of edits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, actor.Events.Ignore, storage.LocalStore.Memory, storage.RemoteStore.Memory, Fake } {
+        let rt = actor.Runtime.new(actor.Config { workspace_dir: "/work", replicate_delay_ns: 0 })
+        defer actor.Runtime.abandon(move rt)
+        rt.create("deck", "Demo", "create")?
+        let .Some(id) = domain.PresentationId.parse("deck") else { fail std.NotFound {} }
+        let v = rt.view("deck")?
+        let pid = rt.publish("deck", "publish", 1, v.generation)?
+        let c = Config { dir: "/cache", remote: true }
+        assert once(rt, c)
+        let view = rt.view("deck")?
+        assert view.publications.ready_publication_id == .Some(pid.clone())
+        assert view.state.rev == 1
+        assert rt.replicate_once() == 1
+        let cold = Config { dir: "/cold", remote: true }
+        assert ready(cold, id)? is .Some(p) && p.pub_id == pid
+        assert asset(cold, id, pid, "assets/logo.png")? == .Some([0, 255, 17])
+    }
+}
+
+test "publication guards, bounded retained history and reversed terminal order" {
+    let b = domain.Publications {}
+    let state = domain.State.create(domain.starter_document("First"))?
+    let first = b.capture(state, "gen", "a", 1)?
+    assert b.capture(state, "gen", "a", 1)? == first && b.version == 1
+    assert (try b.capture(state, "gen", "a", 2)) is .Err(.OpIdReused(_))
+    assert (try b.capture(state, "gen", "b", 2)) is .Err(.RevisionConflict { .. })
+    b.transition(first, .Building)?
+    let second = b.capture(state, "gen", "b", 1)?
+    b.transition(second, .Building)?
+    let success = domain.BuildStatus.Ready { artifact_checksum: "10", file_count: 2, total_bytes: 17, built_at_ms: 41 }
+    for p in b.history.clone() {
+        b.transition(p.pub_id, .Promoting { expected_etag: .None, target_pointer: p.pointer("10"),
+            serial: p.pub_seq, file_count: 2, total_bytes: 17, built_at_ms: 41 })?
+    }
+    b.transition(second, success)?
+    b.transition(first, success)?
+    assert (try b.transition(first, .Building)) is .Err(_)
+    for i in 3..=17 {
+        let pid = b.capture(state, "gen", "op$i", 1)?
+        b.transition(pid, .Building)?
+        b.transition(pid, .Failed { reason: "no build", failed_at_ms: 1 })?
+        b.validate(1, "gen")?
+    }
+    assert b.history.len() == domain.HISTORY && b.ready_publication_id == .Some(second) && b.ready_pub_seq == 2
+    assert b.capture(state, "gen", "a", 1)? == first
+    for bad in ["../pub-1-r1", "pub-0-r1", "pub-1-r0", "pub-01-r1", "pub-1-r01", "pub-1-r1/", "pub-1-r1%00"] {
+        assert domain.PublicationId.parse(bad) is .None
+    }
+}
+
+test "publication resumes pending and building after crashes including after the pointer landed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, actor.Events.Ignore, storage.LocalStore.Memory, storage.RemoteStore.Memory, Fake } {
+        let config = actor.Config { workspace_dir: "/work", replicate_delay_ns: 0 }
+        let c = Config { dir: "/cache", remote: true }
+        let .Some(id) = domain.PresentationId.parse("deck") else { fail std.NotFound {} }
+        let pid = {
+            let rt = actor.Runtime.new(config.clone())
+            defer actor.Runtime.abandon(move rt)
+            rt.create("deck", "Demo", "create")?
+            let generation = rt.view("deck")?.generation.clone()
+            assert (try rt.publish("deck", "p", 1, "other")) is .Err(.Rejected(_))
+            let pid = rt.publish("deck", "p", 1, generation)?
+            assert rt.replicate_once() == 1
+            pid
+        }
+        let result = {
+            let restarted = actor.Runtime.new(config.clone())
+            defer actor.Runtime.abandon(move restarted)
+            assert restarted.resume()?.is_empty() && restarted.live() == 0
+            let .Some(job) = restarted.claim_build() else { fail std.NotFound {} }
+            execute(restarted, c, job)?
+        }
+        assert result is .Some(.Ready { .. })
+        let recovered = actor.Runtime.new(config.clone())
+        defer actor.Runtime.abandon(move recovered)
+        assert recovered.resume()?.is_empty()
+        assert once(recovered, c)
+        assert recovered.view("deck")?.publications.ready_publication_id == .Some(pid.clone())
+        assert recovered.replicate_once() == 1
+        let .Some(latest) = storage.RemoteStore.get_latest(id)? else { fail std.NotFound {} }
+        assert latest.at.rev == 1 && latest.at.publication_version == .Some(4)
+        assert !once(recovered, c)
+    }
+}
+
+test "publication upload failure and a delayed CAS cannot clear or regress ready" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, actor.Events.Ignore, storage.LocalStore.Memory, storage.RemoteStore.Memory, Fake } {
+        let rt = actor.Runtime.new(actor.Config { workspace_dir: "/work" })
+        defer actor.Runtime.abandon(move rt)
+        rt.create("deck", "Demo", "create")?
+        let generation = rt.view("deck")?.generation.clone()
+        let .Some(id) = domain.PresentationId.parse("deck") else { fail std.NotFound {} }
+        let c = Config { dir: "/cache", remote: true }
+        let first = rt.publish("deck", "p", 1, generation)?
+        assert once(rt, c)
+        let _ = rt.publish("deck", "p2", 1, generation)?
+        storage.RemoteControl.fault(.PutArtifact, 1, .Lost)
+        assert once(rt, c)
+        let v = rt.view("deck")?
+        assert v.publications.history[1].status is .Failed { .. } && v.publications.ready_publication_id == .Some(first.clone())
+        let last = rt.publish("deck", "p3", 1, generation)?
+        storage.RemoteControl.fault(.PutReady, 1, .Delayed)
+        assert once(rt, c)
+        assert ready(c, id)? is .Some(p) && p.pub_id == first
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert once(rt, c)
+        assert storage.RemoteControl.deliver() == 0
+        assert ready(c, id)? is .Some(p) && p.pub_id == last
+        let cold = Config { dir: "/cold", remote: true }
+        assert ready(cold, id)? is .Some(p) && p.pub_id == last
+        storage.RemoteControl.plant("presentations/deck/builds/${last.text()}/index.html", "damaged")
+        assert (try asset(cold, id, last, "index.html")) is .Err(_)
+    }
+}
+
+test "publication recovers a successful but unanswered pointer without repeating uploads" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, actor.Events.Ignore, storage.LocalStore.Memory, storage.RemoteStore.Memory, Fake } {
+        let rt = actor.Runtime.new(actor.Config { workspace_dir: "/work" })
+        defer actor.Runtime.abandon(move rt)
+        rt.create("deck", "Demo", "create")?
+        let pid = rt.publish("deck", "p", 1, rt.view("deck")?.generation)?
+        let c = Config { dir: "/cache", remote: true }
+        storage.RemoteControl.fault(.PutReady, 1, .Stored)
+        assert once(rt, c)
+        let before = storage.RemoteControl.counts()
+        assert rt.view("deck")?.publications.ready_publication_id is .None
+        storage.RemoteControl.set_outage(true)
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert once(rt, c)
+        assert rt.view("deck")?.publications.history[0].status is .Promoting { .. }
+        storage.RemoteControl.set_outage(false)
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert once(rt, c)
+        assert rt.view("deck")?.publications.ready_publication_id == .Some(pid)
+        assert storage.RemoteControl.counts().put_artifact == before.put_artifact + 1
+    }
+}
+
+test "publication validates the entry point, file size, traversal, duplicates and checksums" {
+    let .Some(pid) = domain.PublicationId.parse("pub-1-r1-gg") else { fail std.NotFound {} }
+    for path in ["", "/", "../secret", "a/.hidden", "a//file", "x%2f", "a\\b", "a/./b", "a..b"] {
+        assert !storage.safe_path(path)
+    }
+    let index = storage.Asset { path: "index.html", size: 5, checksum: "1" }
+    let cases: Vec<Vec<storage.Asset>> = [[], [index.clone(), index.clone()], [storage.Asset { size: domain.MAX_ASSET + 1, ..index.clone() }],
+        [storage.Asset { path: "../secret", ..index.clone() }]]
+    for files in cases {
+        let pointer = domain.BundlePointer { pub_id: pid.clone(), pub_seq: 1, source_generation: "g", source_checksum: "1", artifact_checksum: storage.sum(std.json.encode(files)) }
+        assert (try check(storage.Manifest { pointer, files: files.clone(), built_at_ms: 0 }, pid)) is .Err(_)
+    }
+}
+
+test "publication stale ETag after another writer wins never promotes the loser" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, actor.Events.Ignore, storage.LocalStore.Memory, storage.RemoteStore.Memory, Fake } {
+        let rt = actor.Runtime.new(actor.Config { workspace_dir: "/work" })
+        defer actor.Runtime.abandon(move rt)
+        rt.create("deck", "Demo", "create")?
+        let .Some(id) = domain.PresentationId.parse("deck") else { fail std.NotFound {} }
+        let generation = rt.view("deck")?.generation.clone()
+        let c = Config { dir: "/cache", remote: true }
+        let _ = rt.publish("deck", "first", 1, generation)?
+        assert once(rt, c)
+        let .Some(old) = storage.RemoteStore.get_artifact(id, .Ready)? else { fail std.NotFound {} }
+        let second = rt.publish("deck", "second", 1, generation)?
+        assert once(rt, c)
+        assert (try storage.RemoteStore.put_artifact(id, .Ready, old.bytes, .Some(old.etag.clone()))) is .Err(.PreconditionFailed)
+        let cold = Config { dir: "/cold", remote: true }
+        assert ready(cold, id)? is .Some(p) && p.pub_id == second
+        assert ready(c, id)? is .Some(p) && p.pub_id == second
+    }
+}
+
+test "SQLite Promoting survives a delayed CAS, failed manifest retry, late delivery and restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, actor.Events.Ignore, storage.LocalStore.Sqlite("/data"), storage.RemoteStore.Memory, Fake } {
+        let cfg = actor.Config { workspace_dir: "/work", artifacts_dir: "/local" }
+        let c = Config { dir: "/local", remote: true }
+        let cold = Config { dir: "/cold", remote: true }
+        let .Some(id) = domain.PresentationId.parse("deck") else { fail std.NotFound {} }
+        let second = {
+            let rt = actor.Runtime.new(cfg.clone())
+            defer actor.Runtime.abandon(move rt)
+            rt.create("deck", "Deck", "create")?
+            let g = rt.view("deck")?.generation.clone()
+            let a = rt.publish("deck", "a", 1, g)?
+            assert once(rt, c)
+            let b = rt.publish("deck", "b", 1, g)?
+            storage.RemoteControl.fault(.PutReady, 1, .Delayed)
+            assert once(rt, c)
+            assert ready(cold, id)? is .Some(p) && p.pub_id == a
+            assert asset(cold, id, b, "index.html")? is .None
+            storage.RemoteControl.fault(.GetArtifact, 1, .Lost)
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            assert once(rt, c)
+            assert rt.view("deck")?.publications.history[1].status is .Promoting { .. }
+            assert storage.RemoteControl.deliver() == 1
+            assert ready(cold, id)? is .Some(p) && p.pub_id == b
+            assert asset(cold, id, b, "index.html")? is .Some(_)
+            assert asset(cold, id, a, "index.html")? is .Some(_)
+            b
+        }
+        let rt = actor.Runtime.new(cfg.clone())
+        defer actor.Runtime.abandon(move rt)
+        assert rt.resume()?.is_empty()
+        assert rt.view("deck")?.publications.history[1].status is .Promoting { target_pointer, .. } && target_pointer.pub_id == second
+        assert once(rt, c)
+        assert rt.view("deck")?.publications.ready_publication_id == .Some(second.clone())
+        assert ready(cold, id)? is .Some(p) && p.pub_id == second
+    }
+}
+
+test "visible local pointer survives post-rename sync failure and retries to durable Ready" {
+    let witnessed = false
+    for at in 1..36u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Fixed, actor.Events.Ignore, storage.LocalStore.Memory, storage.RemoteStore.Memory, Fake } {
+            let c = Config { dir: "/local", remote: false }
+            let rt = actor.Runtime.new(actor.Config { workspace_dir: "/work" })
+            defer actor.Runtime.abandon(move rt)
+            rt.create("deck", "Deck", "create")?
+            let pid = rt.publish("deck", "publish", 1, rt.view("deck")?.generation)?
+            let .Some(job) = rt.claim_build() else { fail std.NotFound {} }
+            let m = bundle(c, job)?
+            let intent = domain.BuildStatus.Promoting { expected_etag: .None, target_pointer: m.pointer.clone(),
+                serial: 1, file_count: m.files.len(), total_bytes: check(m, pid)?, built_at_ms: m.built_at_ms }
+            let status = rt.promote(job, intent) {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                dispatch(c, job.id, intent, false)
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            rt.finish_build(job, status)
+            if status is .None && ready(c, job.id)? is .Some(p) && p.pub_id == pid {
+                assert rt.view("deck")?.publications.history[0].status is .Promoting { .. }
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                assert once(rt, c)
+                assert rt.view("deck")?.publications.ready_publication_id == .Some(pid.clone())
+                witnessed = true
+                break
+            }
+        }
+    }
+    assert witnessed
+}
+
+test "reconcile to unpublished history fences delayed writes and resumes the decision after a crash" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, actor.Events.Ignore, storage.LocalStore.Sqlite("/data"), storage.RemoteStore.Memory, Fake } {
+        let cfg = actor.Config { workspace_dir: "/work", artifacts_dir: "/cache", replicate_delay_ns: 0 }
+        let c = Config { dir: "/cache", remote: true }
+        let .Some(id) = domain.PresentationId.parse("deck") else { fail std.NotFound {} }
+        let first = {
+            let rt = actor.Runtime.new(cfg.clone())
+            defer actor.Runtime.abandon(move rt)
+            rt.create("deck", "Ours", "create")?
+            let g = rt.view("deck")?.generation.clone()
+            let pid = rt.publish("deck", "first", 1, g)?
+            assert once(rt, c)
+            let _ = rt.publish("deck", "outstanding", 1, g)?
+            storage.RemoteControl.fault(.PutReady, 1, .Delayed)
+            assert once(rt, c)
+            let origin = domain.Origin { generation: "theirs", title: "Other", op_id: "new" }
+            let state = domain.State.create(domain.starter_document("Other"))?
+            let snap = domain.Kernel.load("theirs", state, domain.Ledger.new()).snapshot(id, origin).seal()
+            storage.RemoteStore.put_snapshot(id, snap.at, std.bytes.of_str(snap.text))?
+            let _ = storage.RemoteStore.put_latest(id, snap.at, .None)?
+            assert rt.replicate_once() == 1
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            assert rt.claim_build() is .None
+            assert rt.view("deck")?.status.diverged == .Some(snap.at.clone())
+            storage.RemoteControl.fault(.PutReady, 1, .Delayed)
+            assert (try rt.reconcile("deck", 1, snap.at, .Remote)) is .Err(.Unavailable(_))
+            pid
+        }
+        let rt = actor.Runtime.new(cfg.clone())
+        defer actor.Runtime.abandon(move rt)
+        assert rt.resume()?.is_empty()
+        assert !once(rt, c)
+        assert storage.RemoteControl.deliver() == 0
+        assert rt.view("deck")?.generation == "theirs"
+        assert rt.view("deck")?.publications.ready_publication_id is .None
+        assert ready(c, id)? is .None
+        assert ready(Config { dir: "/cache", remote: false }, id)? is .None
+        assert asset(c, id, first, "index.html")? is .Some(_)
+        let next = rt.publish("deck", "first", 1, "theirs")?
+        assert next != first && once(rt, c)
+        assert ready(c, id)? is .Some(p) && p.pub_id == next
+    }
+}
+
+test "backup histories distinguish content and operation even before reserving a remote sequence" {
+    let a = domain.State.create(domain.starter_document("A"))?
+    let backup = domain.Publications {}
+    let first = backup.capture(a, "gen-a", "one", 1)?
+    let original = backup.clone()
+    let b = domain.State.create(domain.starter_document("B"))?
+    b.rev = 2
+    let old = original.capture(b, "gen-a", "two", 2)?
+    let local = domain.State.create(domain.starter_document("Local"))?
+    local.rev = 2
+    let different_source = backup.clone()
+    let different_op = backup.clone()
+    assert different_source.capture(local, "gen-a", "two", 2)? != old
+    assert different_op.capture(b, "gen-a", "another", 2)? != old
+    assert backup.reserve(10) && !backup.reserve(2)
+    backup.validate(2, "gen-a")?
+    assert backup.capture(local, "gen-a", "one", 1)? == first
+    let next = backup.capture(local, "gen-a", "two", 2)?
+    assert next.matches(11, "gen-a") && next != old
+    assert backup.capture(local, "gen-a", "two", 2)? == next
+    backup.validate(2, "gen-a")?
+    backup.receipts[1].skipped = .None
+    assert (try backup.validate(2, "gen-a")) is .Err(_)
+    let empty = domain.Publications {}
+    assert empty.reserve(8)
+    empty.validate(2, "gen-a")?
+    assert empty.capture(local, "gen-a", "two", 2)?.matches(9, "gen-a")
+    empty.validate(2, "gen-a")?
+}
+
+test "unavailable manifest reads before dispatch keep the build retryable" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, actor.Events.Ignore, storage.LocalStore.Memory, storage.RemoteStore.Memory, Fake } {
+        let rt = actor.Runtime.new(actor.Config { workspace_dir: "/work" })
+        defer actor.Runtime.abandon(move rt)
+        rt.create("deck", "Demo", "create")?
+        let pid = rt.publish("deck", "p", 1, rt.view("deck")?.generation)?
+        let c = Config { dir: "/cache", remote: true }
+        storage.RemoteControl.fault(.GetArtifact, 2, .Lost)
+        assert once(rt, c)
+        assert rt.view("deck")?.publications.history[0].status is .Building
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert once(rt, c)
+        assert rt.view("deck")?.publications.ready_publication_id == .Some(pid)
+    }
+}
+
+test "cold Pending snapshot adopts an already visible CAS and retries the seal without rewriting ready" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, actor.Events.Ignore, storage.RemoteStore.Memory, Fake } {
+        let cfg = actor.Config { workspace_dir: "/work", replicate_delay_ns: 0 }
+        let .Some(id) = domain.PresentationId.parse("deck") else { fail std.NotFound {} }
+        provide { storage.LocalStore.Sqlite("/original") } {
+            let rt = actor.Runtime.new(cfg.clone())
+            defer actor.Runtime.abandon(move rt)
+            rt.create("deck", "Demo", "create")?
+            let _ = rt.publish("deck", "first", 1, rt.view("deck")?.generation)?
+            assert rt.replicate_once() == 1
+            storage.RemoteControl.fault(.PutReady, 1, .Delayed)
+            assert once(rt, Config { dir: "/original-cache", remote: true })
+        }
+        assert storage.RemoteControl.deliver() == 1
+        let c = Config { dir: "/restored-cache", remote: true }
+        let .Some(pointer) = ready(c, id)? else { fail std.NotFound {} }
+        let before = storage.RemoteControl.counts()
+        provide { storage.LocalStore.Sqlite("/restored") } {
+            let rt = actor.Runtime.new(cfg.clone())
+            defer actor.Runtime.abandon(move rt)
+            assert rt.view("deck")?.publications.history[0].status is .Pending
+            storage.RemoteControl.fault(.GetArtifact, 2, .Lost)
+            assert once(rt, c)
+            assert rt.view("deck")?.publications.history[0].status is .Building
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            storage.RemoteControl.fault(.PutArtifact, 1, .Lost)
+            assert once(rt, c)
+            assert rt.view("deck")?.publications.history[0].status is .Promoting { .. }
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            assert once(rt, c)
+            assert rt.view("deck")?.publications.ready_publication_id == .Some(pointer.pub_id.clone())
+            assert storage.RemoteControl.counts().put_ready == before.put_ready
+            assert storage.RemoteControl.counts().put_artifact == before.put_artifact + 2
+            assert storage.RemoteStore.get_artifact(id, storage.seal_key(pointer))? is .Some(obj) &&
+                obj.bytes == std.bytes.of_str(std.json.encode(pointer))
+        }
+    }
+}
+
+test "cold snapshot before capture reserves B and cannot replace it without verified publication proof" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, actor.Events.Ignore, storage.RemoteStore.Memory, Fake } {
+        let cfg = actor.Config { workspace_dir: "/work", replicate_delay_ns: 0 }
+        let .Some(id) = domain.PresentationId.parse("deck") else { fail std.NotFound {} }
+        provide { storage.LocalStore.Sqlite("/original") } {
+            let rt = actor.Runtime.new(cfg.clone())
+            defer actor.Runtime.abandon(move rt)
+            rt.create("deck", "Demo", "create")?
+            let g = rt.view("deck")?.generation.clone()
+            let c = Config { dir: "/original-cache", remote: true }
+            let _ = rt.publish("deck", "a", 1, g)?
+            assert once(rt, c) && rt.replicate_once() == 1
+            let _ = rt.publish("deck", "b", 1, g)?
+            storage.RemoteControl.fault(.PutReady, 1, .Delayed)
+            assert once(rt, c)
+        }
+        assert storage.RemoteControl.deliver() == 1
+        let cold = Config { dir: "/cold", remote: true }
+        let .Some(b) = ready(cold, id)? else { fail std.NotFound {} }
+        let key = "presentations/deck/builds/${b.pub_id.text()}/manifest.json"
+        let .Some(bytes) = storage.RemoteControl.object(key) else { fail std.NotFound {} }
+        let seal = storage.seal_key(b).key(id)
+        let puts = storage.RemoteControl.counts().put_ready
+        provide { storage.LocalStore.Sqlite("/restored") } {
+            let rt = actor.Runtime.new(cfg.clone())
+            defer actor.Runtime.abandon(move rt)
+            storage.RemoteControl.fault(.GetArtifact, 1, .Lost)
+            assert (try rt.view("deck")) is .Err(.Unavailable(_))
+            assert rt.view("deck")?.publications.history.len() == 1
+            let next = rt.publish("deck", "c", 1, b.source_generation)?
+            assert next.matches(3, b.source_generation)
+            let wrong: storage.Manifest = decode(bytes)?
+            wrong.pointer.source_checksum = "other"
+            storage.RemoteControl.plant(key, std.json.encode(wrong))
+            assert once(rt, cold)
+            assert storage.RemoteControl.object(seal) is .None && storage.RemoteControl.counts().put_ready == puts
+            storage.RemoteControl.plant(key, bytes)
+            storage.RemoteControl.fault(.PutArtifact, 1, .Lost)
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            assert once(rt, cold)
+            assert storage.RemoteControl.object(seal) is .None && storage.RemoteControl.counts().put_ready == puts
+            assert asset(cold, id, b.pub_id, "index.html")? is .Some(_)
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            assert once(rt, cold)
+            assert rt.view("deck")?.publications.ready_publication_id == .Some(next)
+            assert storage.RemoteControl.counts().put_ready == puts + 1
+            assert asset(cold, id, b.pub_id, "index.html")? is .Some(_)
+        }
+    }
+}

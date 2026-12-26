@@ -1,0 +1,63 @@
+namespace storage
+
+/// Never delete a ready object or reuse its bytes. Even selecting the same
+/// publication again must invalidate delayed If-Match (and If-None-Match) writes.
+@derive(std.Json, Eq, Show)
+pub struct ReadyRecord {
+    pub owner: str,
+    pub serial: u64,
+    pub current: Option<domain.BundlePointer>,
+}
+
+pub fn parse_ready(bytes: [u8]) -> Option<ReadyRecord> {
+    if bytes.len() > 4096 { return .None }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }
+    let r = std.json.decode<ReadyRecord>(text) catch { std.json.Bad { .. } => return .None }
+    if r.serial == 0 || r.serial == std.u64.MAX || !domain.is_item_id(r.owner) { return .None }
+    if r.current is .Some(p) && (p.source_generation != r.owner || !valid_pointer(p)) { return .None }
+    .Some(r)
+}
+
+pub fn valid_pointer(p: domain.BundlePointer) -> bool {
+    p.pub_seq < std.u64.MAX - 32 && domain.is_item_id(p.source_generation) &&
+        p.pub_id.matches(p.pub_seq, p.source_generation) && !p.artifact_checksum.is_empty()
+}
+
+pub fn seal_key(p: domain.BundlePointer) -> Artifact { .File { publication: p.pub_id.clone(), path: "published.json" } }
+
+/// Only call after observing a successful pointer change. The pointer itself
+/// is evidence until the immutable seal is available.
+pub fn seal_remote(id: domain.PresentationId, p: domain.BundlePointer) -> bool needs { RemoteStore } {
+    create_artifact(id, seal_key(p), std.bytes.of_str(std.json.encode(p)))
+}
+
+/// The observed ready record may be the only proof a pin was published.
+/// Verify its remote manifest before making that proof permanent.
+pub fn preserve_pin(id: domain.PresentationId, p: domain.BundlePointer) -> bool needs { std.sys.Fs, RemoteStore } {
+    ensure_bundle("", id, p) && seal_remote(id, p)
+}
+
+pub fn create_artifact(id: domain.PresentationId, key: Artifact, bytes: Vec<u8>) -> bool needs { RemoteStore } {
+    stage_artifact(id, key, bytes) ?? false
+}
+
+/// A failed upload is distinct from an unanswered read of an existing
+/// immutable object. The latter must leave a resumed build retryable.
+pub fn stage_artifact(id: domain.PresentationId, key: Artifact, bytes: Vec<u8>) -> bool needs { RemoteStore } fails { RemoteError } {
+    match (try RemoteStore.put_artifact(id, key, bytes, .None)) {
+        .Ok(_) => true,
+        .Err(.PreconditionFailed) => RemoteStore.get_artifact(id, key)? is .Some(obj) && obj.bytes == bytes,
+        _ => false,
+    }
+}
+
+pub fn cache_ready(dir: str, id: domain.PresentationId, record: ReadyRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = "$dir/${id.text()}"
+    std.sys.Fs.make_dir_all(folder)?
+    if std.sys.Fs.resolve(folder)? != folder { fail std.sys.io(.Invalid, folder) }
+    // Even a directory sync error after rename must retry the full durable
+    // replacement. Callers keep the intent until this returns successfully.
+    let file = std.sys.AtomicFile.create("$folder/ready.json", 420)?
+    if (try file.write_all(std.json.encode(record))) is .Err(e) { file.abort(); fail e.clone() }
+    file.commit_durable_staged(.Stable) catch { e => fail e.clone().into_io_error() }
+}

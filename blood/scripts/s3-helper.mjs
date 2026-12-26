@@ -15,9 +15,18 @@ async function request({ op, key, body, expected }) {
       || bucket.protocol !== 's3:' || !bucket.hostname || bucket.port
       || [url, bucket].some(u => u.username || u.password || u.search || u.hash)) throw Error()
   const latest = op === 'get_latest' || op === 'put_latest'
-  if (!latest && op !== 'get_snapshot' && op !== 'put_snapshot') throw Error()
-  if (!/^presentations\/[a-z0-9][a-z0-9-]{0,62}\/(latest|[A-Za-z0-9][\w-]{0,79}\/\d+-\d+)$/.test(key)
-      || latest !== key.endsWith('/latest')) throw Error()
+  const artifact = op === 'get_artifact' || op === 'put_artifact'
+  const ready = artifact && key.endsWith('/ready.json') && key.split('/').length === 3
+  if (!/^presentations\/[a-z0-9][a-z0-9-]{0,62}\//.test(key)) throw Error()
+  const suffix = key.split('/').slice(2).join('/')
+  if (artifact) {
+    const file = /^builds\/pub-[1-9]\d*-r[1-9]\d*-g[A-Za-z0-9][\w-]{0,79}(?:~(?:0|[1-9]\d{0,19}))?\/([\w-][\w.-]*(?:\/[\w-][\w.-]*)*)$/.exec(suffix)
+    if (!ready && (!file || file[1].length > 240 || suffix.includes('..'))) throw Error()
+    const bytes = Buffer.from(body, 'base64')
+    if (bytes.length > (ready ? 4096 : 8388608) || bytes.toString('base64') !== body) throw Error()
+    body = bytes
+  } else if (latest ? suffix !== 'latest' : !['get_snapshot', 'put_snapshot'].includes(op)
+      || !/^[A-Za-z0-9][\w-]{0,79}\/\d+-\d+$/.test(suffix)) throw Error()
   const path = [decodeURIComponent(url.pathname), bucket.hostname, decodeURIComponent(bucket.pathname), key]
     .flatMap(p => p.split('/')).filter(Boolean)
   if (path.some(p => p === '.' || p === '..')) throw Error()
@@ -28,7 +37,7 @@ async function request({ op, key, body, expected }) {
   if (token) headers['x-amz-security-token'] = token
   if (method === 'PUT') {
     if (expected == null) headers['if-none-match'] = '*'
-    else if (latest && validTag(expected)) headers['if-match'] = expected
+    else if ((latest || ready) && validTag(expected)) headers['if-match'] = expected
     else throw Error()
   }
   const names = Object.keys(headers).sort()
@@ -45,14 +54,15 @@ async function request({ op, key, body, expected }) {
   if (res.status === 404 && method === 'GET') return { status: 'NotFound' }
   if (![200, 201, 204].includes(res.status)) return { status: 'Unavailable' }
   const etag = res.headers.get('etag') ?? ''
-  if (latest && !validTag(etag)) return { status: 'Corrupt' }
+  if ((latest || ready) && !validTag(etag)) return { status: 'Corrupt' }
   if (method === 'PUT') return { status: 'Ok', etag }
   const chunks = []
   let size = 0
   for await (const chunk of res.body ?? []) {
-    if ((size += chunk.length) > (latest ? 4096 : 4194304)) return { status: 'Corrupt' }
+    if ((size += chunk.length) > (latest || ready ? 4096 : artifact ? 8388608 : 16777216)) return { status: 'Corrupt' }
     chunks.push(chunk)
   }
+  if (artifact) return { status: 'Ok', body: Buffer.concat(chunks).toString('base64'), etag }
   try {
     const body = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks))
     JSON.parse(body) // The Blood adapter checks pointer fields and snapshot integrity.

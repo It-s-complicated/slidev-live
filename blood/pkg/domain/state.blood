@@ -5,7 +5,7 @@ pub const MAX_PROPOSALS: u64 = 64
 pub const MAX_PROPOSAL_BYTES: u64 = 262_144
 /// Encoded bytes of one request. The largest valid edit fits several times.
 pub const MAX_REQUEST: u64 = 262_144
-/// Encoded bytes of a whole [[State]], which is stored again with every accepted operation.
+/// Encoded bytes of the draft. Publication history has a separate byte budget.
 pub const MAX_STATE: u64 = 1_048_576
 
 /// What the caller saw when it wrote an operation.
@@ -108,6 +108,7 @@ pub struct State {
     pub proposals: Vec<Proposal>,
     /// The generation the next proposal gets. It only ever grows.
     pub next_proposal: u64,
+    @std.Json(omit_empty) pub publications: Option<Publications> = .None,
 }
 
 /// A new presentation at revision 1, so revision 0 always means "nothing yet".
@@ -157,7 +158,7 @@ priv fn State.check_size(s: State) fails { Reject } {
     if s.proposals.len() > 0 && std.json.encode(s.proposals).len() > MAX_PROPOSAL_BYTES {
         fail Reject.Limit { what: "proposals", max: MAX_PROPOSAL_BYTES }
     }
-    if std.json.encode(s).len() > MAX_STATE { fail Reject.Limit { what: "presentation", max: MAX_STATE } }
+    if std.json.encode(s.draft()).len() > MAX_STATE { fail Reject.Limit { what: "presentation", max: MAX_STATE } }
 }
 
 /// Checks what a draft says by itself, whatever the document.
@@ -230,7 +231,7 @@ priv fn commit_edit(s: State, edit: Edit) -> (State, Outcome) fails { Reject } {
         removed_placements: removed_placements(s.document, doc),
         unplaced_entries: unplaced_entries(s.document, doc),
     }
-    let next = State { rev, document_rev: if changed { rev } else { s.document_rev }, document: move doc, proposals: s.proposals.clone(), next_proposal: s.next_proposal }
+    let next = State { rev, document_rev: if changed { rev } else { s.document_rev }, document: move doc, proposals: s.proposals.clone(), next_proposal: s.next_proposal, publications: s.publications.clone() }
     (move next, move outcome)
 }
 

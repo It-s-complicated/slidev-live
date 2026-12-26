@@ -1,0 +1,125 @@
+namespace publish
+
+pub struct Config { pub dir: str, pub remote: bool }
+
+priv fn check(m: storage.Manifest, pid: domain.PublicationId) -> u64 fails { Failure } {
+    let .Some(total) = m.validate(pid) else { fail invalid() }
+    total
+}
+
+priv fn local(c: Config, id: domain.PresentationId, object: storage.Artifact) -> str {
+    let dir = "${c.dir}/${id.text()}"
+    match object {
+        .Ready => "$dir/ready.json",
+        .File { publication, path } => "$dir/r/${publication.text()}/$path",
+    }
+}
+
+priv fn write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Failure } {
+    let dir = std.path.parent(path) catch { _ => fail invalid() }
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail invalid() }
+    if (std.sys.Fs.resolve(dir) ?? "") != dir { fail invalid() }
+    std.sys.Fs.write_durable(path, bytes, .Stable) catch { _ => fail Failure { reason: "Artifact cache write failed" } }
+}
+
+priv fn read_failure(e: storage.RemoteError) -> Failure {
+    if e is .Unavailable(_) { Failure { reason: "Artifact store unavailable", retryable: true } }
+    else { invalid() }
+}
+
+priv fn read(c: Config, id: domain.PresentationId, object: storage.Artifact, limit: u64) -> Option<Vec<u8>>
+needs { std.sys.Fs, storage.RemoteStore } fails { Failure } {
+    let cached: Option<Vec<u8>> = if c.remote && object is .Ready { .None } else { read_file(local(c, id, object), limit)? }
+    if cached is .Some(_) || !c.remote { return cached }
+    let remote = storage.RemoteStore.get_artifact(id, object) catch { e => fail read_failure(e) }
+    let .Some(r) = remote else { return .None }
+    if r.bytes.len() > limit { fail invalid() }
+    .Some(r.bytes.clone())
+}
+
+priv fn decode<T: std.Json>(bytes: [u8]) -> T fails { Failure } {
+    let text = std.text.from_utf8_slice(bytes) catch { _ => fail invalid() }
+    std.json.decode<T>(text) catch { _ => fail invalid() }
+}
+
+pub fn ready(c: Config, id: domain.PresentationId) -> Option<domain.BundlePointer> needs { std.sys.Fs, storage.RemoteStore } fails { Failure } {
+    let .Some(bytes) = read(c, id, .Ready, 4096)? else { return .None }
+    let .Some(record) = storage.parse_ready(bytes) else { fail invalid() }
+    record.current.clone()
+}
+
+priv fn manifest(c: Config, id: domain.PresentationId, pid: domain.PublicationId) -> Option<storage.Manifest>
+needs { std.sys.Fs, storage.RemoteStore } fails { Failure } {
+    let .Some(bytes) = read(c, id, .File { publication: pid.clone(), path: "manifest.json" }, 262144)? else { return .None }
+    let m: storage.Manifest = decode(bytes)?
+    let _ = check(m, pid)?
+    .Some(m)
+}
+
+priv fn verified(c: Config, id: domain.PresentationId, pid: domain.PublicationId, f: storage.Asset) -> Vec<u8>
+needs { std.sys.Fs, storage.RemoteStore } fails { Failure } {
+    let .Some(bytes) = read(c, id, .File { publication: pid.clone(), path: f.path.clone() }, f.size)? else { fail invalid() }
+    if bytes.len() != f.size || storage.sum(bytes) != f.checksum { fail invalid() }
+    bytes.clone()
+}
+
+/// No authority, preview, or database capabilities are available here.
+pub fn asset(c: Config, id: domain.PresentationId, pid: domain.PublicationId, path: str) -> Option<Vec<u8>>
+needs { std.sys.Fs, storage.RemoteStore } fails { Failure } {
+    if !storage.safe_path(path) || domain.PublicationId.parse(pid.text()) is .None { return .None }
+    let .Some(m) = manifest(c, id, pid)? else { return .None }
+    // A staged manifest is not a publication. The CAS is the commit point,
+    // including the window before a historical seal can be written.
+    let proof = read(c, id, storage.seal_key(m.pointer), 4096)?
+    if proof is .Some(bytes) {
+        if bytes != std.bytes.of_str(std.json.encode(m.pointer)) { fail invalid() }
+    } else if ready(c, id)? != .Some(m.pointer.clone()) { return .None }
+    for f in m.files { if f.path == path { return .Some(verified(c, id, pid, f)?) } }
+    .None
+}
+
+priv fn immutable(c: Config, id: domain.PresentationId, key: storage.Artifact, bytes: Vec<u8>)
+needs { std.sys.Fs, storage.RemoteStore } fails { Failure } {
+    let path = local(c, id, key)
+    let cached = read_file(path, domain.MAX_ASSET)?
+    if cached is .Some(old) && old != bytes { fail invalid() }
+    if c.remote {
+        let staged = storage.stage_artifact(id, key, bytes) catch { e => fail read_failure(e) }
+        if !staged { fail Failure { reason: "Immutable artifact upload failed" } }
+    }
+    if cached is .None { write(path, bytes)? }
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
+
+priv fn bundle(c: Config, job: actor.Build) -> storage.Manifest needs { BuildHost, std.sys.Fs, storage.RemoteStore, std.sys.Clock } fails { Failure } {
+    let p = job.publication
+    let files: Vec<File> = []
+    let saved = manifest(c, job.id, p.pub_id)?
+    let m = if saved is .Some(existing) {
+        if existing.pointer != p.pointer(existing.pointer.artifact_checksum) { fail invalid() }
+        for f in existing.files { files.push(File { path: f.path.clone(), bytes: verified(c, job.id, p.pub_id, f)? }) }
+        existing.clone()
+    } else {
+        files = BuildHost.build(job)?
+        let assets: Vec<storage.Asset> = []
+        for f in files { assets.push(storage.Asset { path: f.path.clone(), size: f.bytes.len(), checksum: storage.sum(f.bytes) }) }
+        let pointer = p.pointer(storage.sum(std.json.encode(assets)))
+        storage.Manifest { pointer, files: assets, built_at_ms: now() }
+    }
+    let _ = check(m, p.pub_id)?
+    // A manifest is the last immutable upload. A retry after CAS may find
+    // everything present. It must not depend on another round of uploads.
+    let target = c.clone()
+    if saved is .Some(_) && c.remote {
+        let key = storage.Artifact.File { publication: p.pub_id.clone(), path: "manifest.json" }
+        let found = storage.RemoteStore.get_artifact(job.id, key) catch { e => fail read_failure(e) }
+        if found is .Some(obj) {
+            if obj.bytes != std.bytes.of_str(std.json.encode(m)) { fail invalid() }
+            target.remote = false
+        }
+    }
+    for f in files { immutable(target, job.id, .File { publication: p.pub_id.clone(), path: f.path.clone() }, f.bytes)? }
+    immutable(target, job.id, .File { publication: p.pub_id.clone(), path: "manifest.json" }, std.bytes.of_str(std.json.encode(m)))?
+    m
+}

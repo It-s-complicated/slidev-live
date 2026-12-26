@@ -1,0 +1,87 @@
+namespace web
+
+priv fn missing() -> http.Response {
+    http.Response.text(404, "<!doctype html><title>Presentation unavailable</title><h1>No ready revision found</h1>").with_content_type("text/html; charset=utf-8")
+}
+
+priv fn redirect(path: str) -> http.Response { http.Response.empty(302).with_header("Location", path) }
+
+priv fn slide(text: str) -> bool {
+    let n = std.num.parse_u64(text) ?? 0
+    n > 0 && text == "$n"
+}
+
+priv fn mime(path: str) -> str {
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".js") || path.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
+    if path.ends_with(".css") { return "text/css; charset=utf-8" }
+    if path.ends_with(".json") { return "application/json" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".jpg") || path.ends_with(".jpeg") { return "image/jpeg" }
+    if path.ends_with(".webp") { return "image/webp" }
+    if path.ends_with(".woff2") { return "font/woff2" }
+    if path.ends_with(".woff") { return "font/woff" }
+    if path.ends_with(".ttf") { return "font/ttf" }
+    if path.ends_with(".wasm") { return "application/wasm" }
+    "application/octet-stream"
+}
+
+/// The entire route is a worker request with no editor or preview dependencies.
+priv fn viewer(c: publish.Config, raw: str, private_cache: bool) -> http.Response
+needs { std.sys.Fs, storage.RemoteStore } fails { publish.Failure } {
+    let parts = raw.split("/")
+    if parts.len() < 3 || parts[0] != "" || parts[1] != "v" { return missing() }
+    let .Some(id) = domain.PresentationId.parse(parts[2]) else { return missing() }
+    let prefix = "/v/${id.text()}/r"
+    if parts.len() <= 4 {
+        let n = if parts.len() == 3 { "1" } else { parts[3].clone() }
+        if !slide(n) { return missing() }
+        let .Some(p) = publish.ready(c, id)? else { return missing() }
+        return redirect("$prefix/${p.pub_id.text()}/$n")
+    }
+    if parts[3] != "r" { return missing() }
+    let .Some(pid) = domain.PublicationId.parse(parts[4]) else { return missing() }
+    if parts.len() == 5 { return redirect("$raw/") }
+    let path = std.text.join(parts.slice(5, parts.len()), "/")
+    if path.is_empty() || slide(path) || path == "presenter" || (parts.len() == 7 && parts[5] == "presenter" && slide(parts[6])) {
+        path = "index.html"
+    }
+    let .Some(bytes) = publish.asset(c, id, pid, path)? else { return missing() }
+    let policy = if private_cache { "private, no-store" } else if path.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "public, max-age=60" }
+    http.Response.bytes(200, bytes.clone()).with_content_type(mime(path)).with_header("Cache-Control", policy)
+}
+
+priv layer Built: publish.BuildHost {
+    fn build(_job: actor.Build) -> Vec<publish.File> fails { publish.Failure } {
+        [publish.File { path: "index.html", bytes: std.bytes.of_str("ready") }]
+    }
+}
+
+test "publication viewer reads a cold bundle without any actor activation or preview host" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, storage.RemoteStore.Memory } {
+        let pin: str = ""
+        provide { actor.Events.Ignore, storage.LocalStore.Memory, Built } {
+            let rt = actor.Runtime.new(actor.Config { workspace_dir: "/work" })
+            defer actor.Runtime.abandon(move rt)
+            rt.create("deck", "Demo", "create")?
+            pin = rt.publish("deck", "publish", 1, rt.view("deck")?.generation)?.text()
+            assert publish.once(rt, publish.Config { dir: "/local", remote: true })
+        }
+        // No local storage, actor events or preview host are in scope.
+        let before = storage.RemoteControl.counts()
+        for dir in ["/local", "/cold"] {
+            let cfg = publish.Config { dir: dir.clone(), remote: true }
+            let r = viewer(cfg, "/v/deck/1", false)?
+            assert r.status == 302 && r.headers.contains("Location: /v/deck/r/$pin/1")
+            let page = viewer(cfg, "/v/deck/r/$pin/1", false)?
+            assert page.status == 200 && page.body == .Bytes(std.bytes.of_str("ready"))
+            for path in ["../secret", "%2e%2e/test", "/index.html", "missing.js", "1.css", "assets/missing.map", "manifest.json"] {
+                assert viewer(cfg, "/v/deck/r/$pin/$path", false)?.status == 404
+            }
+        }
+        let counts = storage.RemoteControl.counts()
+        assert counts.get_latest == before.get_latest && counts.get_snapshot == before.get_snapshot
+        assert counts.get_artifact > before.get_artifact
+    }
+}

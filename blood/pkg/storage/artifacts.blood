@@ -1,0 +1,29 @@
+namespace storage
+
+@derive(Eq, Show)
+pub enum Artifact {
+    Ready,
+    File { publication: domain.PublicationId, path: str },
+}
+
+pub struct Object { pub bytes: Vec<u8>, pub etag: str }
+
+pub fn Artifact.key(a: Artifact, id: domain.PresentationId) -> str {
+    let prefix = "presentations/${id.text()}"
+    match a {
+        .Ready => "$prefix/ready.json",
+        .File { publication, path } => "$prefix/builds/${publication.text()}/$path",
+    }
+}
+
+pub fn safe_path(path: str) -> bool {
+    if path.len() > 240 || path.contains("..") { return false }
+    for segment in path.split("/") {
+        if segment.is_empty() || segment.starts_with(".") { return false }
+        for i in 0..segment.len() {
+            let c = segment.byte(i)
+            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') { return false }
+        }
+    }
+    true
+}

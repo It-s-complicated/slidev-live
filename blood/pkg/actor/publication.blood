@@ -1,0 +1,219 @@
+namespace actor
+
+@derive(std.Json, Eq, Show)
+pub struct Recent {
+    pub pub_id: domain.PublicationId,
+    pub source_rev: u64,
+    pub status: domain.BuildStatus,
+    pub pinned_url: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Summary {
+    pub ready_publication_id: Option<domain.PublicationId> = .None,
+    pub ready_pub_seq: u64 = 0,
+    pub ready_url: str = "",
+    pub history: Vec<Recent> = [],
+}
+
+/// Keep frozen copies off the reactor and out of SSE.
+priv fn summary(state: domain.State, id: domain.PresentationId) -> Summary {
+    let result = Summary { ready_url: "/v/${id.text()}/1" }
+    if state.publications is .Some(b) {
+        result.ready_publication_id = b.ready_publication_id.clone()
+        result.ready_pub_seq = b.ready_pub_seq
+        for p in b.history {
+            result.history.push(Recent { pub_id: p.pub_id.clone(), source_rev: p.source_rev, status: p.status.clone(),
+                pinned_url: "/v/${id.text()}/r/${p.pub_id.text()}/1" })
+        }
+    }
+    result
+}
+
+priv fn enqueue(rt: Runtime, id: domain.PresentationId, due_ns: u64) {
+    let _ = rt.builds.with { mut b => b.add(Waiting { id: id.clone(), due_ns }, rt.config) }
+}
+
+priv fn schedule_build(rt: Runtime, s: Slot, id: domain.PresentationId) {
+    if s.is_hot() && !s.build_running && s.cells[0].mark.diverged is .None &&
+        (s.cells[0].kernel.state.has_build() || s.cells[0].mark.repair_ready) { enqueue(rt, id, 0) }
+}
+
+priv fn persist(rt: Runtime, mut s: Slot, id: domain.PresentationId, book: domain.Publications)
+needs { storage.LocalStore, std.sys.Clock } fails { Error } {
+    let write = try storage.LocalStore.publish(id, s.cells[0].kernel.state, book)
+    if write is .Err(e) {
+        if recover(rt, mut s, id) is .None { enqueue(rt, id, 0); fail store_failure(e) }
+        if s.cells[0].kernel.state.publications != .Some(book.clone()) { fail store_failure(e) }
+    } else { s.cells[0].kernel.state.publications = .Some(book.clone()) }
+    if s.cells[0].remote.failures == 0 { s.cells[0].remote.due_ns = 0 }
+    s.emit(.PublicationsChanged)
+    signal(rt.remote_wake)
+}
+
+pub fn Runtime.publish(rt: Runtime, name: str, op_id: str, expected_rev: u64, expected_generation: str) -> domain.PublicationId
+needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+    let e = enter(rt, name)?
+    defer put_back(rt, move e)
+    let result = e.slot.with_mutex { mut s => try capture(rt, mut s, e.id, op_id, expected_rev, expected_generation) }
+    deliver(e)
+    result?
+}
+
+priv fn capture(rt: Runtime, mut s: Slot, id: domain.PresentationId, op_id: str, rev: u64, generation: str) -> domain.PublicationId
+needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let _ = wake(rt, mut s, id)?
+    if s.cells[0].origin.generation != generation { fail Error.Rejected(.Invalid { field: "generation", reason: "Presentation history changed" }) }
+    let book = s.cells[0].kernel.state.publications.clone() ?? domain.Publications {}
+    let pid = allowed(try book.capture(s.cells[0].kernel.state, generation, op_id, rev))?
+    if book.version != s.cells[0].kernel.state.publication_version() {
+        if s.cells[0].mark.diverged is .Some(_) { fail Error.Unavailable("Resolve divergence before publishing") }
+        if s.cells[0].mark.repair_ready { fail Error.Unavailable("Ready pointer reconciliation pending") }
+        persist(rt, mut s, id, book)?
+    }
+    schedule_build(rt, s, id)
+    pid
+}
+
+pub struct Build { pub epoch: u64, pub id: domain.PresentationId, pub publication: domain.Publication }
+
+/// The durable queue is the snapshot. A bounded index is populated by resume,
+/// cold activation and capture. Overflow reuses the paged backlog protocol.
+pub fn Runtime.claim_build(rt: Runtime) -> Option<Build> needs { std.sys.Fs, storage.RemoteStore, storage.LocalStore, std.sys.Clock, Events } {
+    let now = std.sys.Clock.now()
+    if (rt.builds.with { mut b => b.page(now, rt.config) }) is .Some(after) {
+        let .Ok(ids) = (try storage.LocalStore.list(after, PAGE)) else { return .None }
+        let last = after.clone()
+        for id in ids {
+            let e = entry_of(rt, id)
+            e.slot.with_mutex { mut s =>
+                if s.is_hot() { schedule_build(rt, s, id) }
+                else { let _ = look_at(rt, s, id) }
+            }
+            put_back(rt, move e)
+            last = id.text().to_owned()
+            if (rt.builds.with { mut b => b.len() }) >= rt.config.backlog { break }
+        }
+        rt.builds.with { mut b => b.read_to(if ids.is_empty() { .None } else { .Some(last) }) }
+    }
+    let .Some(w) = rt.builds.with { mut b => b.take(now) } else { return .None }
+    let e = entry_of(rt, w.id)
+    defer put_back(rt, move e)
+    let result = e.slot.with_mutex { mut s => try claim_build_in(rt, mut s, w.id) }
+    deliver(e)
+    match result {
+        .Ok(.Some(job)) => .Some(job.clone()),
+        .Err(.Unavailable(_)) => { enqueue(rt, w.id, now + rt.config.retry_min_ns); .None }
+        _ => .None,
+    }
+}
+
+priv fn claim_build_in(rt: Runtime, mut s: Slot, id: domain.PresentationId) -> Option<Build>
+needs { std.sys.Fs, storage.RemoteStore, storage.LocalStore, std.sys.Clock } fails { Error } {
+    if s.build_running { return .None }
+    if !s.is_hot() {
+        placed(rt, .Background) { epoch => try load_known(mut s, id, epoch) }?
+        s.cells[0].background = true
+    }
+    if s.cells[0].mark.diverged is .Some(_) { return .None }
+    repair_ready(rt, mut s, id)?
+    let .Some(book) = s.cells[0].kernel.state.publications.clone() else { return .None }
+    let .Some(p) = book.job() else { return .None }
+    if p.source_generation != s.cells[0].origin.generation { return .None }
+    if p.status is .Pending {
+        allowed(try book.transition(p.pub_id, .Building))?
+        persist(rt, mut s, id, book)?
+    }
+    s.build_running = true
+    .Some(Build { epoch: s.epoch, id: id.clone(), publication: p.clone() })
+}
+
+/// None leaves the durable phase intact for retry.
+pub fn Runtime.finish_build(rt: Runtime, job: Build, status: Option<domain.BuildStatus>) needs { storage.LocalStore, std.sys.Clock, Events } {
+    let e = entry_of(rt, job.id)
+    defer put_back(rt, move e)
+    e.slot.with_mutex { mut s =>
+        if !s.build_running { return }
+        let current = owns(s, job)
+        s.build_running = false
+        if !current { schedule_build(rt, s, job.id); return }
+        if status is .Some(done) && s.cells[0].kernel.state.publications.clone() is .Some(book) &&
+            (try book.transition(job.publication.pub_id, done)) is .Ok(_) && (try persist(rt, mut s, job.id, book)) is .Ok(_) {
+            schedule_build(rt, s, job.id)
+        } else { enqueue(rt, job.id, std.sys.Clock.now() + rt.config.retry_min_ns) }
+    }
+    deliver(e)
+}
+
+/// The decision and repair flag share one SQLite commit. Until a fresh fence
+/// lands, neither snapshot replication nor a new promotion may pass the flag.
+priv fn repair_ready(rt: Runtime, mut s: Slot, id: domain.PresentationId)
+needs { storage.LocalStore, storage.RemoteStore, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let mark = s.cells[0].mark.clone()
+    if !mark.repair_ready { return }
+    let retry = Error.Unavailable("Ready pointer reconciliation pending")
+    let target: Option<domain.BundlePointer> = .None
+    if s.cells[0].kernel.state.publications is .Some(b) {
+        for p in b.history {
+            if p.pub_seq == b.ready_pub_seq && p.status is .Ready { artifact_checksum, .. } {
+                target = .Some(p.pointer(artifact_checksum))
+            }
+        }
+    }
+    if target is .Some(p) && !storage.ensure_bundle(rt.config.artifacts_dir, id, p) { fail retry.clone() }
+    let record = storage.ReadyRecord { owner: s.cells[0].origin.generation.clone(), serial: 1, current: target }
+    let expected: Option<str> = .None
+    let old = storage.RemoteStore.get_artifact(id, .Ready) catch { _ => fail retry.clone() }
+    if old is .Some(obj) {
+        let .Some(prev) = storage.parse_ready(obj.bytes) else { fail Error.Damaged("Invalid ready pointer") }
+        // A crash after CAS but before sealing must not lose a historical pin.
+        if prev.current is .Some(p) {
+            if !storage.preserve_pin(id, p) { fail retry.clone() }
+            // Reserve before fencing, including when the selected remote
+            // snapshot predates a publication in its own generation.
+            if !mark.replaces.is_empty() || p.source_generation == record.owner {
+                let book = s.cells[0].kernel.state.publications.clone() ?? domain.Publications {}
+                if book.reserve(p.pub_seq) { persist(rt, mut s, id, book)? }
+            }
+        }
+        record.serial = prev.serial + 1
+        expected = .Some(obj.etag.clone())
+    }
+    storage.RemoteStore.put_artifact(id, .Ready, std.bytes.of_str(std.json.encode(record)), expected) catch { _ => fail retry.clone() }
+    if record.current is .Some(p) && !storage.seal_remote(id, p) { fail retry.clone() }
+    if rt.config.artifacts_dir != "" {
+        storage.cache_ready(rt.config.artifacts_dir, id, record) catch { _ => fail retry.clone() }
+    }
+    mark.repair_ready = false
+    let epoch = s.epoch
+    if !set_mark(rt, mut s, id, epoch, mark) { fail retry }
+    signal(rt.remote_wake)
+}
+
+priv fn owns(s: Slot, job: Build) -> bool {
+    s.is_hot() && s.build_running && s.epoch == job.epoch &&
+        s.cells[0].origin.generation == job.publication.source_generation &&
+        s.cells[0].mark.diverged is .None && !s.cells[0].mark.repair_ready
+}
+
+/// Serialize the last authorization, durable intent and dispatch against
+/// NoteForeign and reconciliation. The expensive build and staging run outside.
+@inline
+pub fn Runtime.promote(rt: Runtime, job: Build, intent: domain.BuildStatus,
+    dispatch: || -> Option<domain.BuildStatus> from { dispatch }) -> Option<domain.BuildStatus>
+needs { storage.LocalStore, std.sys.Clock, Events } {
+    let e = entry_of(rt, job.id)
+    defer put_back(rt, move e)
+    let result = e.slot.with_mutex { mut s =>
+        if !owns(s, job) || !(intent is .Promoting { .. }) { return .None }
+        let .Some(book) = s.cells[0].kernel.state.publications.clone() else { return .None }
+        let .Some(p) = book.job() else { return .None }
+        if p.pub_id != job.publication.pub_id { return .None }
+        if p.status != intent {
+            if (try book.transition(p.pub_id, intent)) is .Err(_) || (try persist(rt, mut s, job.id, book)) is .Err(_) { return .None }
+        }
+        dispatch()
+    }
+    deliver(e)
+    result
+}

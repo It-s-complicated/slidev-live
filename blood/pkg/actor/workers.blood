@@ -203,15 +203,18 @@ priv fn read_volume(rt: Runtime, after: str) needs { storage.LocalStore, std.sys
 /// takes care of itself.
 priv fn look(rt: Runtime, id: domain.PresentationId) -> Result<bool, Error> needs { storage.LocalStore } {
     let e = entry_of(rt, id)
-    let seen = e.slot.try_with_mutex { mut s => look_at(s, id) }
+    let seen = e.slot.try_with_mutex { mut s => look_at(rt, s, id) }
     put_back(rt, move e)
     // Whoever uses it now may still fail to bring it into memory.
     seen ?? .Ok(true)
 }
 
-priv fn look_at(s: Slot, id: domain.PresentationId) -> Result<bool, Error> needs { storage.LocalStore } {
+priv fn look_at(rt: Runtime, s: Slot, id: domain.PresentationId) -> Result<bool, Error> needs { storage.LocalStore } {
     if s.is_hot() { return .Ok(false) }
-    match (try storage.LocalStore.is_behind(id)) { .Ok(behind) => .Ok(behind), .Err(why) => .Err(store_failure(why)) }
+    match (try storage.LocalStore.scan(id)) {
+        .Ok((behind, pending)) => { if pending { enqueue(rt, id, 0) }; .Ok(behind) }
+        .Err(why) => { if why is .Unavailable(_) { enqueue(rt, id, 0) }; .Err(store_failure(why)) }
+    }
 }
 
 /// Wakes a presentation, uploads its snapshot, and lets it go again unless somebody came along.
@@ -390,13 +393,14 @@ pub fn Runtime.shutdown(move rt: Runtime) needs { std.sys.Fs, storage.LocalStore
 /// Closes everything without finishing background work. The work is left as after a crash, though
 /// the files are closed in an orderly way.
 pub fn Runtime.abandon(move rt: Runtime) needs { storage.LocalStore } {
-    let Runtime { registry, meter, backlog, file_wake, remote_wake, reap_wake, .. } = move rt
+    let Runtime { registry, meter, builds, backlog, file_wake, remote_wake, reap_wake, .. } = move rt
     let Registry { entries } = std.sync.Mutex.into_inner(move registry)
     storage.Table.drain(move entries) { move e =>
         storage.LocalStore.close(e.id)
         drop_entry(move e)
     }
     let _ = std.sync.Mutex.into_inner(move meter)
+    let _ = std.sync.Mutex.into_inner(move builds)
     let _ = std.sync.Mutex.into_inner(move backlog)
     std.sync.Channel.release(move file_wake)
     std.sync.Channel.release(move remote_wake)

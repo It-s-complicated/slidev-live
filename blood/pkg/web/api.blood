@@ -13,11 +13,12 @@ priv enum Command {
     Release { target: domain.Target, token: str },
     Presence { slide: Option<str> },
     Reconcile { expected_local_rev: u64, seen: domain.Pointer, keep: actor.Keep },
+    Publish { op_id: str, expected_rev: u64, expected_generation: str },
     Submit { generation: str, op_id: str, op: domain.Op, token: Option<str> },
 }
 
 priv fn command(rt: actor.Runtime, name: str, user: Session, cmd: Command) -> http.Response
-needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events } fails { actor.Error } {
+needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events } fails { actor.Error } {
     match cmd {
         .Acquire(target) => http.Response.json(200, rt.acquire(name, target, user.id, user.owner)?),
         .Renew { target, token } => http.Response.json(200, rt.renew(name, target, user.id, token)?),
@@ -30,6 +31,7 @@ needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, 
             http.Response.no_content()
         }
         .Reconcile { expected_local_rev, seen, keep } => http.Response.json(200, rt.reconcile(name, expected_local_rev, seen, keep)?),
+        .Publish { op_id, expected_rev, expected_generation } => http.Response.json(202, rt.publish(name, op_id, expected_rev, expected_generation)?),
         .Submit { generation, op_id, op, token } => {
             let trusted: domain.Op = match op {
                 .Propose { generation, draft } => .Propose { generation, draft: domain.Draft { author: user.owner.clone(), ..draft.clone() } },

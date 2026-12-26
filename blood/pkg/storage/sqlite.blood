@@ -72,7 +72,8 @@ priv fn write_listed(dir: str, id: domain.PresentationId, mut file: File, write:
 /// Like [[write_listed]], for a write after which it may just as well be up to date.
 priv fn write_settling(dir: str, id: domain.PresentationId, mut file: File, write: (mut Db) -> Result<(), StoreError> from { write }) needs { std.sys.Fs } fails { StoreError } {
     write_listed(dir, id, mut file, write)?
-    if !file.db.is_behind()? { delist(dir, id); file.listed = false }
+    let (behind, _) = file.db.scan()?
+    if !behind { delist(dir, id); file.listed = false }
 }
 
 /// The presentations that `dir` has a file for whose name ends in `suffix`.
@@ -114,7 +115,7 @@ pub layer LocalStore.Sqlite(dir: str): LocalStore needs { std.sys.Fs, std.sys.Cl
         let db = Db.open(path, id)?
         match (try db.load()) {
             .Ok(.Some(loaded)) => {
-                let listed = loaded.remote.is_behind(loaded.state.rev)
+                let listed = loaded.remote.behind_state(loaded.state)
                 settle(files, id, move File { db: move db, listed }, if listed { try enlist(dir, id) } else { .Ok(()) })?
                 .Some(loaded.clone())
             }
@@ -144,6 +145,12 @@ pub layer LocalStore.Sqlite(dir: str): LocalStore needs { std.sys.Fs, std.sys.Cl
         settle(files, id, move file, move done)?
     }
 
+    fn publish(id: domain.PresentationId, before: domain.State, book: domain.Publications) fails { StoreError } {
+        let .Some(file) = check_out(files, id) else { fail StoreError.NotOpen }
+        let done = try write_listed(dir, id, mut file) { mut db => try db.publish(before, book) }
+        settle(files, id, move file, move done)?
+    }
+
     fn mark_remote(id: domain.PresentationId, mark: RemoteMark) fails { StoreError } {
         let .Some(file) = check_out(files, id) else { fail StoreError.NotOpen }
         let done = try write_settling(dir, id, mut file) { mut db => try db.mark_remote(mark) }
@@ -157,15 +164,21 @@ pub layer LocalStore.Sqlite(dir: str): LocalStore needs { std.sys.Fs, std.sys.Cl
     fn list_behind(after: str, limit: u64) -> Vec<domain.PresentationId> fails { StoreError } { page(read_ids(index_dir(dir), "")?, after, limit) }
 
     fn is_behind(id: domain.PresentationId) -> bool fails { StoreError } {
-        if check_out(files, id) is .Some(stale) { File.close(move stale) }
-        let path = db_path(dir, id)
-        let known = std.sys.Fs.exists(path) catch { e => fail unreadable(e) }
-        if !known { delist(dir, id); return false }
-        let db = Db.open(path, id)?
-        let answer = try db.is_behind()
-        Db.close(move db)
-        let behind = match answer { .Ok(yes) => yes, .Err(e) => fail e.clone() }
-        if behind { enlist(dir, id)? } else { delist(dir, id) }
+        let (behind, _) = scan_file(dir, files, id)?
         behind
     }
+    fn scan(id: domain.PresentationId) -> (bool, bool) fails { StoreError } { scan_file(dir, files, id)? }
+}
+
+priv fn scan_file(dir: str, files: std.sync.Shared<std.sync.Mutex<OpenFiles>>, id: domain.PresentationId) -> (bool, bool) needs { std.sys.Fs } fails { StoreError } {
+    if check_out(files, id) is .Some(stale) { File.close(move stale) }
+    let path = db_path(dir, id)
+    let known = std.sys.Fs.exists(path) catch { e => fail unreadable(e) }
+    if !known { delist(dir, id); return (false, false) }
+    let db = Db.open(path, id)?
+    let answer = try db.scan()
+    Db.close(move db)
+    let (behind, pending) = match answer { .Ok(yes) => yes, .Err(e) => fail e.clone() }
+    if behind { enlist(dir, id)? } else { delist(dir, id) }
+    (behind, pending)
 }

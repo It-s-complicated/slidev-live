@@ -29,6 +29,8 @@ pub struct Latest { pub at: domain.Pointer, pub etag: str }
 /// Calls may block for as long as the implementation's own timeout; nobody holds a lock while
 /// waiting for them except a cold start.
 pub shareable service RemoteStore {
+    fn get_artifact(id: domain.PresentationId, object: Artifact) -> Option<Object> fails { RemoteError };
+    fn put_artifact(id: domain.PresentationId, object: Artifact, bytes: [u8], expected: Option<str>) fails { RemoteError };
     /// Creates the snapshot object `at` names, with `If-None-Match: *`. If there already is one it
     /// fails with [[RemoteError.PreconditionFailed]], and the caller checks what it holds.
     fn put_snapshot(id: domain.PresentationId, at: domain.Pointer, bytes: [u8]) fails { RemoteError };
@@ -64,7 +66,7 @@ pub fn parse_latest(bytes: [u8]) -> Option<domain.Pointer> {
 // In memory ------------------------------------------------------------------------------------
 
 @derive(Eq, Copy, Show)
-pub enum RemoteOp { GetLatest, GetSnapshot, PutSnapshot, PutLatest }
+pub enum RemoteOp { GetLatest, GetSnapshot, PutSnapshot, PutLatest, GetArtifact, PutArtifact, PutReady }
 
 /// What happens to a request whose caller gets no answer.
 @derive(Eq, Copy, Show)
@@ -78,12 +80,15 @@ pub enum RemoteFault {
 }
 
 /// Calls a [[RemoteStore.Memory]] has seen, answered or not.
-@derive(Eq, Copy, Show)
+@derive(Eq, Show)
 pub struct RemoteCounts {
     pub get_latest: u64 = 0,
     pub get_snapshot: u64 = 0,
     pub put_snapshot: u64 = 0,
     pub put_latest: u64 = 0,
+    pub get_artifact: u64 = 0,
+    pub put_artifact: u64 = 0,
+    pub put_ready: u64 = 0,
     /// Writes turned away because their condition did not hold, late ones included.
     pub refused: u64 = 0,
     /// Calls that got no answer.
@@ -138,6 +143,9 @@ priv fn arrive(mut b: Bucket, op: RemoteOp, key: str) -> Option<RemoteFault> {
         .GetSnapshot => b.counts.get_snapshot += 1,
         .PutSnapshot => b.counts.put_snapshot += 1,
         .PutLatest => b.counts.put_latest += 1,
+        .GetArtifact => b.counts.get_artifact += 1,
+        .PutArtifact => b.counts.put_artifact += 1,
+        .PutReady => b.counts.put_ready += 1,
     }
     let fault: Option<RemoteFault> = if b.outage { .Some(.Lost) } else { .None }
     for prefix in b.cut_off { if key.starts_with(prefix) { fault = .Some(.Lost) } }
@@ -189,6 +197,16 @@ pub layer RemoteStore.Memory: RemoteStore, RemoteControl {
     let bucket: std.sync.Shared<std.sync.Mutex<Bucket>> =
         std.sync.Shared.new_mutex<Bucket>(Bucket { objects: Map.new(), outage: false, cut_off: [], planned: [], delayed: [], counts: RemoteCounts {} })
 
+    fn get_artifact(id: domain.PresentationId, object: Artifact) -> Option<Object> fails { RemoteError } {
+        let found = bucket.with_mutex { mut b => bucket_read(mut b, .GetArtifact, object.key(id))? }
+        let .Some(bytes) = found else { return .None }
+        .Some(Object { etag: etag_of(bytes), bytes: bytes.clone() })
+    }
+    fn put_artifact(id: domain.PresentationId, object: Artifact, bytes: [u8], expected: Option<str>) fails { RemoteError } {
+        if !(object is .Ready) && expected is .Some(_) { fail RemoteError.PreconditionFailed }
+        let w = Write { key: object.key(id), bytes: std.slice.to_vec(bytes), expected_etag: expected.clone() }
+        let _ = bucket.with_mutex { mut b => bucket_write(mut b, if object is .Ready { .PutReady } else { .PutArtifact }, w)? }
+    }
     fn put_snapshot(id: domain.PresentationId, at: domain.Pointer, bytes: [u8]) fails { RemoteError } {
         std.tasks.fiber_yield()
         let w = Write { key: snapshot_key(id, at), bytes: std.slice.to_vec(bytes), expected_etag: .None }
@@ -231,7 +249,7 @@ pub layer RemoteStore.Memory: RemoteStore, RemoteControl {
             landed
         }
     }
-    fn counts() -> RemoteCounts { bucket.with_mutex { mut b => b.counts } }
+    fn counts() -> RemoteCounts { bucket.with_mutex { mut b => b.counts.clone() } }
     fn plant(key: str, bytes: [u8]) { bucket.with_mutex { mut b => b.objects.insert(key.clone(), std.slice.to_vec(bytes)) } }
     fn object(key: str) -> Option<Vec<u8>> { bucket.with_mutex { mut b => b.objects.get_cloned(key) } }
     fn erase(key: str) { bucket.with_mutex { mut b => { let _ = b.objects.remove(key) } } }

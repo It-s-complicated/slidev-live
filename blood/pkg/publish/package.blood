@@ -1,0 +1,11 @@
+Package {
+    name: "publish"
+    src: "."
+    caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    deps: [
+        Dep { name: "domain" }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "actor", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
+    ]
+}

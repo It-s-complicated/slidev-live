@@ -2,14 +2,15 @@ namespace server
 
 priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
 
-priv fn run(cfg: web.Config, signals: std.sys.SignalWatcher) -> u8
+priv fn run(cfg: web.Config, signals: std.sys.SignalWatcher, stop: std.sync.Channel<u8>) -> u8
 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
-    storage.LocalStore, storage.RemoteStore, actor.Events, actor.Subscriptions, preview.runner.PreviewHost } {
+    storage.LocalStore, storage.RemoteStore, actor.Events, actor.Subscriptions, publish.BuildHost, preview.runner.PreviewHost } {
     let rt = actor.Runtime.new(cfg.actor.clone())
     defer actor.Runtime.shutdown(move rt)
     let damaged = rt.resume() catch { e => { std.sys.Stdio.eprintln("Resume failed $e"); return 1 } }
     for id in damaged { std.sys.Stdio.eprintln("Could not resume ${id.text()}") }
     scope {
+        let builds = fork { publish.worker(rt, cfg.artifacts, stop) }
         let files = fork { rt.run_materializer() }
         let uploads = fork { rt.run_replicator() }
         let reaper = fork { rt.run_reaper() }
@@ -20,6 +21,8 @@ needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net,
             std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("HTTP server failed $kind"); 1 },
             _ => { std.sys.Stdio.eprintln("Invalid HTTP routes"); 1 },
         }
+        stop.close()
+        std.tasks.Task.join_ok(move builds)
         rt.stop()
         std.tasks.Task.join_ok(move files)
         std.tasks.Task.join_ok(move uploads)
@@ -28,8 +31,10 @@ needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net,
     }
 }
 
+priv fn overlap(a: str, b: str) -> bool { a == "/" || b == "/" || a == b || a.starts_with("$b/") || b.starts_with("$a/") }
+
 priv fn invalid() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Check --listen 127.0.0.1:3040, --data-dir, --workspace-dir, --preview-port-start/end, --preview-url-template, --slidev-runner, --s3-helper, --default-deck, --trust-proxy-header and --public-origin")
+    std.sys.Stdio.eprintln("Check --listen 127.0.0.1:3040, --data-dir, --workspace-dir, --artifacts-dir, --slidev-build, --public-viewers, --preview-port-start/end, --preview-url-template, --slidev-runner, --s3-helper, --default-deck, --trust-proxy-header and --public-origin")
     2
 }
 
@@ -37,9 +42,10 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         let opts: Map<str, str> = Map.new()
-        let names: Vec<str> = ["listen", "data-dir", "workspace-dir", "preview-port-start", "preview-port-end", "preview-url-template", "slidev-runner", "s3-helper", "trust-proxy-header", "default-deck", "public-origin"]
+        let names: Vec<str> = ["listen", "data-dir", "artifacts-dir", "slidev-build", "workspace-dir", "preview-port-start", "preview-port-end", "preview-url-template", "slidev-runner", "s3-helper", "trust-proxy-header", "default-deck", "public-origin"]
         let i: u64 = 0
         while i < args.len() {
+            if args[i] == "--public-viewers" { opts.insert("public-viewers", "yes"); i += 1; continue }
             if args[i] == "--no-preview" { opts.insert("slidev-runner", "off"); i += 1; continue }
             if !args[i].starts_with("--") || i + 1 >= args.len() { return invalid() }
             let key = args[i][2..].clone()
@@ -56,7 +62,19 @@ pub fn main() -> u8 {
             std.path.join(std.sys.temp_dir(), leaf)
         } else { opts.get_cloned("workspace-dir") ?? "" }
         let workspace = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return invalid() }
-        if data == "/" || workspace == "/" || data == workspace || data.starts_with("$workspace/") || workspace.starts_with("$data/") { return invalid() }
+        let dir = std.sys.Fs.resolve(opts.get_cloned("artifacts-dir") ?? "target/artifacts") catch { std.sys.IoError { .. } => return invalid() }
+        let scratch = std.sys.Fs.resolve(std.sys.temp_dir()) catch { std.sys.IoError { .. } => return invalid() }
+        if overlap(data, workspace) || overlap(data, dir) || overlap(workspace, dir) { return invalid() }
+        let repo = std.sys.Fs.resolve("..") catch { std.sys.IoError { .. } => return invalid() }
+        let protected: Vec<str> = [data.clone(), dir.clone(), workspace.clone(), repo]
+        // A common temporary parent is fine. Never put a build inside any
+        // protected tree, including via an alias or the repository itself.
+        for path in protected {
+            if scratch == path || scratch.starts_with("$path/") { return invalid() }
+        }
+        let scratch_cfg = publish.Scratch { base: scratch, data: data.clone(), protected }
+        publish.cleanup_abandoned(scratch_cfg) catch { std.sys.IoError { .. } => return invalid() }
+        let builder = opts.get_cloned("slidev-build") ?? "scripts/slidev-build.mjs"
         if disposable { std.sys.Fs.create_dir_mode(workspace, 448) catch { std.sys.IoError { .. } => return invalid() } }
         defer { if disposable { std.sys.Fs.remove_tree(workspace) ?? () } }
         let runner = opts.get_cloned("slidev-runner") ?? "scripts/slidev-runner.mjs"
@@ -86,19 +104,22 @@ pub fn main() -> u8 {
         }
         let cfg = web.Config {
             port: port.to_u16(), addr, proxy, origin, default_deck: deck, remote,
+            artifacts: publish.Config { dir: dir.clone(), remote }, public_viewers: opts.contains("public-viewers"),
             preview: preview.Config { first, last, template, enabled: runner != "off" },
-            actor: actor.Config { workspace_dir: workspace.clone() },
+            actor: actor.Config { workspace_dir: workspace.clone(), artifacts_dir: dir },
             css: std.sys.Fs.read_text("pkg/web/editor.css") catch { std.sys.IoError { .. } | std.Malformed { .. } => return invalid() },
             js: std.sys.Fs.read_text("pkg/web/editor.js") catch { std.sys.IoError { .. } | std.Malformed { .. } => return invalid() },
         }
         let child_env: Vec<str> = ["PATH=${env("PATH")}", "TMPDIR=${env("TMPDIR")}"]
         let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return 1 }
         defer { signals.close() ?? () }
-        provide { storage.LocalStore.Sqlite(data), actor.Events.Hub(64), preview.Node(runner, child_env) } {
+        let stop = std.sync.Channel.new<u8>(1)
+        defer std.sync.Channel.release(move stop)
+        provide { storage.LocalStore.Sqlite(data), actor.Events.Hub(64), preview.Node(runner, child_env), publish.Node(builder, child_env, scratch_cfg, stop) } {
             if remote {
-                provide { s3.Node(helper) } { run(cfg, signals) }
+                provide { s3.Node(helper) } { run(cfg, signals, stop) }
             } else {
-                provide { storage.RemoteStore.Disabled } { run(cfg, signals) }
+                provide { storage.RemoteStore.Disabled } { run(cfg, signals, stop) }
             }
         }
     }
