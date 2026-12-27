@@ -1,12 +1,25 @@
 # Slidev Live on Coolify
 
+## Choose a deployment method
+
+### Prebuilt GHCR image (`BLOOD_CPU=generic`)
+
+Use this path on **x86-64-v2** hosts such as the Intel Celeron J4105. The Linux x86_64 Blood 0.0.24 compiler requires x86-64-v3. The [image workflow](../../.github/workflows/build-image.yml) runs the compiler on GitHub Actions and the [Dockerfile](../../Dockerfile) targets a generic CPU for the native server. The runtime image excludes the compiler. Building the Dockerfile on the J4105 itself would still require running the compiler there.
+
+1. In Coolify, create a **Docker Image** application and enter `ghcr.io/it-s-complicated/slidev-live:main` (Linux amd64). Leave the start command empty. Pushes to `main` and manual runs on `main` publish the tested image as `main`, `latest` and `sha-<short>`. Manual runs on other refs publish only the SHA tag. Pull requests only build and test. Use the SHA tag to select a specific build.
+2. For a private package, open **Servers → your server → Registries → Log in**, select **GHCR** (`ghcr.io`) and use a GitHub username with package access and a classic personal access token scoped to `read:packages`. Check the login before deploying. Alternatively, make the GHCR package public for anonymous pulls. See [Coolify registry logins](https://coolify.io/docs/applications/builds/docker-registries) and [GitHub Container Registry authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
+3. Use the [shared application settings](#application) below. When migrating, stop the old app before attaching the same two volumes. Keep **Consistent Container Name** enabled and carry over both [Traefik routes](#traefik). For a private homelab with RustFS, copy the [ad-hoc runtime settings](#ad-hoc-experiment-mode), including `ADHOC_USERS=1`, both origins and the existing RustFS secrets and bucket prefix.
+
+### Railpack
+
+On x86-64-v3 or supported arm64 builders, create an application from the repository root. Select the **Railpack** build pack and leave the install, build and start overrides empty. The [Railpack configuration](../../railpack.json) installs the frozen pnpm dependencies with lifecycle scripts disabled. The builder verifies Blood 0.0.24 against both the release checksums and a pinned Linux x86_64 or arm64 digest. Only Node, the native server, runtime scripts, editor assets and Slidev dependencies enter the runtime. The publisher checks the copy of the original lockfile shipped alongside its script.
+
 ## Application
 
-Create a single-replica application from the repository root. Select the Railpack build pack and leave the install, build and start overrides empty. The [Railpack configuration](../../railpack.json) installs the frozen pnpm dependencies with lifecycle scripts disabled. The builder verifies Blood 0.0.24 against both the release checksums and a pinned Linux x86_64 or arm64 digest. Only Node, the native server, runtime scripts, editor assets and Slidev dependencies enter the runtime. The publisher checks the copy of the original lockfile shipped alongside its script.
+Use one replica with either deployment method.
 
 | Setting | Value |
 | --- | --- |
-| `build_pack` | `railpack` |
 | `ports_exposes` | `3040,3041` on the private proxy network |
 | Health check | `GET /healthz` on port `3040`, expect HTTP 200 |
 | Persistent mounts | Separate private volumes at `/data/authority` and `/data/artifacts` |
@@ -70,6 +83,7 @@ For editor and publishing only, set `NO_PREVIEW=1`, expose just `3040` and omit 
 ## Traefik
 
 - Terminate TLS for both domains. Route `slides.example.org` to HTTP port 3040 and `slides-preview.example.org` to HTTP port 3041. Preserve the editor Host and Origin. Disable response buffering for SSE and allow long-lived event streams.
+- Keep each Traefik router's `service` label paired with the corresponding service's `loadbalancer.server.port` label. For example, with services named `editor` and `preview`, set `traefik.http.services.editor.loadbalancer.server.port=3040` and `traefik.http.services.preview.loadbalancer.server.port=3041`. Reuse the existing router rules, TLS and middleware labels when switching build packs.
 - In proxy authentication mode, authenticate both routes, including WebSocket upgrades. Remove any client-supplied identity headers **before** authentication, then inject exactly one nonempty trusted header without commas or control characters. Block direct client access to the container ports. All authenticated users have editor access across decks.
 - Preserve the browser's WebSocket `Origin` header. The proxy requires exactly one value matching the preview origin. The editor origin fails this check.
 - Preserve the preview path, query string and WebSocket upgrade. The Node proxy maps `/3100/1` to `127.0.0.1:3100/3100/1`, rewrites Host and relays Vite HMR. Permit the editor to embed the preview origin. Exclude credentials, auth headers and query strings from access logs.
