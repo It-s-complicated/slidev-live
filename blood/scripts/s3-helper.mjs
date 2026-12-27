@@ -7,15 +7,35 @@ const mac = (key, data) => createHmac('sha256', key).update(data).digest()
 const escapePart = s => encodeURIComponent(s).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())
 const validTag = tag => /^"[^"\s]+"$/.test(tag)
 
+// One call per process. Never include request data, exception messages or stacks.
+const context = { op: 'unknown', stage: 'config' }
+const diagnostic = fields => console.error('s3-helper ' + JSON.stringify({ op: context.op, ...fields }))
+
+async function s3Code(res) {
+  const prefix = Buffer.alloc(4096)
+  let size = 0
+  try {
+    for await (const chunk of res.body ?? []) {
+      const part = chunk.subarray(0, prefix.length - size)
+      prefix.set(part, size)
+      size += part.length
+      if (size === prefix.length) break
+    }
+  } catch { /* Keep the HTTP status even if reading the body fails. */ }
+  return prefix.toString('utf8', 0, size).match(/<Code>([A-Za-z0-9._-]{1,64})<\/Code>/)?.[1]
+}
+
 async function request({ op, key, body, expected }) {
+  const latest = op === 'get_latest' || op === 'put_latest'
+  const artifact = op === 'get_artifact' || op === 'put_artifact'
+  if (!latest && !artifact && op !== 'get_snapshot' && op !== 'put_snapshot') throw Error()
+  context.op = op
   const { S3_ENDPOINT, CELLD_BUCKET, AWS_REGION: region, AWS_ACCESS_KEY_ID: access,
     AWS_SECRET_ACCESS_KEY: secret, AWS_SESSION_TOKEN: token } = process.env
   const url = new URL(S3_ENDPOINT), bucket = new URL(CELLD_BUCKET)
   if (!region || !access || !secret || !['https:', 'http:'].includes(url.protocol)
       || bucket.protocol !== 's3:' || !bucket.hostname || bucket.port
       || [url, bucket].some(u => u.username || u.password || u.search || u.hash)) throw Error()
-  const latest = op === 'get_latest' || op === 'put_latest'
-  const artifact = op === 'get_artifact' || op === 'put_artifact'
   const ready = artifact && key.endsWith('/ready.json') && key.split('/').length === 3
   if (!/^presentations\/[a-z0-9][a-z0-9-]{0,62}\//.test(key)) throw Error()
   const suffix = key.split('/').slice(2).join('/')
@@ -25,8 +45,7 @@ async function request({ op, key, body, expected }) {
     const bytes = Buffer.from(body, 'base64')
     if (bytes.length > (ready ? 4096 : 8388608) || bytes.toString('base64') !== body) throw Error()
     body = bytes
-  } else if (latest ? suffix !== 'latest' : !['get_snapshot', 'put_snapshot'].includes(op)
-      || !/^[A-Za-z0-9][\w-]{0,79}\/\d+-\d+$/.test(suffix)) throw Error()
+  } else if (latest ? suffix !== 'latest' : !/^[A-Za-z0-9][\w-]{0,79}\/\d+-\d+$/.test(suffix)) throw Error()
   const path = [decodeURIComponent(url.pathname), bucket.hostname, decodeURIComponent(bucket.pathname), key]
     .flatMap(p => p.split('/')).filter(Boolean)
   if (path.some(p => p === '.' || p === '..')) throw Error()
@@ -48,13 +67,23 @@ async function request({ op, key, body, expected }) {
   const signature = mac(signingKey, ['AWS4-HMAC-SHA256', time, scope.join('/'), digest].join('\n')).toString('hex')
   headers.authorization = 'AWS4-HMAC-SHA256 Credential=' + access + '/' + scope.join('/') +
     ', SignedHeaders=' + names.join(';') + ', Signature=' + signature
+  context.stage = 'fetch'
   const res = await fetch(url, { method, headers, body: method === 'PUT' ? Buffer.from(body) : undefined,
-    redirect: 'error', signal: AbortSignal.timeout(10000) })
+    redirect: 'manual', signal: AbortSignal.timeout(10000) })
   if (res.status === 412) return { status: 'PreconditionFailed' }
   if (res.status === 404 && method === 'GET') return { status: 'NotFound' }
-  if (![200, 201, 204].includes(res.status)) return { status: 'Unavailable' }
+  if (![200, 201, 204].includes(res.status)) {
+    const code = await s3Code(res)
+    // Even a syntactically valid code could echo a credential or host name.
+    const reflected = [access, secret, token, url.hostname, bucket.hostname].some(value => value && code?.includes(value))
+    diagnostic({ status: res.status, code: reflected ? undefined : code })
+    return { status: 'Unavailable' }
+  }
   const etag = res.headers.get('etag') ?? ''
-  if ((latest || ready) && !validTag(etag)) return { status: 'Corrupt' }
+  if ((latest || ready) && !validTag(etag)) {
+    diagnostic({ status: res.status, code: 'InvalidEtag' })
+    return { status: 'Corrupt' }
+  }
   if (method === 'PUT') return { status: 'Ok', etag }
   const chunks = []
   let size = 0
@@ -71,4 +100,9 @@ async function request({ op, key, body, expected }) {
 }
 
 try { console.log(JSON.stringify(await request(JSON.parse(readFileSync(0, 'utf8'))))) }
-catch { console.log('{"status":"Unavailable"}') }
+catch (err) {
+  const error = [err?.cause?.code, err?.code, err?.name].find(value =>
+    typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value))
+  diagnostic({ stage: context.stage, error: error ?? 'Error' })
+  console.log('{"status":"Unavailable"}')
+}
