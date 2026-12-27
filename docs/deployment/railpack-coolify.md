@@ -54,7 +54,7 @@ Keep `PUBLIC_VIEWERS` unset unless you intend to allow unauthenticated reads of 
 
 **Private homelab or VPN only. Never expose this mode to the public internet.** Restrict both domains and the container ports to trusted people. Anyone who can reach the app can choose any name, read and edit all decks, run previews and publish. Names provide attribution only. Viewer links are also unauthenticated. Leave `TRUST_PROXY_HEADER` unset.
 
-For the two-domain setup with RustFS, these are the minimum runtime variables. Replace the four placeholders with the stopped celld service's existing RustFS values using Coolify runtime secrets. Keep the dedicated bucket prefix shown here.
+For the two-domain setup with RustFS, set the following runtime variables. Supply the endpoint and keys through Coolify runtime secrets. The homelab uses shared team variables that are independent of the retired celld service. Use the signing region configured for your RustFS instance.
 
 ```dotenv
 ADHOC_USERS=1
@@ -99,14 +99,22 @@ For editor and publishing only, set `NO_PREVIEW=1`, expose just `3040` and omit 
 
 ## RustFS replication
 
-Without `S3_ENDPOINT` the server uses local storage. For replication, create the private bucket `slidev-live` if needed. In Coolify, reuse the stopped `celld` service's RustFS settings via runtime secrets. Supply `S3_ENDPOINT` (HTTPS), `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`. Never paste credentials into source, command arguments or logs.
+Without `S3_ENDPOINT` the server uses local storage. For replication, provision a private bucket first and configure the [storage variables](#ad-hoc-experiment-mode) in either access mode. The server does not create buckets. Never paste credentials into source, command arguments or logs.
 
-Set **`CELLD_BUCKET=s3://slidev-live/blood-live`** separately. Reserve that prefix for this application and keep it stable across redeployments. The Node helper uses path-style GET and conditional PUT under `blood-live/presentations/`. Verify those permissions and keep the original celld namespace separate.
+The homelab uses **`CELLD_BUCKET=s3://slidev-live/blood-live`**. Blood reads this setting directly. Keep each installation's existing bucket and prefix stable across redeployments. Changing the URI alone does not migrate objects. Give test deployments separate storage.
+
+The Node helper uses path-style GET and conditional PUT under `blood-live/presentations/`. The application key must be able to read and write this prefix and receive a missing-key response for absent objects. If the editor shows **Remote · Offline**, check the `s3-helper` log entries.
+
+- `404 NoSuchBucket` means the target bucket is missing. Check the endpoint and bucket name.
+- `403 AccessDenied` on `get_latest` means the service refused the pointer read. Check the application key's access to the prefix, including the response for a missing object. Avoid overwriting a pointer that the application cannot read.
+- After restoring access, check that **Remote · Synced** catches up to the accepted revision and publish a test revision. A healthy `/healthz` response alone does not establish that replication or publishing works.
 
 ## Verify
 
 Check the health probe. In proxy mode, confirm unauthenticated access to both domains is denied, then sign in. In ad-hoc mode, verify both domains are unreachable outside your private network. Open the same deck in two tabs and select different names with **User → Switch**. Confirm that acquiring a lease in one tab shows the chosen name in the other.
 
-Open two decks, acquire a lease and edit one. Confirm each preview has its own port prefix and the edited deck updates over a WebSocket on the preview domain. Publish Ready and open the pinned link.
+Open two test decks, acquire a lease and edit one. Confirm each preview has its own port prefix and the edited deck updates over a WebSocket on the preview domain. Use **Publish Ready** and save the pinned link. Publish a second change and check that the share link advances while the first pin still renders the original content.
+
+Close both editors and keep the viewer open. Follow the [idle measurement procedure](#measuring-an-idle-deck) to check that the workers stop. Reload the viewer before reopening the editors. Check the accepted revision, notes and published links after the preview restarts.
 
 Redeploy and verify stop-before-start in the deployment log and Docker events. Confirm the old container exited and released both listeners before the replacement started, with no overlapping access to either volume. Verify the pinned link still works after redeployment.
