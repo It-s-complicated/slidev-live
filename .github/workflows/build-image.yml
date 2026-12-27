@@ -44,7 +44,7 @@ jobs:
           blood check
           blood lint
       - name: Test Node helpers
-        run: node --test blood/scripts/s3-helper.test.mjs blood/scripts/preview-proxy.test.mjs blood/scripts/supervise.test.mjs
+        run: node --test blood/scripts/*.test.mjs
 
   image:
     needs: verify

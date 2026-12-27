@@ -38,7 +38,7 @@ COPY apps/source-poc/preview-policy.mjs apps/source-poc/
 COPY apps/structured-poc/fixtures/ apps/structured-poc/fixtures/
 COPY --from=blood-builder /app/blood/target/live blood/target/
 COPY blood/pkg/web/editor.css blood/pkg/web/editor.js blood/pkg/web/
-COPY blood/scripts/start.sh blood/scripts/supervise.mjs blood/scripts/preview-proxy.mjs \
+COPY blood/scripts/start.sh blood/scripts/supervise.mjs blood/scripts/resource-log.mjs blood/scripts/preview-proxy.mjs \
     blood/scripts/slidev-runner.mjs blood/scripts/slidev-workspace.mjs \
     blood/scripts/slidev-build.mjs blood/scripts/build-lifetime.mjs \
     blood/scripts/s3-helper.mjs pnpm-lock.yaml blood/scripts/
