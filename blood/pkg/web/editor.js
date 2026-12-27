@@ -16,7 +16,8 @@ const uid = () => 'x' + uuid()
 const pretty = value => JSON.stringify(value, null, 2)
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 let session, view, doc, preview, remote, online = false, pinned, titleBase, sourceRequest = 0
-let reconnectLabel = 'Reconnecting…', presenceError = '', presenceRequest = 0
+let reconnectLabel = 'Reconnecting…', presenceError = ''
+let presenceRequest = 0, presenceSettled = 0
 let tab = tabs.includes(params.get('tab')) ? params.get('tab') : 'edit'
 let slideId = params.get('slide'), entryId = params.get('entry')
 let current, entry, index, mounted, waitingFor
@@ -200,11 +201,15 @@ async function edit(change, rev = view.state.rev, generation = view.generation) 
 }
 async function presence() {
   if (!online || switching) return
-  const active = connection, request = ++presenceRequest
+  const request = ++presenceRequest
   let failure = ''
   try { await command({ presence: { slide: slideId } }) }
   catch (error) { failure = 'Presence update failed · ' + error.message }
-  if (!online || active !== connection || request !== presenceRequest || presenceError === failure) return
+  // The timeout is longer than the heartbeat interval. Only a newer result
+  // or a new connection supersedes a failure, not another pending request.
+  if (!online || request <= presenceSettled) return
+  presenceSettled = request
+  if (presenceError === failure) return
   presenceError = failure
   renderHeader()
 }
@@ -755,6 +760,7 @@ function accept(frame) {
   const reset = !online || next.epoch !== view?.epoch || next.generation !== view?.generation
   const changed = reset || next.state.rev !== view.state.rev
   if (reset) {
+    presenceSettled = presenceRequest
     presenceError = ''
     for (const form of edits.values()) lose(form)
   } else for (const form of edits.values()) {

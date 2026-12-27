@@ -377,13 +377,28 @@ async function plainHttpEditor() {
     await peer.locator('#message').getByText(/Prepare the context/).waitFor()
     // A missed heartbeat can occur before the stream notices the outage.
     const heartbeat = () => peer.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
-    await peer.route('**/api/p/plain/commands', route => route.fulfill({ status: 503 }), { times: 1 })
+    const first = Promise.withResolvers(), second = Promise.withResolvers()
+    let beats = 0
+    await peer.route('**/api/p/plain/commands', async route => {
+      if (++beats === 1) {
+        await first.promise
+        return route.fulfill({ status: 503 })
+      }
+      await second.promise
+      return route.continue()
+    })
     await heartbeat()
+    await eventually(() => beats === 1, 'first heartbeat')
+    await heartbeat()
+    await eventually(() => beats === 2, 'overlapping heartbeat')
+    // The second request is still in flight when the first one fails.
+    first.resolve()
     const failed = peer.locator('#status').getByText(/Presence update failed.*503/)
     await failed.waitFor()
     assert.match(await peer.locator('#message').innerText(), /Prepare the context/)
-    await heartbeat()
+    second.resolve()
     await failed.waitFor({ state: 'hidden' })
+    await peer.unroute('**/api/p/plain/commands')
     await page.locator('#entry').getByText('Acquire lease').click()
     await peer.locator('#entry .tag').getByText('Ada').waitFor({ state: 'attached' })
     await stop('SIGTERM')
