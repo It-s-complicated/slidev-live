@@ -5,6 +5,11 @@ const poc = resolve(import.meta.dirname, '../../apps/structured-poc')
 export const modules = resolve(poc, 'node_modules')
 const workspaceModules = resolve(import.meta.dirname, '../../node_modules')
 
+// Slidev installs the Twoslash client on every deck. Our Markdown policy only
+// accepts static code fences, so install FloatingVue directly for Slidev's UI.
+// The Twoslash wrapper patches private Popper fields absent in FloatingVue 5.4.
+export const slidevAliases = { '@shikijs/vitepress-twoslash/client': 'floating-vue' }
+
 export function scope(root) {
   const allow = [root, modules, workspaceModules]
   // Vite replaces the default deny list when the caller provides one.
