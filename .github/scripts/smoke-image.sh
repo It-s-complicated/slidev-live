@@ -54,11 +54,13 @@ for attempt in {1..60}; do
   sleep 1
 done
 url=$(jq -r '.preview.url' <<< "$snapshot")
-[[ $url == "$proxy/3100/{slide}" ]]
-status=$(request -H 'Accept: text/html' -o "$body" -w '%{http_code}' "$proxy/3100/1")
+[[ $url == "$proxy/3100/welcome/{slide}" ]]
+status=$(request -H 'Accept: text/html' -o "$body" -w '%{http_code}' "$proxy/3100/welcome/1")
 [[ $status == 200 ]]
 grep -q 'property="slidev:version"' "$body"
-echo 'Slidev preview returned HTTP 200 through the proxy'
+status=$(curl -sS --max-time 10 -H 'Accept: text/html' -o "$body" -w '%{http_code}' "$proxy/3100/previous-deck/1")
+[[ $status == 404 ]]
+echo 'Slidev preview returned HTTP 200 and rejected the previous deck through the proxy'
 
 docker stop --time 25 "$name" >/dev/null
 exit_code=$(docker inspect --format '{{.State.ExitCode}}' "$name")
