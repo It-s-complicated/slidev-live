@@ -11,11 +11,12 @@ blood check
 blood lint
 mkdir -p target
 blood build server.main -o target/live
-node --test scripts/s3-helper.test.mjs
+node --test scripts/s3-helper.test.mjs scripts/preview-proxy.test.mjs
 # Only the smoke suite needs Playwright and Chromium.
 npm install --prefix "$PWD" --no-save --no-package-lock playwright-core@1.66.1
 node_modules/.bin/playwright-core install chromium --only-shell
 node scripts/smoke.mjs
+(cd .. && node blood/scripts/proxy-smoke.mjs)
 target/live --listen 127.0.0.1:3040 --default-deck welcome
 ```
 
@@ -46,6 +47,12 @@ Publish through the authenticated commands endpoint with the revision and genera
 ```
 
 A 202 response contains the publication ID as a JSON string. Retry an uncertain request with identical fields. A stale guard returns 409. Snapshots and SSE expose `view.publications` with `ready_publication_id`, `ready_pub_seq`, `ready_url` and a history of source revisions, statuses and pinned URLs. Frozen source stays out of these summaries.
+
+## Coolify and Railpack
+
+Follow the [deployment guide](../docs/deployment/railpack-coolify.md) for private volumes, RustFS, Traefik authentication and TLS. From the repository root, `sh blood/scripts/start.sh` reads the Coolify environment. With `PREVIEW_PROXY_PORT=3041`, set `PREVIEW_URL_TEMPLATE` to a canonical HTTP or HTTPS origin distinct from the editor, followed by exactly `/{port}/{slide}`. Node supervises the native server and a single authenticated HTTP and WebSocket preview proxy. Slidev stays on loopback ports 3100–3119. Set `NO_PREVIEW=1` to run only the editor and publisher.
+
+The Linux proxy smoke test uses ports 39730–39733. It checks WebSocket origins, two isolated previews, Chromium HMR, publishing, graceful shutdown and forced cleanup of a stopped server and preview after proxy failure.
 
 ## Reverse proxy
 

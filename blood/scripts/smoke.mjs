@@ -1,4 +1,4 @@
-// Run from blood/ after building. Never inherits real S3 credentials.
+// Run after building. Never inherits real S3 credentials.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -8,6 +8,7 @@ import { createServer } from 'node:http'
 import { buffer } from 'node:stream/consumers'
 import { setTimeout as sleep } from 'node:timers/promises'
 
+process.chdir(resolve(import.meta.dirname, '..'))
 const tmp = await mkdtemp((process.env.TMPDIR || '/var/tmp') + '/live-smoke-')
 const binary = process.argv[2] || 'target/live'
 const origin = 'http://127.0.0.1:39720', preview = 'http://127.0.0.1:39722'

@@ -1,0 +1,63 @@
+{
+  "$schema": "https://schema.railpack.com",
+  "provider": "node",
+  "exclude": ["mise.toml"],
+  "packages": { "node": "26", "pnpm": "12.15.0" },
+  "buildAptPackages": ["...", "git", "build-essential", "clang", "lld", "curl", "ca-certificates"],
+  "steps": {
+    "install": {
+      "inputs": [{ "step": "packages:mise" }],
+      "commands": [
+        { "src": "package.json", "dest": "package.json" },
+        { "src": "pnpm-lock.yaml", "dest": "pnpm-lock.yaml" },
+        { "src": "pnpm-workspace.yaml", "dest": "pnpm-workspace.yaml" },
+        { "src": "apps/structured-poc/package.json", "dest": "apps/structured-poc/package.json" },
+        "pnpm install --frozen-lockfile --ignore-scripts --prod=false"
+      ]
+    },
+    "build": {
+      "inputs": [{ "step": "install" }],
+      "secrets": [],
+      "commands": [
+        { "src": "blood", "dest": "blood" },
+        { "src": "apps/source-poc/preview-policy.mjs", "dest": "apps/source-poc/preview-policy.mjs" },
+        { "src": "apps/structured-poc/fixtures", "dest": "apps/structured-poc/fixtures" },
+        "sh blood/scripts/railpack-build.sh",
+        "cp pnpm-lock.yaml blood/scripts/pnpm-lock.yaml"
+      ]
+    }
+  },
+  "deploy": {
+    "inputs": [
+      {
+        "step": "packages:mise",
+        "include": ["/mise/shims/node", "/mise/installs/node", "/usr/local/bin/mise", "/etc/mise/config.toml", "/root/.local/state/mise"]
+      },
+      {
+        "step": "install",
+        "include": ["node_modules", "apps/structured-poc/node_modules", "package.json", "pnpm-workspace.yaml"]
+      },
+      {
+        "step": "build",
+        "include": [
+          "blood/target/live", "blood/pkg/web/editor.css", "blood/pkg/web/editor.js",
+          "blood/scripts/start.sh", "blood/scripts/supervise.mjs", "blood/scripts/preview-proxy.mjs",
+          "blood/scripts/slidev-runner.mjs", "blood/scripts/pnpm-lock.yaml",
+          "blood/scripts/slidev-workspace.mjs", "blood/scripts/slidev-build.mjs",
+          "blood/scripts/build-lifetime.mjs", "blood/scripts/s3-helper.mjs",
+          "apps/source-poc/preview-policy.mjs", "apps/structured-poc/fixtures"
+        ]
+      }
+    ],
+    "variables": {
+      "NODE_ENV": "production",
+      "PORT": "3040",
+      "DATA_DIR": "/data/authority",
+      "ARTIFACTS_DIR": "/data/artifacts",
+      "PREVIEW_PORT_START": "3100",
+      "PREVIEW_PORT_END": "3119",
+      "DEFAULT_DECK": "welcome"
+    },
+    "startCommand": "sh blood/scripts/start.sh"
+  }
+}

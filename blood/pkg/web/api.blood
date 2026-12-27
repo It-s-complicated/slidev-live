@@ -64,6 +64,14 @@ priv fn authenticate(sessions: Vec<Session>, identity: str, token: str) -> Optio
     .None
 }
 
+// Host, Origin and the trusted identity are single values, never lists.
+priv fn single_value(value: str) -> bool {
+    for c in value.chars() {
+        if c == ',' || c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    !value.trim().is_empty()
+}
+
 priv fn unique(req: http.Request, key: str) -> str {
     let span = req.head.headers
     let start = span.off.to_u64()
@@ -71,7 +79,9 @@ priv fn unique(req: http.Request, key: str) -> str {
     let header = "${std.text.ascii_lower_str(key)}:"
     let n: u64 = 0
     for line in raw.split("\r\n") { if std.text.ascii_lower_str(line).starts_with(header) { n += 1 } }
-    if n == 1 { req.header(key) ?? "" } else { "" }
+    if n != 1 { return "" }
+    let value = req.header(key) ?? ""
+    if single_value(value) { value } else { "" }
 }
 
 priv fn allowed(req: http.Request, cfg: Config) -> bool {
@@ -113,7 +123,8 @@ pub fn valid_proxy(header: str, origin: str) -> bool {
         if (try http.validate_header_name(header)) is .Err(_) { return false }
         match std.text.ascii_lower_str(header) {
             "host" | "origin" | "cookie" | "authorization" | "referer" | "user-agent" | "accept" | "content-type" |
-            "content-length" | "connection" | "transfer-encoding" | "accept-language" | "accept-encoding" => return false,
+            "content-length" | "connection" | "transfer-encoding" | "accept-language" | "accept-encoding" |
+            "upgrade" | "sec-websocket-key" | "sec-fetch-site" | "forwarded" | "x-forwarded-for" => return false,
             _ => (),
         }
     }
@@ -141,9 +152,18 @@ pub fn valid_proxy(header: str, origin: str) -> bool {
     true
 }
 
+test "trusted identities must be single nonempty values without controls" {
+    assert single_value("Ada Lovelace")
+    for value in ["", "  ", "alice, bob", "alice,", "alice\tbob", "a\rb", "a\nb"] {
+        assert !single_value(value)
+    }
+}
+
 test "proxy headers and origins are canonical and cannot select ordinary request headers" {
     assert valid_proxy("", "") && valid_proxy("X-User", "https://editor.example:8443")
-    for h in ["bad name", "bad:", "HoSt", "Origin", "Cookie", "Authorization", "Referer", "User-Agent", "Accept", "Content-Type"] {
+    for h in ["bad name", "bad:", "HoSt", "Origin", "Cookie", "Authorization", "Referer", "User-Agent", "Accept", "Content-Type",
+        "Content-Length", "Connection", "Transfer-Encoding", "Accept-Language", "Accept-Encoding",
+        "Upgrade", "Sec-WebSocket-Key", "Sec-Fetch-Site", "Forwarded", "X-Forwarded-For"] {
         assert !valid_proxy(h, "https://editor.example")
     }
     for o in ["", "http://", "ftp://example", "https://x/", "https://x?q", "https://x#f", "https://u@x", "https://x:0", "http://x:99999", "http://-x", "http://x..y", "https://[abc]", "https://999.1.1.1"] {
