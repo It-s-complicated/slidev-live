@@ -5,6 +5,14 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { buffer, text } from 'node:stream/consumers'
 
+async function runHelper(env, call) {
+  const child = spawn(process.execPath, ['s3-helper.mjs'], { env, cwd: import.meta.dirname })
+  child.stdin.end(JSON.stringify(call))
+  const [stdout, stderr, [exit]] = await Promise.all([text(child.stdout), text(child.stderr), once(child, 'close')])
+  assert.equal(exit, 0)
+  return { reply: JSON.parse(stdout), stderr }
+}
+
 test('only signed object requests, immutable snapshots and ETag compare-and-swap', async t => {
   const objects = new Map(), requests = []
   const server = createServer(async (req, res) => {
@@ -29,9 +37,9 @@ test('only signed object requests, immutable snapshots and ETag compare-and-swap
     AWS_REGION: 'test', AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test' }
   const call = async (op, body = '', expected = null, key = 'presentations/demo/' +
     (op.endsWith('latest') ? 'latest' : 'gen/1-123')) => {
-    const child = spawn(process.execPath, ['s3-helper.mjs'], { env, cwd: import.meta.dirname })
-    child.stdin.end(JSON.stringify({ op, body, expected, key }))
-    return JSON.parse(await text(child.stdout))
+    const { reply, stderr } = await runHelper(env, { op, body, expected, key })
+    if (reply.status !== 'Unavailable') assert.equal(stderr, '')
+    return reply
   }
   assert.equal((await call('get_latest')).status, 'NotFound')
   const data = '{"large":18446744073709551615}'
@@ -70,7 +78,60 @@ test('only signed object requests, immutable snapshots and ETag compare-and-swap
   assert.equal((await call('get_artifact', '', null, asset.replace('ggen/', 'ggen~01/'))).status, 'Unavailable')
   assert.equal(requests.length, 23)
   for (const req of requests) {
+    assert.equal(req.headers.host, new URL(env.S3_ENDPOINT).host)
     assert.match(req.url, /^\/bucket\/private\/presentations\/demo\/(latest|gen\/1-123|ready\.json|builds\/pub-1-r1-ggen(?:~18446744073709551615)?\/assets\/modules\/font\.woff2)$/)
     assert.match(req.headers.authorization, /^AWS4-HMAC-SHA256 Credential=test\/.+\/test\/s3\/aws4_request, SignedHeaders=.*Signature=[0-9a-f]{64}$/)
+  }
+})
+
+const config = { CELLD_BUCKET: 's3://private-bucket/blood-live/', AWS_REGION: 'us-east-1',
+  AWS_ACCESS_KEY_ID: 'private-access', AWS_SECRET_ACCESS_KEY: 'private-secret', AWS_SESSION_TOKEN: 'private-token' }
+const latest = { op: 'get_latest', key: 'presentations/private-deck/latest', body: '' }
+
+test('HTTP diagnostics expose only status and a safe S3 code from the first 4 KiB', async t => {
+  let status, body
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/storage/private-bucket/blood-live/' + latest.key)
+    if (status === 307) res.setHeader('location', '/private-redirect')
+    if (status === 200) res.setHeader('etag', 'private-invalid-tag')
+    res.writeHead(status).end(body)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const env = { ...config, S3_ENDPOINT: 'http://127.0.0.1:' + server.address().port + '/storage/' }
+  const message = '<Message>' + JSON.stringify({ env, latest }) + '</Message>'
+  for (const [http, xml, code, op = 'get_latest'] of [
+    [403, '<Code>SignatureDoesNotMatch</Code>', 'SignatureDoesNotMatch'],
+    [503, '<Code>SlowDownRead</Code>', 'SlowDownRead', 'put_latest'],
+    [404, '<Code>NoSuchBucket</Code>', 'NoSuchBucket', 'put_latest'],
+    [400, '<Code>unsafe\nprivate-secret</Code>'],
+    [403, '<Code>private-secret</Code>'],
+    [403, '<Code>private-bucket</Code>'],
+    [500, 'x'.repeat(4096) + '<Code>TooLate</Code>'],
+    [307, '<Code>TemporaryRedirect</Code>', 'TemporaryRedirect'],
+    [200, '', 'InvalidEtag'],
+  ]) {
+    status = http
+    body = '<Error>' + xml + message + '</Error>'
+    const { reply, stderr } = await runHelper(env, { ...latest, op })
+    assert.deepEqual(reply, { status: http === 200 ? 'Corrupt' : 'Unavailable' })
+    assert.equal(stderr, 's3-helper ' + JSON.stringify({ op, status: http, code }) + '\n')
+  }
+})
+
+test('config and network diagnostics omit input, credentials and exception details', async () => {
+  const server = createServer().listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const endpoint = 'http://127.0.0.1:' + server.address().port
+  await new Promise(resolve => server.close(resolve))
+  for (const [S3_ENDPOINT, call, op, stage, error] of [
+    ['private-invalid-url', latest, 'get_latest', 'config', 'ERR_INVALID_URL'],
+    [endpoint, { ...latest, op: 'private-secret' }, 'unknown', 'config', 'Error'],
+    [endpoint, latest, 'get_latest', 'fetch', 'ECONNREFUSED'],
+  ]) {
+    const { reply, stderr } = await runHelper({ ...config, S3_ENDPOINT }, call)
+    assert.deepEqual(reply, { status: 'Unavailable' })
+    assert.equal(stderr, 's3-helper ' + JSON.stringify({ op, stage, error }) + '\n')
   }
 })

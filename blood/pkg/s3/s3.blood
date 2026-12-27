@@ -13,7 +13,7 @@ priv fn invoke(helper: str, call: Call) -> Reply needs { std.sys.Process } fails
     let cmd = std.sys.command("node")
     std.sys.arg(mut cmd, helper)
     std.sys.timeout(mut cmd, 15_000_000_000)
-    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, options) catch { _ => fail unavailable() }
     if (try child.write_all(std.json.encode(call))) is .Err(_) {
         child.abort()
