@@ -360,9 +360,60 @@ async function plainHttpEditor() {
     await page.locator('#user:enabled').filter({ hasText: 'Ada' }).waitFor()
     assert.deepEqual(sessions.slice(2), [[{ name: 'Ada' }, 503], [{ name: 'Ada' }, 201]])
     assert(await page.locator('#rosterWarning').isHidden())
+    assert(await page.locator('#message').isHidden())
     assert.equal(await page.locator('#title').inputValue(), 'Edited anonymously')
     assert.deepEqual(errors, [])
     console.log('PASS plain HTTP Chromium UUIDv4 creation and editing, anonymous fallback, warning and saved name recovery')
+
+    const peer = await browser.newPage()
+    peer.setDefaultTimeout(12000)
+    peer.on('pageerror', e => errors.push(e))
+    await peer.route('**/api/p/plain/events', route => route.fulfill({ status: 401 }), { times: 1 })
+    await peer.goto(publicOrigin + '/p/plain')
+    await peer.locator('#status').getByText(/Reconnecting.*401/).waitFor()
+    await peer.locator('#people').getByText('Ada').waitFor()
+    await peer.locator('[data-tab=ai]').click()
+    await peer.locator('#propose').click()
+    await peer.locator('#message').getByText(/Prepare the context/).waitFor()
+    // A missed heartbeat can occur before the stream notices the outage.
+    const heartbeat = () => peer.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
+    const first = Promise.withResolvers(), second = Promise.withResolvers()
+    let beats = 0
+    await peer.route('**/api/p/plain/commands', async route => {
+      if (++beats === 1) {
+        await first.promise
+        return route.fulfill({ status: 503 })
+      }
+      await second.promise
+      return route.continue()
+    })
+    await heartbeat()
+    await eventually(() => beats === 1, 'first heartbeat')
+    await heartbeat()
+    await eventually(() => beats === 2, 'overlapping heartbeat')
+    // The second request is still in flight when the first one fails.
+    first.resolve()
+    const failed = peer.locator('#status').getByText(/Presence update failed.*503/)
+    await failed.waitFor()
+    assert.match(await peer.locator('#message').innerText(), /Prepare the context/)
+    second.resolve()
+    await failed.waitFor({ state: 'hidden' })
+    await peer.unroute('**/api/p/plain/commands')
+    await page.locator('#entry').getByText('Acquire lease').click()
+    await peer.locator('#entry .tag').getByText('Ada').waitFor({ state: 'attached' })
+    await stop('SIGTERM')
+    for (const tab of [page, peer]) await tab.locator('#status').getByText(/Reconnecting/).waitFor()
+    await start({ data: 'plain', runner: 'off', remote: false, publicOrigin })
+    await page.locator('#user:enabled').filter({ hasText: 'Ada' }).waitFor()
+    await peer.locator('#people').getByText('Ada').waitFor()
+    await page.locator('#people').getByText(/Editor /).waitFor()
+    assert.equal(await page.locator('#title').inputValue(), 'Edited anonymously')
+    assert(await page.locator('#entry').getByText('Acquire lease').isEnabled())
+    assert(await page.locator('#message').isHidden())
+    assert.match(await peer.locator('#message').innerText(), /Prepare the context/)
+    for (const tab of [page, peer]) assert.doesNotMatch(await tab.locator('#status').innerText(), /Reconnecting|401|503/)
+    assert.deepEqual(errors, [])
+    console.log('PASS two tabs recovered after server restart without stale transport errors or lost action messages')
   } finally { await browser.close() }
   await stop('SIGTERM')
 }
