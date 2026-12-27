@@ -106,8 +106,11 @@ pub fn main() -> u8 {
         if !(template.starts_with("http://") || template.starts_with("https://")) || !template.contains("{slide}") { return invalid() }
         // A port can outlive a deck assignment. Keep the configured template
         // compatible while including the deck in every proxied Slidev base.
-        if prefixed && template.ends_with("/{port}/{slide}") {
-            template = template.replace("/{port}/{slide}", "/{port}/{id}/{slide}")
+        if prefixed {
+            if template.ends_with("/{port}/{slide}") {
+                template = template.replace("/{port}/{slide}", "/{port}/{id}/{slide}")
+            }
+            if !template.ends_with("/{port}/{id}/{slide}") { return invalid() }
         }
         let remote = env("S3_ENDPOINT") != ""
         if remote {

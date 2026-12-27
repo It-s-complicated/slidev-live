@@ -1,4 +1,3 @@
-import { mkdtempSync, rmSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { prepare, modules, scope } from './slidev-workspace.mjs'
 import { basename, dirname, resolve } from 'node:path'
@@ -40,7 +39,7 @@ function start() {
     const source = await readFile(entry, 'utf8')
     const options = await load()
     server = await createServer(options, {
-      base, cacheDir,
+      base, cacheDir: process.env.SLIDEV_PREVIEW_CACHE,
       server: {
         host: '127.0.0.1', port, strictPort: true, cors: false,
         fs: { strict: true, allow: [...allow], deny },
@@ -82,12 +81,5 @@ process.on('SIGINT', stop).on('SIGTERM', stop)
 const input = createInterface({ input: process.stdin })
 input.on('close', stop)
 await prepare(root)
-// Vite has its own SIGTERM/stdin handlers that can call process.exit()
-// before our asynchronous stop completes. Only clean this child's files.
-const cacheDir = mkdtempSync(resolve(root, 'node_modules/.live-vite-'))
-process.once('exit', () => {
-  try { rmSync(cacheDir, { recursive: true, force: true }) }
-  catch { console.error('Preview cache cleanup failed') }
-})
 input.on('line', line => { if (line === 'materialized' && !server) start() })
 start()

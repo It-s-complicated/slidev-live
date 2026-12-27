@@ -148,6 +148,9 @@ try {
     assert.equal(spawnSync(binary, [flag, tmp + '/work'], { env: { ...env, TMPDIR: tmp + '/alias' }, timeout: 2000 }).status, 2)
   }
   assert.equal(spawnSync(binary, [], { env: { ...env, TMPDIR: resolve('..') }, timeout: 2000 }).status, 2)
+  assert.equal(spawnSync(binary, ['--preview-url-template', 'https://preview.example/{slide}'], {
+    env: { ...localEnv, PREVIEW_BASE_PREFIX_PORT: '1' }, timeout: 2000,
+  }).status, 2)
   console.log('PASS rejected overlapping paths, listen port, malformed trust header and public origin')
   await writeFile(tmp + '/pnpm-workspace.yaml', 'packages: [work/*]\n')
   occupied.listen(39721, '127.0.0.1')
@@ -513,6 +516,7 @@ async function slowPreview() {
   const runner = tmp + '/stubborn.mjs'
   await writeFile(runner, `
     import { appendFileSync } from 'node:fs'
+    appendFileSync(process.env.SLIDEV_PREVIEW_CACHE + '/partial', 'temporary')
     const log = line => appendFileSync(process.env.TMPDIR + '/children', line + '\\n')
     process.on('SIGTERM', () => log('term ' + process.pid))
     setInterval(() => {}, 1000)
@@ -528,6 +532,9 @@ async function slowPreview() {
     return { id, stream, f }
   }))
   const before = (await readFile(tmp + '/children', 'utf8')).trim().split('\n')
+  const caches = async id => (await readdir(tmp + '/work/' + id + '/node_modules')).filter(name => name.startsWith('.live-vite-'))
+  const initial = await Promise.all(decks.map(({ id }) => caches(id)))
+  for (const names of initial) assert.equal(names.length, 1)
   await Promise.all(decks.map(({ id, f }) => api('p/' + id + '/commands', user, { submit: {
     generation: f.view.generation, op_id: 'restart', token: null, op: { edit: { guard: { revision: { rev: 1 } },
       edit: { 'set-deck': { title: id, theme: 'seriph', default_layout: 'default' } } } },
@@ -545,8 +552,14 @@ async function slowPreview() {
   await Promise.all(decks.map(({ stream, f }) => until(stream, x => x.preview.preview_state === 'Ready' &&
     x.preview.preview_version > f.preview.preview_version)))
   for (const line of before) assert.throws(() => process.kill(Number(line.split(' ')[1]), 0), { code: 'ESRCH' })
+  for (const [i, { id }] of decks.entries()) {
+    const active = await caches(id)
+    assert.equal(active.length, 1)
+    assert.notEqual(active[0], initial[i][0])
+  }
   await stop('SIGTERM')
-  console.log('PASS simultaneous unresponsive children, responsive health, reap and reserved ports')
+  for (const { id } of decks) assert.deepEqual(await caches(id), [])
+  console.log('PASS unresponsive children, responsive health, cache cleanup after forced reap and reserved ports')
 }
 
 async function publications() {
