@@ -71,7 +71,7 @@ function checkClient(page, errors) {
 async function namedEditors(browser) {
   const context = await browser.newContext()
   const errors = []
-  const open = async () => {
+  const open = async (blankFirst = false) => {
     const page = await context.newPage()
     checkClient(page, errors)
     // Drop only the editor stream. The bearer, server and second editor stay live.
@@ -92,9 +92,23 @@ async function namedEditors(browser) {
       if (ws.url().startsWith('ws://' + listen + '/39732/shared/'))
         ws.on('framereceived', ({ payload }) => messages.push(JSON.parse(payload).type))
     })
+    if (blankFirst) {
+      // An iframe load event also fires for an error document.
+      await page.route('http://' + listen + '/39732/shared/1', route =>
+        route.fulfill({ contentType: 'text/html', body: '<p>Preview unavailable</p>' }), { times: 1 })
+    }
     await page.goto(origin + '/p/shared?slide=2', { waitUntil: 'domcontentloaded' })
     const frame = page.frameLocator('#stage iframe')
+    if (blankFirst) {
+      await frame.getByText('Preview unavailable').waitFor()
+      assert.match(await page.locator('#status').innerText(), /Preview · Loading slide/)
+      assert(await page.locator('#open').isVisible())
+      await page.getByRole('button', { name: 'Retry preview' }).click({ timeout: 30000 })
+    }
     await frame.getByText('New presentation', { exact: true }).first().waitFor()
+    await page.locator('#status').getByText('Preview · Ready').waitFor()
+    assert(await page.locator('#placeholder').isHidden())
+    assert(await page.getByRole('button', { name: 'Retry preview' }).isHidden())
     assert(messages.includes('connected'))
     return { page, frame, messages }
   }
@@ -103,7 +117,7 @@ async function namedEditors(browser) {
     await page.getByText('Join as user').click()
     await page.locator('#user:enabled').filter({ hasText: name }).waitFor({ timeout: 5000 })
   }
-  const first = await open()
+  const first = await open(true)
   const a = first.page
   assert.match(await a.locator('#user').textContent(), /Editor [a-f0-9]{5}/)
   await a.locator('#user').click()
@@ -199,6 +213,7 @@ async function namedEditors(browser) {
   await a.getByText('Reuse in default').click()
   await first.frame.getByText('New heading', { exact: true }).first().waitFor()
   await second.frame.getByText('Shared revision', { exact: true }).first().waitFor()
+  for (const page of [a, b]) await page.locator('#status').getByText('Preview · Ready').waitFor()
   assert(await b.locator('#notes textarea').isEditable())
   assert.deepEqual(errors, [])
   console.log('PASS two collaborators follow different slides while editing the same deck')
