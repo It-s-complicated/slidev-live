@@ -223,16 +223,25 @@ async function namedEditors(browser) {
   await a.locator('#previous').click()
   await first.frame.getByText('Shared revision', { exact: true }).first().waitFor()
   await a.locator('#status').getByText('Preview · Ready').waitFor()
-  await a.route('**/@slidev/slides/2/md*', route => route.fulfill({ status: 500 }), { times: 1 })
+  // The previous frame can still request slide 2 as a hidden neighbour.
+  // Keep the failure active until the selected slide shows the error.
+  const moduleUrl = '**/@slidev/slides/2/md*'
+  await a.route(moduleUrl, route => route.fulfill({ status: 500 }))
   await a.locator('#next').click()
   await first.frame.getByText(/An error occurred on this slide/).waitFor()
+  await a.unroute(moduleUrl)
   await first.frame.locator('[data-slidev-no="1"] .slidev-layout').waitFor({ state: 'attached' })
   assert.match(await a.locator('#status').innerText(), /Preview · Loading slide/)
   const reloadAtFirst = async () => {
+    await a.locator('#stage iframe').evaluate(frame => {
+      delete frame.dataset.loaded
+      frame.addEventListener('load', () => { frame.dataset.loaded = 'yes' }, { once: true })
+    })
     await first.frame.locator('body').evaluate(() => {
       history.replaceState(history.state, '', '1')
       location.reload()
     })
+    await a.locator('#stage iframe[data-loaded]').waitFor()
     await first.frame.getByText('Shared revision', { exact: true }).first().waitFor()
     await first.frame.locator('[data-slidev-no="2"] .slidev-layout').waitFor({ state: 'attached' })
   }
