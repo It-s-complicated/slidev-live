@@ -16,16 +16,21 @@ const { allow, deny, isolation } = scope(root)
 // Only the embedded dev preview needs to report its first rendered layout.
 // The parent supplies a one-use reply port. Send no slide data or credentials.
 function reportSlide(event) {
-  if (parent === window || event.source !== parent || event.data !== 'slidev-live:check' || !event.ports[0]) return
+  if (parent === window || event.source !== parent || event.data?.type !== 'slidev-live:check' || !event.ports[0]) return
+  const { slide } = event.data
+  if (!Number.isSafeInteger(slide) || slide < 1) return
   window.removeEventListener('message', reportSlide)
   const observer = new MutationObserver(check)
   function check() {
-    if (!document.querySelector('#slide-container .slidev-layout')) return
+    // Slidev also mounts hidden neighbours. Keep the requested slide number
+    // from the editor even if Slidev redirects an unavailable route to 1.
+    const page = document.querySelector(`#slide-container [data-slidev-no="${slide}"]`)
+    if (!page?.querySelector('.slidev-layout') || page.style.display === 'none') return
     observer.disconnect()
     event.ports[0].postMessage('rendered')
     event.ports[0].close()
   }
-  observer.observe(document.body, { childList: true, subtree: true })
+  observer.observe(document.body, { childList: true, subtree: true, attributeFilter: ['style', 'data-slidev-no'] })
   check()
 }
 // Each editor selects its own slide. Keep Slidev's reactive state and Vite

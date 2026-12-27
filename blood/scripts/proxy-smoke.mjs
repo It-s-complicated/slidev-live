@@ -217,6 +217,28 @@ async function namedEditors(browser) {
   assert(await b.locator('#notes textarea').isEditable())
   assert.deepEqual(errors, [])
   console.log('PASS two collaborators follow different slides while editing the same deck')
+
+  // Slidev preloads hidden neighbours. Their layouts must not make a broken
+  // slide look ready, even if a full frame reload had previously succeeded.
+  await a.locator('#previous').click()
+  await first.frame.getByText('Shared revision', { exact: true }).first().waitFor()
+  await a.locator('#status').getByText('Preview · Ready').waitFor()
+  await a.route('**/@slidev/slides/2/md*', route => route.fulfill({ status: 500 }), { times: 1 })
+  await a.locator('#next').click()
+  await first.frame.getByText(/An error occurred on this slide/).waitFor()
+  await first.frame.locator('[data-slidev-no="1"] .slidev-layout').waitFor({ state: 'attached' })
+  assert.match(await a.locator('#status').innerText(), /Preview · Loading slide/)
+  const reload = () => a.locator('#stage iframe').evaluate(frame => { frame.src = frame.src })
+  await reload()
+  await first.frame.getByText('New heading', { exact: true }).first().waitFor()
+  await a.locator('#status').getByText('Preview · Ready').waitFor()
+  await a.route('http://' + listen + '/39732/shared/2', route =>
+    route.fulfill({ contentType: 'text/html', body: '<p>Reload failed</p>' }), { times: 1 })
+  await reload()
+  await first.frame.getByText('Reload failed').waitFor()
+  await a.locator('#status').getByText(/Preview · Loading slide/).waitFor({ timeout: 5000 })
+  assert.deepEqual(errors, [])
+  console.log('PASS a hidden neighbour and a failed reload cannot signal preview readiness')
   await a.close()
   await b.locator('#people').getByText('Alex').waitFor({ state: 'hidden', timeout: 3000 })
   assert(await b.locator('#notes textarea').isEditable())

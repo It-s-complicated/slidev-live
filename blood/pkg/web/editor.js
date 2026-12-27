@@ -718,26 +718,37 @@ function unmountPreview() {
   mounted = null
   retryPreview.hidden = true
 }
-function mountPreview(href) {
+function mountPreview(href, slide) {
   const frame = el('iframe')
-  const item = { frame, href, version: preview.preview_version, epoch: view.epoch, state: 'Loading slide…' }
+  const item = { frame, href, version: preview.preview_version, epoch: view.epoch }
   mounted = item
-  $('placeholder').textContent = item.state
-  $('placeholder').hidden = false
-  item.timer = setTimeout(() => {
-    if (item !== mounted || item.state === 'Ready') return
-    item.state = 'Still loading'
-    retryPreview.hidden = false
-    $('placeholder').hidden = true
-    renderHeader()
-  }, 20000)
+  function loading() {
+    item.state = 'Loading slide…'
+    retryPreview.hidden = true
+    $('placeholder').textContent = item.state
+    $('placeholder').hidden = false
+    clearTimeout(item.timer)
+    item.timer = setTimeout(() => {
+      if (item !== mounted || item.state === 'Ready') return
+      item.state = 'Still loading'
+      retryPreview.hidden = false
+      $('placeholder').hidden = true
+      renderHeader()
+    }, 20000)
+  }
+  loading()
   frame.title = 'Slidev preview'
   frame.src = href
   // The runner is listening, but even an error document fires load. Only
   // accept a rendering acknowledgement from the current preview document.
   frame.onload = () => {
-    if (item !== mounted || item.state === 'Ready') return
-    item.port?.close()
+    if (item !== mounted) return
+    if (item.port) {
+      // Vite can reload the same iframe without a new preview version.
+      item.port.close()
+      loading()
+      renderHeader()
+    }
     const { port1, port2 } = new MessageChannel()
     item.port = port1
     port1.onmessage = event => {
@@ -749,7 +760,7 @@ function mountPreview(href) {
       $('placeholder').hidden = true
       renderHeader()
     }
-    frame.contentWindow.postMessage('slidev-live:check', new URL(frame.src).origin, [port2])
+    frame.contentWindow.postMessage({ type: 'slidev-live:check', slide }, new URL(frame.src).origin, [port2])
   }
   $('stage').append(frame)
 }
@@ -774,7 +785,7 @@ function renderPreview() {
   $('open').href = href
   if (!mounted || mounted.version !== preview.preview_version || mounted.epoch !== view.epoch || mounted.href !== href) {
     unmountPreview()
-    mountPreview(href)
+    mountPreview(href, n)
   }
 }
 function render() {
