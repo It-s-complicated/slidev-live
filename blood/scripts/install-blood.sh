@@ -40,7 +40,24 @@ awk '!/^[-d]/ { exit 1 }' entries
 mkdir payload
 tar -xzf "$archive" -C payload --no-same-owner --no-same-permissions
 test -f payload/std-store/sysroot.k2
-actual=$(payload/blood --version)
+if ! actual=$(payload/blood --version 2>&1); then
+  # 0.0.24 ships only a v3 compiler for x86. Emulate the compiler on older
+  # builders, never the deployed server. Keep the adjacent std-store intact.
+  case "$arch:$actual" in
+    x86_64:*'CPU ISA level is lower than required'*)
+      echo 'Blood requires x86-64-v3. Building a native baseline server via qemu-user.' >&2
+      mv payload/blood payload/blood-v3
+      cat > payload/blood <<'EOF'
+#!/bin/sh
+export BLOOD_CPU=generic
+exec qemu-x86_64 -cpu max "$(dirname "$0")/blood-v3" "$@"
+EOF
+      chmod 700 payload/blood
+      actual=$(payload/blood --version)
+      ;;
+    *) printf '%s\n' "$actual" >&2; exit 1 ;;
+  esac
+fi
 case "$actual" in "blood $version"|"blood $version ("*")") ;; *) exit 1 ;; esac
 printf '%s\n' "$actual"
 test ! -e "$dest" && test ! -L "$dest" || exit 1
