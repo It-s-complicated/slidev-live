@@ -12,7 +12,7 @@
         { "src": "pnpm-lock.yaml", "dest": "pnpm-lock.yaml" },
         { "src": "pnpm-workspace.yaml", "dest": "pnpm-workspace.yaml" },
         { "src": "apps/structured-poc/package.json", "dest": "apps/structured-poc/package.json" },
-        "pnpm install --frozen-lockfile --ignore-scripts --prod=false"
+        "mkdir -p .agents/skills && pnpm install --frozen-lockfile --ignore-scripts --prod=false"
       ]
     },
     "build": {
