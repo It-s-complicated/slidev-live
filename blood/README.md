@@ -76,8 +76,10 @@ Local sessions trust anyone with loopback access. For a private listener behind 
 ```sh
 target/live --listen 0.0.0.0:3040 --trust-proxy-header X-Forwarded-User \
   --public-origin https://edit.example.org \
-  --preview-url-template 'https://preview-{id}-{port}.example.org/{slide}'
+  --preview-url-template 'https://preview-{port}.example.org/{slide}'
 ```
+
+Only the port-prefixed proxy mode enforces the deck ID in the preview path. A direct, port-only preview hostname can serve a different deck after reassignment. Use the supervised proxy for multi-deck deployments, or have a custom router verify the requested deck against the current port assignment.
 
 Use a dedicated identity header and a canonical origin with no path, trailing slash, credentials, query or fragment. The proxy must terminate TLS, authenticate users, strip client-supplied identity headers, set the trusted header, preserve the editor Host, and disable SSE buffering. Block direct access to the listener. All authenticated users have editor rights across decks. `PUBLIC_ORIGIN` and `PREVIEW_URL_TEMPLATE` are equivalent environment settings. The template supports `{id}`, `{port}` and `{slide}`. Route preview origins to their assigned loopback ports, rewrite the upstream Host to loopback and forward Vite HMR upgrades. Protect those origins too. Slidev is a development server and cannot sandbox untrusted projects. Blood serves plain HTTP/1.1 and SSE only. Its HTTP package pulls in TLS dependencies at lock time.
 

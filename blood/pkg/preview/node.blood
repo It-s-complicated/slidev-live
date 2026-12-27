@@ -38,28 +38,34 @@ priv fn flush(mut r: Runner) -> bool {
 // The parent owns a fresh optimizer directory for each child, including
 // children that time out or die without running JavaScript exit handlers.
 priv fn new_cache(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
-    let root = std.path.parent(path) catch { _ => return .None }
+    let root = std.path.parent(path) catch { std.NotFound { .. } => return .None }
     let modules = std.path.join(root, "node_modules")
-    let nonce = std.sys.Random.bytes(16) catch { _ => return .None }
+    let nonce = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return .None }
     let leaf = ".live-vite-"
     std.enc.push_hex_in(mut leaf, nonce, 16, .Lower)
     let cache = std.path.join(modules, leaf)
-    std.sys.Fs.make_dir_all(modules) catch { _ => return .None }
-    std.sys.Fs.create_dir_mode(cache, 448) catch { _ => return .None }
+    std.sys.Fs.make_dir_all(modules) catch { std.sys.IoError { .. } => return .None }
+    std.sys.Fs.create_dir_mode(cache, 448) catch { std.sys.IoError { .. } => return .None }
     .Some(cache)
 }
 
-priv fn finish(move r: Runner) needs { std.sys.Process, std.sys.Fs } {
-    let Runner { child, cache, .. } = move r
-    child.abort()
-    std.sys.Fs.remove_tree(cache) ?? ()
+priv fn remove_cache(cache: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(cache) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Preview cache cleanup failed ($kind)"),
+    }
 }
 
-priv fn cleanup(move table: std.sync.Mutex<storage.Table<Runner>>) needs { std.sys.Process, std.sys.Fs } {
+priv fn finish(move r: Runner) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let Runner { child, cache, .. } = move r
+    child.abort()
+    remove_cache(cache)
+}
+
+priv fn cleanup(move table: std.sync.Mutex<storage.Table<Runner>>) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     storage.Table.drain(std.sync.Mutex.into_inner(move table)) { move r => finish(move r) }
 }
 
-pub layer Node(script: str, env: Vec<str>): preview.runner.PreviewHost needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+pub layer Node(script: str, env: Vec<str>): preview.runner.PreviewHost needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let children: std.sync.Mutex<storage.Table<Runner>> = std.sync.Mutex.new<storage.Table<Runner>>(storage.Table.new())
     defer cleanup(move children)
 
@@ -75,7 +81,7 @@ pub layer Node(script: str, env: Vec<str>): preview.runner.PreviewHost needs { s
         let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
         children.with { mut t =>
             let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => {
-                std.sys.Fs.remove_tree(cache) ?? ()
+                remove_cache(cache)
                 return false
             } }
             t.put(id, Runner { child: move child, cache: cache.clone() })
