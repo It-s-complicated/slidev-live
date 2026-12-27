@@ -29,7 +29,7 @@ test('only signed object requests, immutable snapshots and ETag compare-and-swap
     AWS_REGION: 'test', AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test' }
   const call = async (op, body = '', expected = null, key = 'presentations/demo/' +
     (op.endsWith('latest') ? 'latest' : 'gen/1-123')) => {
-    const child = spawn(process.execPath, ['scripts/s3-helper.mjs'], { env })
+    const child = spawn(process.execPath, ['s3-helper.mjs'], { env, cwd: import.meta.dirname })
     child.stdin.end(JSON.stringify({ op, body, expected, key }))
     return JSON.parse(await text(child.stdout))
   }

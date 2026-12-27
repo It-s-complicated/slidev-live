@@ -10,7 +10,19 @@ process.stdout.write = process.stderr.write.bind(process.stderr)
 const report = type => send(JSON.stringify({ type }) + '\n')
 const entry = resolve(process.argv[2]), root = dirname(entry), port = Number(process.argv[3])
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid port')
+const base = process.env.PREVIEW_BASE_PREFIX_PORT === '1' ? `/${port}/` : '/'
 const { allow, deny, isolation } = scope(root)
+// The source policy runs before Vite strips the base from incoming URLs.
+const basePolicy = {
+  name: 'live:prefixed-preview',
+  enforce: 'pre',
+  configureServer(vite) {
+    vite.middlewares.use((req, res, next) => {
+      if (req.url.startsWith(base + '__mcp')) return res.writeHead(403).end()
+      next()
+    })
+  },
+}
 let server, stopping = false, pending = Promise.resolve()
 
 function start() {
@@ -20,15 +32,16 @@ function start() {
     await server?.close()
     server = undefined
     const { createServer, resolveOptions } = await import(resolve(modules, '@slidev/cli/dist/index.mjs'))
-    const load = async () => ({ ...restrictPreview(await resolveOptions({ entry }, 'dev')), userWorkspaceRoot: root })
+    const load = async () => ({ ...restrictPreview(await resolveOptions({ entry, base }, 'dev')), userWorkspaceRoot: root })
     const source = await readFile(entry, 'utf8')
     const options = await load()
     server = await createServer(options, {
+      base,
       server: {
         host: '127.0.0.1', port, strictPort: true, cors: false,
         fs: { strict: true, allow: [...allow], deny },
       },
-      plugins: [readOnlySourcePreview(), isolation],
+      plugins: [readOnlySourcePreview(), base !== '/' && basePolicy, isolation],
     }, {
       async loadData() {
         const next = await load()

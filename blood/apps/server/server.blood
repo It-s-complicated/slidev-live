@@ -111,11 +111,13 @@ pub fn main() -> u8 {
             js: std.sys.Fs.read_text("pkg/web/editor.js") catch { std.sys.IoError { .. } | std.Malformed { .. } => return invalid() },
         }
         let child_env: Vec<str> = ["PATH=${env("PATH")}", "TMPDIR=${env("TMPDIR")}"]
+        let preview_env = child_env.clone()
+        if env("PREVIEW_BASE_PREFIX_PORT") == "1" { preview_env.push("PREVIEW_BASE_PREFIX_PORT=1") }
         let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return 1 }
         defer { signals.close() ?? () }
         let stop = std.sync.Channel.new<u8>(1)
         defer std.sync.Channel.release(move stop)
-        provide { storage.LocalStore.Sqlite(data), actor.Events.Hub(64), preview.Node(runner, child_env), publish.Node(builder, child_env, scratch_cfg, stop) } {
+        provide { storage.LocalStore.Sqlite(data), actor.Events.Hub(64), preview.Node(runner, preview_env), publish.Node(builder, child_env, scratch_cfg, stop) } {
             if remote {
                 provide { s3.Node(helper) } { run(cfg, signals, stop) }
             } else {

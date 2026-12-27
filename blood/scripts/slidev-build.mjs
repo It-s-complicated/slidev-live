@@ -1,4 +1,5 @@
 // One private directory per invocation. Blood owns its lifetime, including timeouts.
+import { existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises'
 import { resolve } from 'node:path'
@@ -17,7 +18,9 @@ const version = async pkg => JSON.parse(await readFile(resolve(modules, '@slidev
 if (!['default', 'seriph'].includes(pin.theme) || await version('cli') !== pin.slidev ||
     await version('theme-' + pin.theme) !== pin.theme_version) throw Error('Unpinned package')
 await prepare(root)
-for (const [file, digest] of [[resolve(repo, 'pnpm-lock.yaml'), pin.lock_sha256],
+// The runtime image carries the original lockfile beside this script.
+const lock = resolve(repo, 'pnpm-lock.yaml')
+for (const [file, digest] of [[existsSync(lock) ? lock : resolve(import.meta.dirname, 'pnpm-lock.yaml'), pin.lock_sha256],
   ['components/BarChart.vue', pin.bar_chart_sha256], ['components/LinkCard.vue', pin.link_card_sha256]]) {
   if (createHash('sha256').update(await readFile(file)).digest('hex') !== digest) throw Error('Build inputs changed')
 }
