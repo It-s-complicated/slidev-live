@@ -565,7 +565,7 @@ async function slowPreview() {
 async function publications() {
   const builder = tmp + '/builder.mjs'
   await writeFile(builder, `
-    if (process.argv[3].includes('-r2-g')) process.exit(1)
+    if (process.argv[3].startsWith('/v/show/') && process.argv[3].includes('-r2-g')) process.exit(1)
     await import(${JSON.stringify(resolve('scripts/slidev-build.mjs'))})
   `)
   await start({ data: 'publishing', builder })
@@ -590,6 +590,12 @@ async function publications() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
   try {
     const editor = await browser.newPage()
+    const backgrounds = []
+    const recordBackground = request => {
+      const url = new URL(request.url())
+      if (url.pathname.endsWith('/none') || url.hostname === 'source.unsplash.com') backgrounds.push(url.href)
+    }
+    editor.on('request', recordBackground)
     await editor.addInitScript(() => {
       Object.defineProperty(navigator, 'clipboard', { value: { writeText: value => { window.copied = value } } })
     })
@@ -598,8 +604,12 @@ async function publications() {
     await editor.locator('#publish:enabled').waitFor()
     const frame = editor.frameLocator('#stage iframe')
     await frame.getByText('New presentation', { exact: true }).first().waitFor()
-    const coverImage = layout => layout.evaluate(node => getComputedStyle(node).backgroundImage)
-    assert.equal(await coverImage(frame.locator('.slidev-layout.cover').first()), 'none')
+    const checkCover = async (target, selector = '.slidev-layout.cover') => {
+      const layout = target.locator(selector).first()
+      await layout.waitFor()
+      assert.equal(await layout.evaluate(node => getComputedStyle(node).backgroundImage), 'none')
+    }
+    await checkCover(frame)
     pid = await (await send(publish, 202)).json()
     assert.equal(pid.split('~')[0], 'pub-1-r1-g' + generation)
     assert.match(pid, /~\d+$/)
@@ -635,13 +645,13 @@ async function publications() {
     assert.match(await html.text(), /slidev:version/)
     const page = await browser.newPage()
     const assets = [], errors = []
+    page.on('request', recordBackground)
     page.on('response', r => { if (/\.(css|js)$/.test(r.url())) assets.push(r) })
     page.on('pageerror', e => errors.push(e.message))
     await page.goto(origin + viewer)
     await page.getByText('New presentation', { exact: true }).first().waitFor()
     assert.equal(page.url(), origin + pinned + '1')
-    assert.equal(await coverImage(page.locator('.slidev-layout.cover').first()), 'none')
-    assert(!await page.evaluate(() => performance.getEntriesByType('resource').some(r => new URL(r.name).pathname.endsWith('/none'))))
+    await checkCover(page)
     for (const type of ['.js', '.css']) assert(assets.some(r => r.url().endsWith(type)))
     for (const r of assets) {
       assert(r.url().startsWith(origin + pinned + 'assets/'), r.url())
@@ -685,6 +695,21 @@ async function publications() {
     assert.deepEqual(errors, [])
     console.log('PASS real static Slidev HTML, ' + assets.length + ' Chromium JS/CSS responses, failed rev 2 preserves ready rev 1')
     await stream.return()
+
+    // Seriph supplies an external image when the prop is omitted. Wait for
+    // its centered cover so the assertion can't race the old preview.
+    await editor.goto(origin + '/p/seriph')
+    await editor.locator('#publish:enabled').waitFor()
+    await editor.locator('#theme').selectOption('seriph')
+    await editor.getByText('Accepted rev 2', { exact: true }).waitFor()
+    await checkCover(frame, '.slidev-layout.cover.text-center')
+    await editor.locator('#publish').click()
+    await editor.getByText('Live · rev 2', { exact: true }).waitFor({ timeout: 60000 })
+    await page.goto(origin + '/v/seriph/1')
+    await checkCover(page, '.slidev-layout.cover.text-center')
+    assert.deepEqual(backgrounds, [])
+    assert.deepEqual(errors, [])
+    console.log('PASS Default and Seriph covers load no background image in previews or published viewers')
   } finally { await browser.close() }
   await stop('SIGTERM')
   await start({ data: 'viewer', runner: 'off', proxy: true })
