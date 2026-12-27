@@ -157,10 +157,27 @@ async function namedEditors(browser) {
   await a.locator('#entry pre').filter({ hasText: 'Interrupted draft' }).waitFor()
   assert.equal(await a.locator('#entry textarea').inputValue(), '# Shared revision')
   await a.getByText('Use accepted content').click()
+  await b.locator('#entry .tag').getByText('Alex').waitFor()
+  let renewalStatus
+  const dropRenewal = async route => {
+    if (!route.request().postDataJSON()?.renew) return route.continue()
+    // The server extended the lease but the client never received the response.
+    const response = await route.fetch()
+    renewalStatus = response.status()
+    await route.abort()
+  }
+  await a.route('**/commands', dropRenewal)
+  await b.locator('#entry').getByText('Available').waitFor({ timeout: 8000 })
+  await a.unroute('**/commands', dropRenewal)
+  assert.equal(renewalStatus, 200)
+  await a.locator('#entry').getByText('Acquire lease').click()
+  await a.locator('#entry textarea:not([readonly])').waitFor()
   await a.reload({ waitUntil: 'domcontentloaded' })
   await a.locator('#user:enabled').waitFor()
   await b.locator('#entry').getByText('Available').waitFor({ timeout: 3000 })
   await a.locator('#people').getByText('Alex').waitFor()
+  await b.locator('#people').getByText('Alex').waitFor()
+  for (const page of [a, b]) assert.equal(await page.locator('#people .tag').count(), 2)
   await a.close()
   await b.locator('#people').getByText('Alex').waitFor({ state: 'hidden', timeout: 3000 })
   assert(await b.locator('#notes textarea').isEditable())

@@ -626,7 +626,12 @@ setInterval(() => {
   if (switching) return
   for (const form of edits.values()) {
     command({ renew: { target: form.target, token: form.token } }).catch(error => {
-      if (edits.get(form.key) === form) { lose(form); message(error.message); render() }
+      if (edits.get(form.key) !== form) return
+      // Renewal may have succeeded even if its response was lost. Release
+      // only this grant, leaving our other forms and collaborators untouched.
+      release(form).catch(() => {})
+      message(error.message)
+      render()
     })
   }
 }, 5000)
