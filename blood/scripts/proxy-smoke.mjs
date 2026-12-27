@@ -228,16 +228,24 @@ async function namedEditors(browser) {
   await first.frame.getByText(/An error occurred on this slide/).waitFor()
   await first.frame.locator('[data-slidev-no="1"] .slidev-layout').waitFor({ state: 'attached' })
   assert.match(await a.locator('#status').innerText(), /Preview · Loading slide/)
+  const reloadAtFirst = async () => {
+    await first.frame.locator('body').evaluate(() => {
+      history.replaceState(history.state, '', '1')
+      location.reload()
+    })
+    await first.frame.getByText('Shared revision', { exact: true }).first().waitFor()
+    await first.frame.locator('[data-slidev-no="2"] .slidev-layout').waitFor({ state: 'attached' })
+  }
+  // Slidev can rewrite a missing slide's URL to a fallback before Vite
+  // reloads. That fallback must not confirm a slide that never rendered.
+  await reloadAtFirst()
+  assert.match(await a.locator('#status').innerText(), /Preview · Loading slide/)
   const reload = () => a.locator('#stage iframe').evaluate(frame => { frame.src = frame.src })
   await reload()
   await first.frame.getByText('New heading', { exact: true }).first().waitFor()
   await a.locator('#status').getByText('Preview · Ready').waitFor()
-  // Navigating inside the frame leaves its src attribute pointing at slide 2.
-  await first.frame.locator('body').evaluate(() => {
-    history.replaceState(history.state, '', '1')
-    location.reload()
-  })
-  await first.frame.getByText('Shared revision', { exact: true }).first().waitFor()
+  // After slide 2 rendered, a viewer can navigate inside the frame and reload.
+  await reloadAtFirst()
   await a.locator('#status').getByText('Preview · Ready').waitFor({ timeout: 5000 })
   await a.route('http://' + listen + '/39732/shared/2', route =>
     route.fulfill({ contentType: 'text/html', body: '<p>Reload failed</p>' }), { times: 1 })

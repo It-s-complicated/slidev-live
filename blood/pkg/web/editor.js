@@ -743,6 +743,7 @@ function mountPreview(href, slide) {
   // accept a rendering acknowledgement from the current preview document.
   frame.onload = () => {
     if (item !== mounted) return
+    const confirmed = item.state === 'Ready'
     if (item.port) {
       // Vite can reload the same iframe without a new preview version.
       item.port.close()
@@ -760,7 +761,7 @@ function mountPreview(href, slide) {
       $('placeholder').hidden = true
       renderHeader()
     }
-    frame.contentWindow.postMessage({ type: 'slidev-live:check', slide }, new URL(frame.src).origin, [port2])
+    frame.contentWindow.postMessage({ type: 'slidev-live:check', slide, confirmed }, new URL(frame.src).origin, [port2])
   }
   $('stage').append(frame)
 }

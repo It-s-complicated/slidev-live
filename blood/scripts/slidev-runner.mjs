@@ -17,10 +17,11 @@ const { allow, deny, isolation } = scope(root)
 // The parent supplies a one-use reply port. Send no slide data or credentials.
 function reportSlide(event) {
   if (parent === window || event.source !== parent || event.data?.type !== 'slidev-live:check' || !event.ports[0]) return
-  // In-frame navigation can change the URL without updating iframe.src.
-  // On reload use the actual document request, before any Slidev redirect.
+  // Only follow in-frame navigation after a successful render. Otherwise
+  // the reload URL may be Slidev's fallback for a missing slide.
   const [navigation] = performance.getEntriesByType('navigation')
-  const route = navigation?.type === 'reload' && new URL(navigation.name).pathname.match(/\/(\d+)\/?$/)
+  const route = event.data.confirmed && navigation?.type === 'reload'
+    && new URL(navigation.name).pathname.match(/\/(\d+)\/?$/)
   const slide = route ? Number(route[1]) : event.data.slide
   if (!Number.isSafeInteger(slide) || slide < 1) return
   window.removeEventListener('message', reportSlide)
