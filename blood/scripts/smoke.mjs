@@ -585,6 +585,8 @@ async function publications() {
     await editor.locator('#publish:enabled').waitFor()
     const frame = editor.frameLocator('#stage iframe')
     await frame.getByText('New presentation', { exact: true }).first().waitFor()
+    const coverImage = layout => layout.evaluate(node => getComputedStyle(node).backgroundImage)
+    assert.equal(await coverImage(frame.locator('.slidev-layout.cover').first()), 'none')
     pid = await (await send(publish, 202)).json()
     assert.equal(pid.split('~')[0], 'pub-1-r1-g' + generation)
     assert.match(pid, /~\d+$/)
@@ -625,6 +627,8 @@ async function publications() {
     await page.goto(origin + viewer)
     await page.getByText('New presentation', { exact: true }).first().waitFor()
     assert.equal(page.url(), origin + pinned + '1')
+    assert.equal(await coverImage(page.locator('.slidev-layout.cover').first()), 'none')
+    assert(!await page.evaluate(() => performance.getEntriesByType('resource').some(r => new URL(r.name).pathname.endsWith('/none'))))
     for (const type of ['.js', '.css']) assert(assets.some(r => r.url().endsWith(type)))
     for (const r of assets) {
       assert(r.url().startsWith(origin + pinned + 'assets/'), r.url())
