@@ -11,7 +11,7 @@ const validTag = tag => /^"[^"\s]+"$/.test(tag)
 const context = { op: 'unknown', stage: 'config' }
 const diagnostic = fields => console.error('s3-helper ' + JSON.stringify({ op: context.op, ...fields }))
 
-async function s3Code(res) {
+async function s3Error(res) {
   const prefix = Buffer.alloc(4096)
   let size = 0
   try {
@@ -21,8 +21,9 @@ async function s3Code(res) {
       size += part.length
       if (size === prefix.length) break
     }
-  } catch { /* Keep the HTTP status even if reading the body fails. */ }
-  return prefix.toString('utf8', 0, size).match(/<Code>([A-Za-z0-9._-]{1,64})<\/Code>/)?.[1]
+  } catch { return {} } // A failed read is not an empty 404.
+  const code = prefix.toString('utf8', 0, size).match(/<Code>\s*([A-Za-z0-9._-]{1,64})\s*<\/Code>/)?.[1]
+  return { code, empty: size === 0 }
 }
 
 async function request({ op, key, body, expected }) {
@@ -71,13 +72,16 @@ async function request({ op, key, body, expected }) {
   const res = await fetch(url, { method, headers, body: method === 'PUT' ? Buffer.from(body) : undefined,
     redirect: 'manual', signal: AbortSignal.timeout(10000) })
   if (res.status === 412) return { status: 'PreconditionFailed' }
-  if (res.status === 404 && method === 'GET') return { status: 'NotFound' }
   if (![200, 201, 204].includes(res.status)) {
-    const code = await s3Code(res)
+    const { code, empty } = await s3Error(res)
+    // NotFound lets the editor create a new deck. A missing bucket or an
+    // unexpected gateway error gives no information about the object itself.
+    if (res.status === 404 && method === 'GET' && (empty || code === 'NoSuchKey' || code === 'NotFound'))
+      return { status: 'NotFound' }
     // Even a syntactically valid code could echo a credential or host name.
     const reflected = [access, secret, token, url.hostname, bucket.hostname].some(value => value && code?.includes(value))
     diagnostic({ status: res.status, code: reflected ? undefined : code })
-    return { status: 'Unavailable' }
+    return { status: res.status === 404 && code === 'NoSuchBucket' ? 'MissingBucket' : 'Unavailable' }
   }
   const etag = res.headers.get('etag') ?? ''
   if ((latest || ready) && !validTag(etag)) {
