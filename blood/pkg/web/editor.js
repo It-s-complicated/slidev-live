@@ -321,12 +321,13 @@ function renderHeader() {
   const s = view.status, diverged = s.diverged
   const sync = !remote ? 'Local only' : diverged ? 'Diverged' : s.remote_error ? 'Offline' : s.remote_synced_rev < s.accepted_rev ? 'Pending' : 'Synced'
   const warning = online ? presenceError : reconnectLabel
+  const stage = mounted?.state ?? preview.preview_state
   $('status').replaceChildren(...(warning ? [tag(warning, 'warn')] : []),
     tag('Accepted rev ' + s.accepted_rev, 'good'),
     tag('Materialized rev ' + s.materialized_rev + (s.materialization_error ? ' · ' + s.materialization_error : s.ready ? '' : ' · Writing'), s.ready ? 'good' : 'warn'),
     tag('Remote · ' + sync + ' · rev ' + s.remote_synced_rev +
       (s.remote_error === 'S3 bucket is missing' ? ' · ' + s.remote_error : ''), remote && sync !== 'Synced' ? 'warn' : ''),
-    tag('Preview · ' + preview.preview_state, preview.preview_state === 'Ready' ? 'good' : ['Waiting', 'Error'].includes(preview.preview_state) ? 'warn' : ''))
+    tag('Preview · ' + stage, stage === 'Ready' ? 'good' : ['Waiting', 'Error', 'Still loading'].includes(stage) ? 'warn' : ''))
   renderDivergence(diverged)
 }
 
@@ -706,6 +707,64 @@ for (const node of document.querySelectorAll('[data-tab]')) node.onclick = () =>
   render()
   if (tab === 'source') attempt(refresh)()
 }
+const retryPreview = button('Retry preview', () => { unmountPreview(); render() })
+retryPreview.hidden = true
+$('open').before(retryPreview)
+function unmountPreview() {
+  if (!mounted) return
+  clearTimeout(mounted.timer)
+  mounted.port?.close()
+  mounted.frame.remove()
+  mounted = null
+  retryPreview.hidden = true
+}
+function mountPreview(href, slide) {
+  const frame = el('iframe')
+  const item = { frame, href, version: preview.preview_version, epoch: view.epoch }
+  mounted = item
+  function loading() {
+    item.state = 'Loading slide…'
+    retryPreview.hidden = true
+    $('placeholder').textContent = item.state
+    $('placeholder').hidden = false
+    clearTimeout(item.timer)
+    item.timer = setTimeout(() => {
+      if (item !== mounted || item.state === 'Ready') return
+      item.state = 'Still loading'
+      retryPreview.hidden = false
+      $('placeholder').hidden = true
+      renderHeader()
+    }, 20000)
+  }
+  loading()
+  frame.title = 'Slidev preview'
+  frame.src = href
+  // The runner is listening, but even an error document fires load. Only
+  // accept a rendering acknowledgement from the current preview document.
+  frame.onload = () => {
+    if (item !== mounted) return
+    const confirmed = item.state === 'Ready'
+    if (item.port) {
+      // Vite can reload the same iframe without a new preview version.
+      item.port.close()
+      loading()
+      renderHeader()
+    }
+    const { port1, port2 } = new MessageChannel()
+    item.port = port1
+    port1.onmessage = event => {
+      if (item !== mounted || item.port !== port1 || event.data !== 'rendered') return
+      port1.close()
+      clearTimeout(item.timer)
+      item.state = 'Ready'
+      retryPreview.hidden = true
+      $('placeholder').hidden = true
+      renderHeader()
+    }
+    frame.contentWindow.postMessage({ type: 'slidev-live:check', slide, confirmed }, new URL(frame.src).origin, [port2])
+  }
+  $('stage').append(frame)
+}
 function renderPreview() {
   const n = index + 1
   $('index').textContent = n + ' / ' + doc.slides.length
@@ -719,24 +778,15 @@ function renderPreview() {
     $('placeholder').textContent = preview.preview_state === 'Waiting'
       ? 'Waiting for a preview slot. You can keep editing.'
       : 'Preview · ' + preview.preview_state
-    $('stage').querySelector('iframe')?.remove()
+    unmountPreview()
     $('placeholder').hidden = false
-    mounted = null
     return
   }
   const href = preview.url.replaceAll('{slide}', n)
   $('open').href = href
-  if (mounted !== preview.preview_version) {
-    $('stage').querySelector('iframe')?.remove()
-    const frame = el('iframe')
-    frame.title = 'Slidev preview'
-    frame.src = href
-    $('placeholder').hidden = true
-    $('stage').append(frame)
-    mounted = preview.preview_version
-  } else {
-    const frame = $('stage').querySelector('iframe')
-    if (frame.src !== href) frame.src = href
+  if (!mounted || mounted.version !== preview.preview_version || mounted.epoch !== view.epoch || mounted.href !== href) {
+    unmountPreview()
+    mountPreview(href, n)
   }
 }
 function render() {
@@ -750,12 +800,12 @@ function render() {
     if (form.key === 'entry:' + entryId || form.key === 'notes:' + slideId) continue
     if (!form.dirty && !form.saving) release(form).catch(error => message(error.message))
   }
+  renderPreview()
   renderHeader()
   renderSlides()
   renderLibrary()
   renderForms()
   renderProposals()
-  renderPreview()
 }
 
 function accept(frame) {
