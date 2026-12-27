@@ -18,8 +18,11 @@ const delayed = Promise.withResolvers()
 const slowViewers = Promise.withResolvers()
 let activeViewers = 0, stallReady, deliverReady, manifestFailure, frozenLatest
 const latest = '/mock/presentations/demo/latest'
+let missingPrefix = '/mock/presentations/missing-bucket/'
 const store = createServer(async (req, res) => {
   calls.push(req.method + ' ' + req.url)
+  if (missingPrefix && req.url.startsWith(missingPrefix))
+    return res.writeHead(404).end('<Error><Code>NoSuchBucket</Code><Message>private detail</Message></Error>')
   const old = objects.get(req.url)
   if (req.method === 'GET') {
     if (req.url === manifestFailure) {
@@ -277,6 +280,12 @@ try {
   objects.set('/mock/presentations/broken/latest', { etag: '"bad"', body: '{}' })
   const broken = await api('p/broken/snapshot', user, null, 503, headers)
   assert.match((await broken.json()).message, /Damaged/)
+  const unavailable = await api('p/missing-bucket/snapshot', user, null, 503, headers)
+  const message = (await unavailable.json()).message
+  assert.match(message, /S3 bucket is missing/)
+  assert.doesNotMatch(message, /private detail/)
+  assert.equal((await fetch(origin + '/v/missing-bucket', { headers })).status, 503)
+  console.log('PASS missing storage bucket returns 503 for cold editor and viewer without leaking the response')
   await stop('SIGINT')
   console.log('PASS proxy identity, cold restore, no bucket listings, preview disabled and SIGINT')
   await start({ data: 'compare', runner: 'off' })
@@ -560,6 +569,20 @@ async function browserChecks(moved) {
     roster.resolve()
     assert.deepEqual(errors, [])
     console.log('PASS Chromium opens slide 2 without waiting for roster or user selection')
+
+    await page.goto(origin + '/p/bucket-repair')
+    await page.locator('#status').getByText('Remote · Synced · rev 1').waitFor()
+    missingPrefix = '/mock/presentations/bucket-repair/'
+    await page.locator('#title').fill('Edited during outage')
+    await page.locator('#saveTitle').click()
+    await page.locator('#status').getByText('Accepted rev 2').waitFor()
+    await page.locator('#status').getByText(/S3 bucket is missing/).waitFor()
+    missingPrefix = null
+    await page.locator('#status').getByText('Remote · Synced · rev 2').waitFor()
+    assert.doesNotMatch(await page.locator('#status').innerText(), /bucket is missing|private detail/)
+    assert.equal(await page.locator('#title').inputValue(), 'Edited during outage')
+    assert.deepEqual(errors, [])
+    console.log('PASS local save with a missing bucket, visible outage and automatic replication after repair')
   } finally { await browser.close() }
 }
 

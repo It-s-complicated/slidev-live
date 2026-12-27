@@ -24,6 +24,7 @@ priv fn invoke(helper: str, call: Call) -> Reply needs { std.sys.Process } fails
     let reply = std.json.decode<Reply>(output.stdout) catch { _ => fail unavailable() }
     match reply.status {
         "Ok" | "NotFound" => reply,
+        "MissingBucket" => fail storage.RemoteError.Unavailable("S3 bucket is missing"),
         "PreconditionFailed" => fail storage.RemoteError.PreconditionFailed,
         "Corrupt" => fail corrupt(),
         _ => fail unavailable(),

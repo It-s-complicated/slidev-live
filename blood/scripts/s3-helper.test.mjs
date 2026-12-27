@@ -88,6 +88,30 @@ const config = { CELLD_BUCKET: 's3://private-bucket/blood-live/', AWS_REGION: 'u
   AWS_ACCESS_KEY_ID: 'private-access', AWS_SECRET_ACCESS_KEY: 'private-secret', AWS_SESSION_TOKEN: 'private-token' }
 const latest = { op: 'get_latest', key: 'presentations/private-deck/latest', body: '' }
 
+test('only an absent object looks like a missing deck or publication', async t => {
+  let code = 'NoSuchBucket'
+  const server = createServer((req, res) => {
+    req.resume()
+    res.writeHead(404, { 'Content-Type': 'application/xml' })
+    res.write('<?xml version="1.0"?><Error><Co')
+    res.end('de>' + code + '</Code><Message>private storage details</Message></Error>')
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const env = { ...config, S3_ENDPOINT: 'http://127.0.0.1:' + server.address().port }
+  for (const op of ['get_latest', 'get_artifact', 'put_snapshot']) {
+    const suffix = { get_latest: 'latest', get_artifact: 'ready.json', put_snapshot: 'gen/1-123' }[op]
+    const { reply, stderr } = await runHelper(env, { op, body: '', key: 'presentations/demo/' + suffix })
+    assert.deepEqual(reply, { status: 'MissingBucket' })
+    assert.equal(stderr, 's3-helper ' + JSON.stringify({ op, status: 404, code }) + '\n')
+  }
+  code = 'NoSuchKey'
+  assert.deepEqual(await runHelper(env, latest), { reply: { status: 'NotFound' }, stderr: '' })
+  code = 'Unexpected'
+  assert.deepEqual((await runHelper(env, latest)).reply, { status: 'Unavailable' })
+})
+
 test('HTTP diagnostics expose only status and a safe S3 code from the first 4 KiB', async t => {
   let status, body
   const server = createServer((req, res) => {
@@ -115,7 +139,7 @@ test('HTTP diagnostics expose only status and a safe S3 code from the first 4 Ki
     status = http
     body = '<Error>' + xml + message + '</Error>'
     const { reply, stderr } = await runHelper(env, { ...latest, op })
-    assert.deepEqual(reply, { status: http === 200 ? 'Corrupt' : 'Unavailable' })
+    assert.deepEqual(reply, { status: http === 200 ? 'Corrupt' : code === 'NoSuchBucket' ? 'MissingBucket' : 'Unavailable' })
     assert.equal(stderr, 's3-helper ' + JSON.stringify({ op, status: http, code }) + '\n')
   }
 })

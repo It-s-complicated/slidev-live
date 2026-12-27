@@ -323,7 +323,8 @@ function renderHeader() {
   $('status').replaceChildren(...(warning ? [tag(warning, 'warn')] : []),
     tag('Accepted rev ' + s.accepted_rev, 'good'),
     tag('Materialized rev ' + s.materialized_rev + (s.materialization_error ? ' · ' + s.materialization_error : s.ready ? '' : ' · Writing'), s.ready ? 'good' : 'warn'),
-    tag('Remote · ' + sync + ' · rev ' + s.remote_synced_rev, remote && sync !== 'Synced' ? 'warn' : ''),
+    tag('Remote · ' + sync + ' · rev ' + s.remote_synced_rev +
+      (s.remote_error === 'S3 bucket is missing' ? ' · ' + s.remote_error : ''), remote && sync !== 'Synced' ? 'warn' : ''),
     tag('Preview · ' + preview.preview_state, preview.preview_state === 'Ready' ? 'good' : ['Waiting', 'Error'].includes(preview.preview_state) ? 'warn' : ''))
   renderDivergence(diverged)
 }
