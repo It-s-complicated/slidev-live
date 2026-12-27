@@ -12,6 +12,31 @@ const entry = resolve(process.argv[2]), root = dirname(entry), port = Number(pro
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid port')
 const base = process.env.PREVIEW_BASE_PREFIX_PORT === '1' ? `/${port}/${basename(root)}/` : '/'
 const { allow, deny, isolation } = scope(root)
+
+// Only the embedded dev preview needs to report its first rendered layout.
+// The parent supplies a one-use reply port. Send no slide data or credentials.
+function reportSlide(event) {
+  if (parent === window || event.source !== parent || event.data?.type !== 'slidev-live:check' || !event.ports[0]) return
+  // Only follow in-frame navigation after a successful render. Otherwise
+  // the reload URL may be Slidev's fallback for a missing slide.
+  const [navigation] = performance.getEntriesByType('navigation')
+  const route = event.data.confirmed && navigation?.type === 'reload'
+    && new URL(navigation.name).pathname.match(/\/(\d+)\/?$/)
+  const slide = route ? Number(route[1]) : event.data.slide
+  if (!Number.isSafeInteger(slide) || slide < 1) return
+  window.removeEventListener('message', reportSlide)
+  const observer = new MutationObserver(check)
+  function check() {
+    // Slidev also mounts hidden neighbours and redirects missing slides.
+    const page = document.querySelector(`#slide-container [data-slidev-no="${slide}"]`)
+    if (!page?.querySelector('.slidev-layout') || page.style.display === 'none') return
+    observer.disconnect()
+    event.ports[0].postMessage('rendered')
+    event.ports[0].close()
+  }
+  observer.observe(document.body, { childList: true, subtree: true, attributeFilter: ['style', 'data-slidev-no'] })
+  check()
+}
 // Each editor selects its own slide. Keep Slidev's reactive state and Vite
 // HMR, but never send navigation writes through the read-only preview proxy.
 const localNavigation = {
@@ -51,6 +76,9 @@ function start() {
     const load = async () => ({ ...restrictPreview(await resolveOptions({ entry, base }, 'dev')), userWorkspaceRoot: root })
     const source = await readFile(entry, 'utf8')
     const options = await load()
+    // Slidev serves its own precomputed dev HTML without transformIndexHtml.
+    options.utils.indexHtml = options.utils.indexHtml.replace('</body>',
+      () => `<script>window.addEventListener('message', ${reportSlide})</script></body>`)
     server = await createServer(options, {
       base, cacheDir: process.env.SLIDEV_PREVIEW_CACHE,
       resolve: { alias: slidevAliases },

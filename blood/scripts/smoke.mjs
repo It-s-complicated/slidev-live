@@ -717,6 +717,7 @@ async function publications() {
       assert.equal(await layout.evaluate(node => getComputedStyle(node).backgroundImage), 'none')
     }
     await checkCover(frame)
+    await editor.locator('#status').getByText('Preview · Ready').waitFor()
     pid = await (await send(publish, 202)).json()
     assert.equal(pid.split('~')[0], 'pub-1-r1-g' + generation)
     assert.match(pid, /~\d+$/)
@@ -810,6 +811,7 @@ async function publications() {
     await editor.locator('#theme').selectOption('seriph')
     await editor.getByText('Accepted rev 2', { exact: true }).waitFor()
     await checkCover(frame, '.slidev-layout.cover.text-center')
+    await editor.locator('#status').getByText('Preview · Ready').waitFor()
     await editor.locator('#publish').click()
     await editor.getByText('Live · rev 2', { exact: true }).waitFor({ timeout: 60000 })
     await page.goto(origin + '/v/seriph/1')
