@@ -632,11 +632,13 @@ setInterval(() => {
 }, 5000)
 setInterval(presence, 12000)
 window.addEventListener('pagehide', () => {
-  for (const { target, token } of edits.values())
-    fetch(base + '/commands', { method: 'POST', keepalive: true, headers: {
-      Authorization: 'Bearer ' + session.token, 'Content-Type': 'application/json',
-    }, body: JSON.stringify({ release: { target, token } }) }).catch(() => {})
+  if (!session || !view) return
+  // One best-effort departure covers presence and every lease in this tab.
+  fetch(base + '/commands', { method: 'POST', keepalive: true, headers: {
+    Authorization: 'Bearer ' + session.token, 'Content-Type': 'application/json',
+  }, body: JSON.stringify('leave') }).catch(() => {})
 })
+window.addEventListener('pageshow', event => { if (event.persisted) presence() })
 
 $('prepare').onclick = () => {
   pinned = { generation: view.generation, rev: view.state.rev, next_proposal: view.state.next_proposal,
@@ -774,9 +776,17 @@ async function stream(signal) {
   }
 }
 async function start() {
+  let interrupted
   while (true) {
     connection = new AbortController()
     try {
+      // We discarded the grants on disconnect. Settle earlier acquisitions
+      // before releasing them, and never leave under a replacement bearer.
+      if (session && interrupted === session) {
+        await Promise.allSettled(commands)
+        await api(base + '/commands', 'leave')
+      }
+      interrupted = null
       session ??= await newSession()
       await stream(connection.signal)
       if (connection.signal.aborted) continue
@@ -790,6 +800,7 @@ async function start() {
         } catch (createError) { if (createError.status !== 409) message(createError.message) }
       } else message(error.message)
     }
+    if (online) interrupted = session
     online = false
     for (const form of edits.values()) lose(form)
     if (view) render()
