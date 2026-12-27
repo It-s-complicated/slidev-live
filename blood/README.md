@@ -18,6 +18,8 @@ npm install --prefix "$PWD" --no-save --no-package-lock playwright-core@1.66.1
 node_modules/.bin/playwright-core install chromium --only-shell
 node scripts/smoke.mjs
 (cd .. && node blood/scripts/proxy-smoke.mjs)
+# Include a real two-minute wait for an idle preview slot to change decks.
+(cd .. && node blood/scripts/proxy-smoke.mjs --idle)
 target/live --listen 127.0.0.1:3040 --default-deck welcome
 ```
 
@@ -63,7 +65,9 @@ A 202 response contains the publication ID as a JSON string. Retry an uncertain 
 
 Follow the [deployment guide](../docs/deployment/railpack-coolify.md) for private volumes, RustFS, Traefik authentication and TLS. From the repository root, `sh blood/scripts/start.sh` reads the Coolify environment. With `PREVIEW_PROXY_PORT=3041`, set `PREVIEW_URL_TEMPLATE` to a canonical HTTP or HTTPS origin distinct from the editor, followed by exactly `/{port}/{slide}`. Node supervises the native server and a single HTTP and WebSocket preview proxy using the selected access mode. Slidev stays on loopback ports 3100–3119. Set `NO_PREVIEW=1` to run only the editor and publisher.
 
-The Linux proxy smoke test uses ports 39730–39733. It checks ad-hoc user switching, lease and proposal attribution, WebSocket origins, two isolated authenticated previews, Chromium HMR, publishing, graceful shutdown and forced cleanup of a stopped server and preview after proxy failure.
+Proxied previews use a port and a deck ID, for example `/3100/welcome/1`. Reopen a preview from its editor if its link expires. Use Ready links to share presentations. With every preview slot occupied, another editor can still save changes and will retry automatically. On normal shutdown a runner removes its private Vite optimizer cache. A forced kill can leave temporary files in the disposable workspace.
+
+The Linux proxy smoke test uses ports 39730–39733. It checks ad-hoc user switching, interrupted edits, lease and proposal attribution, WebSocket origins, isolated previews, HMR, publishing, preview capacity, graceful shutdown and forced cleanup after proxy failure. Pass `--idle` to verify port reuse, stale links, cache cleanup and a published viewer after idle teardown.
 
 ## Reverse proxy
 

@@ -100,8 +100,15 @@ pub fn main() -> u8 {
         let first = std.num.parse_u64(opts.get_cloned("preview-port-start") ?? "3041") ?? 0
         let last = std.num.parse_u64(opts.get_cloned("preview-port-end") ?? "3050") ?? 0
         if port < 1 || port > 65535 || first < 1 || first > last || last > 65535 || (first <= port && port <= last) { return invalid() }
-        let template = opts.get_cloned("preview-url-template") ?? std.sys.Env.var("PREVIEW_URL_TEMPLATE") ?? "http://127.0.0.1:{port}/{slide}"
+        let prefixed = env("PREVIEW_BASE_PREFIX_PORT") == "1"
+        let local = if prefixed { "http://127.0.0.1:{port}/{port}/{slide}" } else { "http://127.0.0.1:{port}/{slide}" }
+        let template = opts.get_cloned("preview-url-template") ?? std.sys.Env.var("PREVIEW_URL_TEMPLATE") ?? local
         if !(template.starts_with("http://") || template.starts_with("https://")) || !template.contains("{slide}") { return invalid() }
+        // A port can outlive a deck assignment. Keep the configured template
+        // compatible while including the deck in every proxied Slidev base.
+        if prefixed && template.ends_with("/{port}/{slide}") {
+            template = template.replace("/{port}/{slide}", "/{port}/{id}/{slide}")
+        }
         let remote = env("S3_ENDPOINT") != ""
         if remote {
             for name in ["CELLD_BUCKET", "AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"] {
@@ -118,7 +125,7 @@ pub fn main() -> u8 {
         }
         let child_env: Vec<str> = ["PATH=${env("PATH")}", "TMPDIR=${env("TMPDIR")}"]
         let preview_env = child_env.clone()
-        if env("PREVIEW_BASE_PREFIX_PORT") == "1" { preview_env.push("PREVIEW_BASE_PREFIX_PORT=1") }
+        if prefixed { preview_env.push("PREVIEW_BASE_PREFIX_PORT=1") }
         let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return 1 }
         defer { signals.close() ?? () }
         let stop = std.sync.Channel.new<u8>(1)
