@@ -65,7 +65,7 @@ S3_ENDPOINT=<existing HTTPS RustFS endpoint>
 AWS_REGION=<existing region>
 AWS_ACCESS_KEY_ID=<existing access key ID>
 AWS_SECRET_ACCESS_KEY=<existing secret access key>
-CELLD_BUCKET=s3://slidev-live-celld/blood-live
+CELLD_BUCKET=s3://slidev-live/blood-live
 ```
 
 Add `AWS_SESSION_TOKEN` only for temporary credentials. For local storage alone omit the five storage variables. The 64 most recently chosen names live in `/data/authority/users.json` on the volume and are never replicated to RustFS.
@@ -99,9 +99,9 @@ For editor and publishing only, set `NO_PREVIEW=1`, expose just `3040` and omit 
 
 ## RustFS replication
 
-Without `S3_ENDPOINT` the server uses local storage. For replication, create the private bucket `slidev-live-celld` if needed. In Coolify, reuse the stopped `celld` service's RustFS settings via runtime secrets. Supply `S3_ENDPOINT` (HTTPS), `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`. Never paste credentials into source, command arguments or logs.
+Without `S3_ENDPOINT` the server uses local storage. For replication, create the private bucket `slidev-live` if needed. In Coolify, reuse the stopped `celld` service's RustFS settings via runtime secrets. Supply `S3_ENDPOINT` (HTTPS), `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`. Never paste credentials into source, command arguments or logs.
 
-Set **`CELLD_BUCKET=s3://slidev-live-celld/blood-live`** separately. Reserve that prefix for this application and keep it stable across redeployments. The Node helper uses path-style GET and conditional PUT under `blood-live/presentations/`. Verify those permissions and keep the original celld namespace separate.
+Set **`CELLD_BUCKET=s3://slidev-live/blood-live`** separately. Reserve that prefix for this application and keep it stable across redeployments. The Node helper uses path-style GET and conditional PUT under `blood-live/presentations/`. Verify those permissions and keep the original celld namespace separate.
 
 ## Verify
 
