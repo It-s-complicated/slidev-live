@@ -56,12 +56,24 @@ async function checkOrigin() {
   }
 }
 
+function checkClient(page, errors) {
+  page.on('request', request => {
+    const url = new URL(request.url())
+    if (url.host === listen && !['GET', 'HEAD'].includes(request.method()))
+      errors.push(request.method() + ' ' + url.pathname)
+  })
+  page.on('console', message => {
+    if (message.type() === 'error' && message.text().includes('FloatingVue')) errors.push(message.text())
+  })
+  page.on('pageerror', error => errors.push(error.message))
+}
+
 async function namedEditors(browser) {
   const context = await browser.newContext()
   const errors = []
   const open = async () => {
     const page = await context.newPage()
-    page.on('pageerror', e => errors.push(e))
+    checkClient(page, errors)
     // Drop only the editor stream. The bearer, server and second editor stay live.
     await page.addInitScript(() => {
       if (window !== top) return
@@ -188,6 +200,7 @@ async function namedEditors(browser) {
   await first.frame.getByText('New heading', { exact: true }).first().waitFor()
   await second.frame.getByText('Shared revision', { exact: true }).first().waitFor()
   assert(await b.locator('#notes textarea').isEditable())
+  assert.deepEqual(errors, [])
   console.log('PASS two collaborators follow different slides while editing the same deck')
   await a.close()
   await b.locator('#people').getByText('Alex').waitFor({ state: 'hidden', timeout: 3000 })
@@ -277,21 +290,10 @@ async function exercise(stall, adhoc = false) {
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
     const pages = []
     const clientErrors = []
-    function checkClient(page) {
-      page.on('request', request => {
-        const url = new URL(request.url())
-        if (url.host === listen && !['GET', 'HEAD'].includes(request.method()))
-          clientErrors.push(request.method() + ' ' + url.pathname)
-      })
-      page.on('console', message => {
-        if (message.type() === 'error' && message.text().includes('FloatingVue')) clientErrors.push(message.text())
-      })
-      page.on('pageerror', error => clientErrors.push(error.message))
-    }
     const decks = stall ? [['stall', 39732]] : [['one', 39732], ['two', 39733]]
     for (const [id, port] of decks) {
       const page = await browser.newPage({ extraHTTPHeaders: headers })
-      checkClient(page)
+      checkClient(page, clientErrors)
       const messages = []
       page.on('websocket', ws => {
         const url = new URL(ws.url())
@@ -340,7 +342,7 @@ async function exercise(stall, adhoc = false) {
     await page.locator('#publish:enabled').click()
     await page.getByText('Open Ready ↗').waitFor({ timeout: 125000 })
     const viewer = await browser.newPage({ extraHTTPHeaders: headers })
-    checkClient(viewer)
+    checkClient(viewer, clientErrors)
     await viewer.goto(new URL(await page.getByText('Open Ready ↗').getAttribute('href'), origin).href)
     await viewer.getByText('Proxied revision', { exact: true }).first().waitFor()
     await viewer.close()
