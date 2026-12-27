@@ -79,7 +79,7 @@ CELLD_ADVERTISE=celld:8081
 CELLD_WATCH=/var/lib/celld/state
 ```
 
-`CELLD_DURABILITY` was not present in the filtered output; runtime arguments/defaults remain uninspected. The reported listener configuration now matches the target separation. Docker DNS/private-listener reachability has not been independently peer-tested. The source image expression can still fall back to `latest`; observing binary 0.6.3 does not pin its image. The remaining image/lifecycle inventory is [after-experiment work](../../README.md#after-the-experiment), not a prerequisite for the WebSocket PoC. Keep the current runtime versions stable during the experiment. RustFS binary/service/storage capture remains pending; it is a native Proxmox LXC installation, not a RustFS container image.
+`CELLD_DURABILITY` was not present in the filtered output; runtime arguments/defaults remain uninspected. The reported listener configuration now matches the target separation. Docker DNS/private-listener reachability has not been independently peer-tested. The source image expression can still fall back to `latest`; observing binary 0.6.3 does not pin its image. The remaining image/lifecycle inventory is [after-experiment work](https://github.com/It-s-complicated/slidev-live/blob/fbcdb399efd174c3fc508a3f2744ea2c59e07bf0/README.md#after-the-experiment), not a prerequisite for the WebSocket PoC. Keep the current runtime versions stable during the experiment. RustFS binary/service/storage capture remains pending; it is a native Proxmox LXC installation, not a RustFS container image.
 
 ## Bucket, latency, and recovery
 
@@ -176,7 +176,7 @@ Our Worker/cell code is trusted application code. User/AI project configuration 
 
 ## Acceptance spike
 
-These checks are needed before committing to this provider or relying on durable user data, not before continuing the PoC. Operational follow-ups are tracked in [After the experiment](../../README.md#after-the-experiment). Run the relevant checks on the actual Coolify server:
+These checks are needed before committing to this provider or relying on durable user data, not before continuing the PoC. Operational follow-ups are tracked in [After the experiment](https://github.com/It-s-complicated/slidev-live/blob/fbcdb399efd174c3fc508a3f2744ea2c59e07bf0/README.md#after-the-experiment). Run the relevant checks on the actual Coolify server:
 
 1. Deploy a pinned celld image, correct private networking, candidate homelab S3 service, persistent state, readiness, restart policy, and tested shutdown grace. Verify storage probes and bucket recovery before treating the combination as established.
 2. Connect two editors, interleave edits, retry identical operation IDs, and verify no stale replacement silently erases accepted work.
