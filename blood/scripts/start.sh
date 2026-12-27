@@ -39,4 +39,7 @@ elif [ -n "${PREVIEW_PROXY_LISTEN:-}${PREVIEW_PROXY_PORT:-}" ]; then
 elif [ "${PREVIEW_BASE_PREFIX_PORT:-0}" = 1 ] && [ -z "${PREVIEW_URL_TEMPLATE:-}" ]; then
   export PREVIEW_URL_TEMPLATE='http://127.0.0.1:{port}/{port}/{slide}'
 fi
+if [ "${RESOURCE_LOG_SECONDS:-0}" != 0 ]; then
+  echo 'Resource logging requires the supervised preview proxy.' >&2
+fi
 exec target/live "$@"

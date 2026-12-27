@@ -41,7 +41,7 @@
         "step": "build",
         "include": [
           "blood/target/live", "blood/pkg/web/editor.css", "blood/pkg/web/editor.js",
-          "blood/scripts/start.sh", "blood/scripts/supervise.mjs", "blood/scripts/preview-proxy.mjs",
+          "blood/scripts/start.sh", "blood/scripts/supervise.mjs", "blood/scripts/resource-log.mjs", "blood/scripts/preview-proxy.mjs",
           "blood/scripts/slidev-runner.mjs", "blood/scripts/pnpm-lock.yaml",
           "blood/scripts/slidev-workspace.mjs", "blood/scripts/slidev-build.mjs",
           "blood/scripts/build-lifetime.mjs", "blood/scripts/s3-helper.mjs",

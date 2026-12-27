@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process'
 import { readdirSync, readFileSync } from 'node:fs'
 import { config, previewOrigin } from './preview-proxy.mjs'
+import { logResources } from './resource-log.mjs'
 
 const { PREVIEW_PROXY_LISTEN, PREVIEW_PORT_START, PREVIEW_PORT_END, TRUST_PROXY_HEADER, ADHOC_USERS,
   PREVIEW_URL_TEMPLATE, PUBLIC_ORIGIN } = process.env
@@ -96,7 +97,9 @@ function launch(command, args, env) {
     killSession(child.pid)
     if (!services.size) clearTimeout(deadline)
   })
+  return child.pid
 }
 
 launch(process.execPath, ['scripts/preview-proxy.mjs'], proxyEnv)
-launch('target/live', args, process.env)
+const serverPid = launch('target/live', args, process.env)
+logResources(serverPid, process.env.RESOURCE_LOG_SECONDS)
