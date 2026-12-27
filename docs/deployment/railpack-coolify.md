@@ -65,6 +65,14 @@ The proxy uses `0.0.0.0:$PREVIEW_PROXY_PORT` or an explicit `PREVIEW_PROXY_LISTE
 
 If either service exits unexpectedly the supervisor stops the other and exits with an error. On failure, SIGTERM or SIGINT it allows 15 seconds for shutdown before sending SIGKILL to remaining service process groups.
 
+### Measuring an idle deck
+
+For a supervised Linux deployment with a private cgroup v2 mount, set the runtime variable `RESOURCE_LOG_SECONDS=10` during diagnostics. The default is off. Values from 5 to 3600 set the sample interval. Set it back to `0` and restart after measuring. The supervisor writes aggregate `live-resources` JSON to stderr without accessing decks. A missing counter reads as `null`.
+
+- Divide the change in `cpu_usec` by the change in `uptime_ms` and by 1000 to get mean CPU cores within one supervisor run. `memory_bytes` and the cgroup high-water mark `peak_bytes` include cache. Check `anon_bytes`, `file_bytes` and cumulative `oom_kills` separately.
+- `previews` and `builds` count live default Slidev runners and build processes. `db_fds` counts open `.db` descriptors in the native server. Short jobs can finish between samples.
+- Open two editors on one test deck and expect one preview. Close both and allow two minutes plus a sample interval for shutdown. Avoid editor snapshots and event streams during the wait. Published viewer requests can continue. Reopen the deck and verify the accepted revision, then check the preview returns.
+
 For editor and publishing only, set `NO_PREVIEW=1`, expose just `3040` and omit the preview domain and proxy variables. Without the proxy, the entrypoint runs Blood directly. With neither proxy nor prefix enabled, local previews retain the original loopback URLs.
 
 ## Traefik
