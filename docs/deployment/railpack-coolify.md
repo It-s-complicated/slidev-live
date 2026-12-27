@@ -107,7 +107,10 @@ The Node helper uses path-style GET and conditional PUT under `blood-live/presen
 
 - `404 NoSuchBucket` means the target bucket is missing. Check the endpoint and bucket name.
 - `403 AccessDenied` on `get_latest` means the service refused the pointer read. Check the application key's access to the prefix, including the response for a missing object. Avoid overwriting a pointer that the application cannot read.
-- After restoring access, check that **Remote · Synced** catches up to the accepted revision and publish a test revision. A healthy `/healthz` response alone does not establish that replication or publishing works.
+
+After restoring access, save a new revision in a test deck. Check that **Remote · Synced** reaches that revision, publish it and open its pinned link. This checks new writes. A healthy `/healthz` response alone does not establish that replication or publishing works.
+
+**Verify existing data separately.** The server stores its last confirmed revision locally. An unedited deck can still show **Synced** if the bucket was lost, emptied or changed. Keep both volumes and their backups. Verify each deck’s `latest` pointer, matching snapshot and published objects in RustFS. For a recovery drill, use a separate copy of the objects with empty local volumes in isolation. Open old pinned links and compare the restored content, including notes, against known revisions. Never attach a second writer to the live data.
 
 ## Verify
 

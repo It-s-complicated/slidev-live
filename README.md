@@ -6,8 +6,8 @@ Slidev Live is a collaborative presentation editor. Open the same deck in two ta
 
 The [Blood server and editor](blood/README.md) run on Coolify. Start with the [deployment guide](docs/deployment/railpack-coolify.md) for image selection, volumes, authentication, separate editor and preview origins, and RustFS configuration.
 
-- **Collaboration.** Each tab gets its own session. An exclusive lease protects each edited field. An interrupted tab retains unsaved input for comparison when it reconnects.
-- **Persistence.** A single writer commits accepted revisions to SQLite on the authority volume. The server regenerates the Slidev workspace and replicates snapshots to RustFS. Check **Remote · Synced** at the accepted revision before relying on the remote copy.
+- **Collaboration.** Each tab gets its own session. An exclusive lease protects a whole entry or a slide’s notes. An interrupted tab retains unsaved input for comparison when it reconnects.
+- **Persistence.** A single writer commits accepted revisions to SQLite on the authority volume. The server regenerates the Slidev workspace and replicates snapshots to RustFS. **Remote · Synced** shows the last confirmed draft revision recorded locally. Opening a local deck does not recheck the bucket. Test a restore in isolation before relying on remote recovery.
 - **Preview lifecycle.** Editors on the same deck share one preview process. After about two minutes without an editor, the preview stops. Reopening the deck starts a new preview from the saved state.
 - **Publishing.** The share link follows the latest successful build. A pinned link stays on its original revision. Both use static artifacts and work while the preview is asleep.
 

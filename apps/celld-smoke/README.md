@@ -1,5 +1,7 @@
 # Initial celld smoke deployment
 
+> **Retired experiment.** The hosted editor runs the [Blood server](../../blood/README.md). These commands are only for a separate, disposable celld fleet. Never use the editor’s RustFS prefix for this diagnostic Worker. See the [Coolify guide](../../docs/deployment/railpack-coolify.md) for the current deployment.
+
 This diagnostic Worker boots the empty celld fleet and exercises one SQLite-backed cell. It is separate from the presentation application and is the `@slidev-live/celld-smoke` pnpm workspace package. It has no Node package dependencies; celld/esbuild remain mise-managed tools.
 
 From the project root on the homelab/VPN network:
