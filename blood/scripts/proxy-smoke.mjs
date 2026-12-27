@@ -41,9 +41,105 @@ function killTree(tree) {
   for (const { pid } of tree) if (alive(pid)) process.kill(pid, 'SIGKILL')
 }
 
-async function exercise(stall) {
+async function checkOrigin() {
+  for (const fields of [
+    { host: 'localhost:39730', origin: 'http://localhost:39730' },
+    { host: 'other.example', origin }, { origin: 'https://other.example' }, {}, { origin: [origin, origin] },
+  ]) {
+    const req = request(origin + '/api/sessions', { method: 'POST', headers: fields })
+    const response = once(req, 'response')
+    req.end()
+    const [res] = await response
+    res.resume()
+    assert.equal(res.statusCode, 403)
+  }
+}
+
+async function namedEditors(browser) {
+  const context = await browser.newContext()
+  const errors = []
+  const open = async () => {
+    const page = await context.newPage()
+    page.on('pageerror', e => errors.push(e))
+    const messages = []
+    page.on('websocket', ws => {
+      if (ws.url().startsWith('ws://' + listen + '/39732/'))
+        ws.on('framereceived', ({ payload }) => messages.push(JSON.parse(payload).type))
+    })
+    await page.goto(origin + '/p/shared?slide=2', { waitUntil: 'domcontentloaded' })
+    const frame = page.frameLocator('#stage iframe')
+    await frame.getByText('New presentation', { exact: true }).first().waitFor()
+    assert(messages.includes('connected'))
+    return { page, frame, messages }
+  }
+  async function join(page, name) {
+    await page.locator('#newUser').fill(name)
+    await page.getByText('Join as user').click()
+    await page.locator('#user:enabled').filter({ hasText: name }).waitFor({ timeout: 5000 })
+  }
+  const first = await open()
+  const a = first.page
+  assert.match(await a.locator('#user').textContent(), /Editor [a-f0-9]{5}/)
+  await a.locator('#user').click()
+  await join(a, 'Fabian')
+  await a.locator('#entry').getByText('Acquire lease').click()
+  await a.getByText('Saved · v1').waitFor()
+  await a.locator('[data-tab=ai]').click()
+  await a.locator('#prepare').click()
+  await a.locator('#propose').click()
+  await a.locator('#pending article').filter({ hasText: 'Fabian · rev' }).waitFor()
+  await a.locator('[data-tab=edit]').click()
+
+  const second = await open()
+  const b = second.page
+  assert.match(await b.locator('#user').textContent(), /Fabian/)
+  await b.locator('#user').click()
+  await b.locator('#users [aria-current]').filter({ hasText: 'Fabian' }).waitFor()
+  await join(b, 'Alex')
+  await a.locator('#people').getByText('Alex').waitFor()
+  await b.locator('#people').getByText('Fabian').waitFor()
+  await b.locator('#entry .tag').filter({ hasText: 'Fabian' }).waitFor()
+  assert.match(await a.locator('#user').textContent(), /Fabian/)
+  assert.deepEqual(await a.evaluate(() => ({ ...localStorage })), { 'slidev:displayName': 'Alex' })
+  await b.locator('[data-tab=ai]').click()
+  await b.locator('#pending article').filter({ hasText: 'Fabian · rev' }).waitFor()
+  await b.locator('[data-tab=edit]').click()
+  for (const tab of [first, second]) tab.messages.length = 0
+  await a.locator('#entry textarea').fill('# Shared revision')
+  for (const { frame, messages } of [first, second]) {
+    await frame.getByText('Shared revision', { exact: true }).first().waitFor()
+    assert(messages.includes('update') || messages.includes('custom'))
+  }
+  console.log('PASS Fabian and Alex in two tabs, shared roster, presence, lease, AI author and proxied HMR')
+
+  await a.locator('#title').fill('Pending title')
+  await a.locator('#user').click()
+  await a.locator('#users').getByText('Alex').click()
+  await a.locator('#pickerError').getByText(/Save or resolve/).waitFor()
+  await a.locator('#closePicker').click()
+  assert.equal(await a.locator('#title').inputValue(), 'Pending title')
+  await a.locator('#saveTitle').click()
+  await a.locator('#saveTitle').waitFor({ state: 'hidden' })
+  await a.locator('#user').click()
+  await a.locator('#users').getByText('Alex').click()
+  await a.locator('#user:enabled').filter({ hasText: 'Alex' }).waitFor()
+  await b.locator('#entry').getByText('Available').waitFor()
+  await b.locator('#people').getByText('Fabian').waitFor({ state: 'hidden', timeout: 3000 })
+  assert.deepEqual(errors, [])
+  console.log('PASS dirty title preserved and clean switch released lease and removed old presence')
+}
+
+async function exercise(stall, adhoc = false) {
+  const settings = { ...env }
+  if (stall) settings.SUPERVISOR_SHUTDOWN_MS = '300'
+  if (adhoc) {
+    delete settings.TRUST_PROXY_HEADER
+    settings.ADHOC_USERS = '1'
+    settings.LISTEN = '0.0.0.0:39730'
+    settings.PREVIEW_PROXY_LISTEN = '0.0.0.0:39731'
+  }
   const child = spawn('sh', ['blood/scripts/start.sh'], {
-    env: stall ? { ...env, SUPERVISOR_SHUTDOWN_MS: '300' } : env, stdio: 'inherit', detached: true,
+    env: settings, stdio: 'inherit', detached: true,
   })
   const exit = once(child, 'exit')
   let browser, tree, started
@@ -54,7 +150,15 @@ async function exercise(stall) {
       if (ready && await fetch('http://' + listen + '/').then(() => true).catch(() => false)) break
       await sleep(50)
     }
+    if (adhoc) {
+      await checkOrigin()
+      browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
+      await namedEditors(browser)
+      return
+    }
     assert.equal((await fetch(origin + '/')).status, 401)
+    // The volume contains the ad-hoc roster from the previous run.
+    assert.deepEqual(await (await fetch(origin + '/api/users', { headers })).json(), { mode: 'proxy', user: 'tester' })
     assert.equal((await fetch('http://' + listen + '/39732/1')).status, 401)
     for (const address of [origin + '/', 'http://' + listen + '/39732/1'])
       assert.equal((await fetch(address, { headers: { 'X-User': 'alice, bob' } })).status, 401)
@@ -81,6 +185,8 @@ async function exercise(stall) {
       await page.goto(origin + '/p/' + id, { waitUntil: 'domcontentloaded' })
       const frame = page.frameLocator('#stage iframe')
       await frame.getByText('New presentation', { exact: true }).first().waitFor()
+      assert.equal(await page.locator('#identity').textContent(), 'User: tester')
+      assert(await page.locator('#user').isHidden())
       const base = 'http://' + listen + '/' + port + '/'
       assert.equal(await page.locator('#stage iframe').getAttribute('src'), base + '1')
       assert.equal((await fetch(base + '__mcp', { headers })).status, 403)
@@ -137,6 +243,11 @@ async function exercise(stall) {
 }
 
 try {
+  const conflict = spawnSync('sh', ['blood/scripts/start.sh'], {
+    env: { ...env, ADHOC_USERS: '1' }, encoding: 'utf8', timeout: 5000,
+  })
+  assert.equal(conflict.status, 2)
+  assert.match(conflict.stderr, /mutually exclusive/)
   const invalid = spawnSync('sh', ['blood/scripts/start.sh'], {
     env: { ...env, PREVIEW_URL_TEMPLATE: 'https://preview.example/{slide}' },
     encoding: 'utf8', timeout: 5000,
@@ -144,6 +255,7 @@ try {
   assert.equal(invalid.status, 1)
   assert.match(invalid.stderr, /PREVIEW_URL_TEMPLATE/)
   console.log('PASS refused invalid template before launch')
+  await exercise(false, true)
   await exercise(false)
   console.log('PASS SIGTERM reaped both services and released all four ports')
   await exercise(true)

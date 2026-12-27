@@ -3,7 +3,16 @@ const slug = document.body.dataset.deck, base = '/api/p/' + slug
 const params = new URLSearchParams(location.search)
 const layouts = ['default', 'cover', 'two-cols']
 const tabs = ['edit', 'ai', 'source']
-const uid = () => 'x' + crypto.randomUUID()
+function uuid() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  // On plain HTTP, getRandomValues is available even outside secure contexts.
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
+}
+const uid = () => 'x' + uuid()
 const pretty = value => JSON.stringify(value, null, 2)
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 let session, view, doc, preview, remote, online = false, pinned, titleBase, sourceRequest = 0
@@ -63,7 +72,8 @@ async function request(path, data, signal) {
   const res = await fetch(path, options)
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}))
-    throw Object.assign(new Error(detail.message || detail.detail || 'Request failed (' + res.status + ')'), { status: res.status })
+    throw Object.assign(new Error(detail.message || detail.detail || 'Request failed (' + res.status + ')'),
+      { status: res.status, code: detail.code })
   }
   return res
 }
@@ -71,9 +81,113 @@ async function api(path, data) {
   const res = await request(path, data, AbortSignal.timeout(20000))
   if (res.status !== 204) return res.json()
 }
-function command(body) {
-  if (!online) throw Error('Reconnect before editing.')
-  return api(base + '/commands', body)
+const nameKey = 'slidev:displayName'
+const adhoc = document.body.dataset.mode === 'adhoc'
+const commands = new Set()
+let chosen, connection, switching = false
+if (adhoc) {
+  try { chosen = localStorage.getItem(nameKey) } catch { /* Tab-only names still work. */ }
+}
+
+async function newSession() {
+  if (!chosen) return api('/api/sessions', {})
+  try {
+    const next = await api('/api/sessions', { name: chosen })
+    $('rosterWarning').hidden = true
+    return next
+  } catch (error) {
+    if (error.status === 503 && error.code === 'roster') {
+      const next = await api('/api/sessions', {})
+      $('rosterWarning').hidden = false
+      return next
+    }
+    if (error.status !== 400) throw error
+    chosen = null
+    try { localStorage.removeItem(nameKey) } catch { /* Storage is optional. */ }
+    return api('/api/sessions', {})
+  }
+}
+
+function renderUser() {
+  $('identity').hidden = adhoc || !session
+  $('user').hidden = !adhoc || !session
+  $('user').disabled = !online || switching
+  if (!session) return
+  const label = 'User: ' + session.owner
+  if (adhoc) $('user').textContent = label + ' · Switch'
+  else $('identity').textContent = label
+}
+
+let rosterRequest = 0
+async function refreshUsers() {
+  const request = ++rosterRequest
+  const result = await api('/api/users')
+  if (request !== rosterRequest || result.mode !== 'adhoc') return
+  $('users').replaceChildren(...result.users.map(name => {
+    const current = name === session?.owner
+    const item = button(name, () => switchUser(name), current ? 'good' : '', current)
+    if (current) item.setAttribute('aria-current', 'true')
+    return item
+  }))
+}
+
+const picker = $('picker')
+$('user').onclick = () => {
+  $('pickerError').textContent = ''
+  picker.showModal()
+  $('newUser').focus()
+  refreshUsers().catch(error => { $('pickerError').textContent = error.message })
+}
+$('closePicker').onclick = () => picker.close()
+picker.oncancel = event => { if (switching) event.preventDefault() }
+$('join').onsubmit = event => {
+  event.preventDefault()
+  switchUser($('newUser').value)
+}
+
+async function switchUser(name) {
+  if (switching) return
+  if (titleBase || [...edits.values()].some(f => f.dirty || f.saving || f.compare)) {
+    $('pickerError').textContent = 'Save or resolve your edits before switching users.'
+    return
+  }
+  if (!online || pendingPublish) {
+    $('pickerError').textContent = online ? 'Retry publishing before switching users.' : 'Reconnect before switching users.'
+    return
+  }
+  switching = picker.inert = true
+  const previous = connection
+  try {
+    // Let in-flight heartbeats and acquisitions finish before leaving under the old bearer.
+    await Promise.allSettled(commands)
+    const next = await api('/api/sessions', { name })
+    if (!online || previous !== connection) throw Error('Reconnected. Please try again.')
+    await api(base + '/commands', 'leave')
+    if (!online || previous !== connection) throw Error('Reconnected. Please try again.')
+    online = false
+    previous.abort()
+    for (const form of edits.values()) lose(form)
+    session = next
+    chosen = next.owner
+    $('rosterWarning').hidden = true
+    try { localStorage.setItem(nameKey, chosen) }
+    catch { message('This name is only saved for the current tab.') }
+    $('join').reset()
+    picker.close()
+  } catch (error) {
+    $('pickerError').textContent = error.message
+  } finally {
+    switching = picker.inert = false
+    renderUser()
+  }
+}
+
+async function command(body) {
+  if (!online || switching) throw Error('Reconnect before editing.')
+  const pending = api(base + '/commands', body)
+  commands.add(pending)
+  try { return await pending }
+  finally { commands.delete(pending) }
 }
 function submit(op, token = null, generation = view.generation) {
   return command({ submit: { generation, op_id: uid(), op, token } })
@@ -84,7 +198,7 @@ async function edit(change, rev = view.state.rev, generation = view.generation) 
   return result
 }
 function presence() {
-  if (online) command({ presence: { slide: slideId } }).catch(error => message(error.message))
+  if (online && !switching) command({ presence: { slide: slideId } }).catch(error => message(error.message))
 }
 function choose(slide, selected) {
   const moved = slideId !== slide
@@ -177,6 +291,7 @@ $('publish').onclick = attempt(async () => {
 })
 
 function renderHeader() {
+  renderUser()
   renderPublications()
   document.title = doc.deck.title + ' · Slidev Live'
   if (!titleBase) $('title').value = doc.deck.title
@@ -191,7 +306,7 @@ function renderHeader() {
     button('Use accepted title', () => { titleBase = null; renderHeader() }))
   const s = view.status, diverged = s.diverged
   const sync = !remote ? 'Local only' : diverged ? 'Diverged' : s.remote_error ? 'Offline' : s.remote_synced_rev < s.accepted_rev ? 'Pending' : 'Synced'
-  $('status').replaceChildren(tag(online ? session.owner : 'Reconnecting…', online ? 'good' : 'warn'),
+  $('status').replaceChildren(...(online ? [] : [tag('Reconnecting…', 'warn')]),
     tag('Accepted rev ' + s.accepted_rev, 'good'),
     tag('Materialized rev ' + s.materialized_rev + (s.materialization_error ? ' · ' + s.materialization_error : s.ready ? '' : ' · Writing'), s.ready ? 'good' : 'warn'),
     tag('Remote · ' + sync + ' · rev ' + s.remote_synced_rev, remote && sync !== 'Synced' ? 'warn' : ''),
@@ -508,6 +623,7 @@ function renderForms() {
   recovery()
 }
 setInterval(() => {
+  if (switching) return
   for (const form of edits.values()) {
     command({ renew: { target: form.target, token: form.token } }).catch(error => {
       if (edits.get(form.key) === form) { lose(form); message(error.message); render() }
@@ -638,10 +754,11 @@ function accept(frame) {
   }
   if (tab === 'source' && changed) attempt(refresh)()
 }
-async function stream() {
-  const res = await request(base + '/events')
+async function stream(signal) {
+  const res = await request(base + '/events', undefined, signal)
   let pending = ''
   for await (const chunk of res.body.pipeThrough(new TextDecoderStream())) {
+    if (signal.aborted) return
     pending += chunk
     const frames = pending.split('\n\n')
     pending = frames.pop()
@@ -658,10 +775,13 @@ async function stream() {
 }
 async function start() {
   while (true) {
+    connection = new AbortController()
     try {
-      session ??= await api('/api/sessions', {})
-      await stream()
+      session ??= await newSession()
+      await stream(connection.signal)
+      if (connection.signal.aborted) continue
     } catch (error) {
+      if (connection.signal.aborted) continue
       if (error.status === 401) { online = false; if (view && session) renderHeader(); session = null }
       if (error.status === 404 && session && !view) {
         try {
@@ -677,4 +797,7 @@ async function start() {
     await pause(1500)
   }
 }
+
+// Roster discovery never delays the session, deck or preview.
+refreshUsers().catch(() => {}) // The picker refreshes again on open.
 start()

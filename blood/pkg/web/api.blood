@@ -12,6 +12,7 @@ priv enum Command {
     Renew { target: domain.Target, token: str },
     Release { target: domain.Target, token: str },
     Presence { slide: Option<str> },
+    Leave,
     Reconcile { expected_local_rev: u64, seen: domain.Pointer, keep: actor.Keep },
     Publish { op_id: str, expected_rev: u64, expected_generation: str },
     Submit { generation: str, op_id: str, op: domain.Op, token: Option<str> },
@@ -24,6 +25,10 @@ needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.
         .Renew { target, token } => http.Response.json(200, rt.renew(name, target, user.id, token)?),
         .Release { target, token } => {
             rt.release(name, target, user.id, token)?
+            http.Response.no_content()
+        }
+        .Leave => {
+            rt.leave(name, user.id)?
             http.Response.no_content()
         }
         .Presence(slide) => {
@@ -43,17 +48,161 @@ needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.
     }
 }
 
-priv fn issue(mut sessions: Vec<Session>, identity: str, bytes: [u8]) -> http.Response needs { std.sys.Clock } {
+@derive(std.Json)
+priv struct AdhocUsers { mode: str, users: Vec<str> }
+
+@derive(std.Json)
+priv struct ProxyUser { mode: str, user: str }
+
+priv const MAX_USERS: u64 = 64
+
+priv fn display_name(raw: str) -> Option<str> {
+    if !single_value(raw) { return .None }
+    let name = ""
+    let end: u64 = 0
+    for c in raw.chars() {
+        if c == 0x2028 || c == 0x2029 { return .None }
+        let space = std.text.is_whitespace(c)
+        if space && name.is_empty() { continue }
+        std.text.push_char(mut name, c)
+        if !space { end = name.len() }
+    }
+    if end == 0 || std.text.char_count(name[0..end]) > 40 { return .None }
+    .Some(name[0..end].clone())
+}
+
+// Only an absent name requests an anonymous session. Explicit null and duplicates are invalid.
+priv fn session_name(body: [u8]) -> Option<str> {
+    if body.len() == 0 { return .Some("") }
+    if body.len() > 4096 { return .None }
+    let .Ok(.Object { keys, values }) = (try std.json.decode_value_bytes(body, 8)) else { return .None }
+    let name: Option<str> = .Some("")
+    let found = false
+    for i in 0..keys.len() {
+        if keys[i] != "name" { continue }
+        let .Str(value) = values[i] else { return .None }
+        if found { return .None }
+        found = true
+        name = display_name(value)
+    }
+    name
+}
+
+priv struct Roster { names: Vec<str>, writable: bool = true }
+
+priv fn parse_users(bytes: [u8]) -> Option<Vec<str>> {
+    let names = std.json.decode_bytes<Vec<str>>(bytes) catch { std.json.Bad { .. } => return .None }
+    if names.len() > MAX_USERS { return .None }
+    for i in 0..names.len() {
+        if display_name(names[i]) != .Some(names[i].clone()) { return .None }
+        for j in 0..i {
+            if std.text.eq_fold(names[i], names[j]) { return .None }
+        }
+    }
+    .Some(move names)
+}
+
+priv fn quarantine(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Unlike rename, link fails atomically if a previous quarantine exists.
+    std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("$path.corrupt"))?
+    std.sys.Fs.remove(path)?
+}
+
+priv fn load_users(dir: str) -> Roster needs { std.sys.Fs, std.sys.Stdio } {
+    let path = std.path.join(dir, "users.json")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 32768) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Roster { names: [] },
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Cannot read $path ($kind). Check file type, size and permissions, then restart. Roster writes disabled.")
+            return Roster { names: [], writable: false }
+        }
+    }
+    if parse_users(bytes.view_of()) is .Some(names) { return Roster { names: names.clone() } }
+    quarantine(path) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Invalid roster at $path. Cannot quarantine as $path.corrupt ($kind). Repair or move the file and restart. Roster writes disabled.")
+            return Roster { names: [], writable: false }
+        }
+    }
+    std.sys.Stdio.eprintln("Invalid roster at $path. Inspect $path.corrupt for recovery. Starting with an empty roster.")
+    Roster { names: [] }
+}
+
+// Keep the first spelling, most recently chosen first. Publish only after the rename succeeds.
+priv fn remember(mut users: Vec<str>, dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if users.len() > 0 && std.text.eq_fold(users[0], name) { return users[0].clone() }
+    let next: Vec<str> = [name.clone()]
+    for user in users {
+        if std.text.eq_fold(user, name) { next[0] = user.clone() }
+        else if next.len() < MAX_USERS { next.push(user.clone()) }
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let file = std.sys.AtomicFile.create(std.path.join(dir, "users.json"), 384)? // 0600
+    if (try file.write_all(std.json.encode(next))) is .Err(e) { file.abort(); fail e.clone() }
+    file.commit_durable(.Stable)?
+    users = move next
+    users[0].clone()
+}
+
+test "only omitted session names are anonymous and display names are bounded by characters" {
+    assert session_name("") == .Some("") && session_name("{}") == .Some("")
+    assert session_name(r#"{"name":"  Zoë  "}"#) == .Some("Zoë")
+    for body in ["{", "[]", r#"{"name":null}"#, r#"{"name":1}"#, r#"{"name":"A","name":"B"}"#] {
+        assert session_name(body) is .None
+    }
+    for bad in ["", " ", "a,b", "a\tb", "a\nb"] { assert display_name(bad) is .None }
+    let name = ""
+    for _ in 0..40 { name.push("é") }
+    assert display_name(name) is .Some(_)
+    assert display_name("${name}x") is .None
+}
+
+test "roster persists only the 64 most recent names with unique case folded spellings" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let users = load_users("/data").names
+        assert users.is_empty()
+        for i in 0..65 { let _ = remember(mut users, "/data", "User $i")? }
+        assert remember(mut users, "/data", "USER 1")? == "User 1"
+        assert users.len() == 64 && users[0] == "User 1" && !users.contains("User 0")
+        assert load_users("/data").names == users
+    }
+}
+
+test "an acknowledged private roster replacement survives power loss" {
+    for seed in 0..12u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null } {
+            let users: Vec<str> = []
+            let _ = remember(mut users, "/data", "Ada")?
+            let _ = remember(mut users, "/data", "Lin")?
+            std.sim.Disk.crash(seed)
+            assert load_users("/data").names == users
+        }
+    }
+}
+
+// All issuers hold the roster mutex across admission and insertion. Authentication
+// and preview updates use only the short-lived app lock, never held over file I/O.
+priv fn issue(state: std.sync.Mutex<App>, mut roster: Roster, dir: str, identity: str, chosen: str, bytes: [u8]) -> http.Response
+needs { std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.now()
-    sessions.retain { s => s.expires > now }
-    if sessions.len() >= 4096 { return http.Response.status(503) }
+    let full = state.with { mut app =>
+        app.sessions.retain { s => s.expires > now }
+        app.sessions.len() >= 4096
+    }
+    if full { return http.Response.status(503) }
+    let name = if chosen == "" { identity.clone() } else {
+        if !roster.writable { return http.Response.error_json(503, "roster", "Display names are unavailable.") }
+        remember(mut roster.names, dir, chosen) catch {
+            std.sys.IoError { .. } => return http.Response.error_json(503, "roster", "Could not save this user.")
+        }
+    }
     let id: str = "s"
     let token: str = ""
     std.enc.push_hex_in(mut id, bytes, 8, .Lower)
     std.enc.push_hex_in(mut token, bytes[8..40], 32, .Lower)
-    let owner = if identity == "" { "Editor ${id[1..6]}" } else { identity.clone() }
+    let owner = if name == "" { "Editor ${id[1..6]}" } else { move name }
     let s = Session { id, owner, token, expires: now + 28_800_000_000_000 }
-    sessions.push(s.clone())
+    state.with { mut app => app.sessions.push(s.clone()) }
     http.Response.json(201, s)
 }
 
@@ -86,8 +235,8 @@ priv fn unique(req: http.Request, key: str) -> str {
 
 priv fn allowed(req: http.Request, cfg: Config) -> bool {
     let host = unique(req, "Host")
-    let origin = if cfg.proxy == "" { "http://$host" } else { cfg.origin.clone() }
-    if cfg.proxy == "" {
+    let origin = if cfg.origin == "" { "http://$host" } else { cfg.origin.clone() }
+    if cfg.origin == "" {
         let suffix = if cfg.port == 80 { "" } else { ":${cfg.port}" }
         if host != "127.0.0.1$suffix" && host != "localhost$suffix" { return false }
     } else if host == "" || (origin != "https://$host" && origin != "http://$host") { return false }
@@ -104,10 +253,32 @@ priv fn failure(e: actor.Error) -> http.Outcome {
     .Reply(http.Response.error_json(code, "authority", "$e"))
 }
 
+test "full sessions reject names before roster mutation and expired sessions free capacity" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let session = Session { id: "s", owner: "Ada", token: "", expires: std.sys.Clock.now() + 1 }
+        let state = std.sync.Mutex.new<App>(App { sessions: Vec.filled<Session>(4096, move session), pending: Set.new(), statuses: Map.new() })
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        let names: Vec<str> = []
+        for i in 0..MAX_USERS { names.push("User $i") }
+        let roster = Roster { names: names.clone() }
+        let bytes = std.sys.Random.bytes(40)?
+        for name in ["User 1", "Grace"] {
+            assert issue(state, mut roster, "/data", "", name, bytes).status == 503
+            assert roster.names == names && !std.sys.Fs.exists("/data/users.json")?
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert issue(state, mut roster, "/data", "", "Grace", bytes).status == 201
+        assert roster.names[0] == "Grace" && !roster.names.contains("User 63")
+    }
+}
+
 test "sessions require their own secret, proxy identity and an unexpired clock" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Test } {
-        let sessions: Vec<Session> = []
-        let _ = issue(mut sessions, "Ada", std.sys.Random.bytes(40)?)
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, std.sys.MemFs } {
+        let state = std.sync.Mutex.new<App>(App { sessions: [], pending: Set.new(), statuses: Map.new() })
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        let roster = Roster { names: [] }
+        let _ = issue(state, mut roster, "/data", "Ada", "", std.sys.Random.bytes(40)?)
+        let sessions = state.with { mut app => app.sessions.clone() }
         let s = sessions[0]
         assert authenticate(sessions, "Ada", s.id) is .None
         assert authenticate(sessions, "Eve", s.token) is .None

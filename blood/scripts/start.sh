@@ -2,6 +2,10 @@
 set -eu
 cd blood
 umask 077
+if [ "${ADHOC_USERS:-0}" = 1 ] && [ -n "${TRUST_PROXY_HEADER:-}" ]; then
+  echo 'ADHOC_USERS=1 and TRUST_PROXY_HEADER are mutually exclusive' >&2
+  exit 2
+fi
 # Blood gives the Slidev subprocesses a minimal environment. Resolve the Mise
 # shim here so their PATH works without any Mise configuration variables.
 node_dir=$(node -p 'require("node:path").dirname(process.execPath)')
@@ -16,6 +20,7 @@ set -- --listen "${LISTEN:-0.0.0.0:${PORT:-3040}}" --data-dir "$DATA_DIR" --arti
   --default-deck "${DEFAULT_DECK:-welcome}"
 if [ -n "${WORKSPACE_DIR:-}" ]; then set -- "$@" --workspace-dir "$WORKSPACE_DIR"; fi
 if [ -n "${TRUST_PROXY_HEADER:-}" ]; then set -- "$@" --trust-proxy-header "$TRUST_PROXY_HEADER"; fi
+if [ "${ADHOC_USERS:-0}" = 1 ]; then set -- "$@" --allow-adhoc-users; fi
 # Blood reads PUBLIC_ORIGIN and PREVIEW_URL_TEMPLATE directly from the environment.
 if [ "${PUBLIC_VIEWERS:-0}" = 1 ]; then set -- "$@" --public-viewers; fi
 if [ "${NO_PREVIEW:-0}" = 1 ]; then

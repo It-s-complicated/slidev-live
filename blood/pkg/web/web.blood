@@ -4,6 +4,7 @@ pub struct Config {
     pub port: u16,
     pub addr: u32,
     pub origin: str,
+    pub data_dir: str,
     pub proxy: str,
     pub default_deck: str,
     pub remote: bool,
@@ -59,17 +60,29 @@ priv fn cleanup(move streams: std.sync.Mutex<storage.Table<Stream>>) {
     storage.Table.drain(std.sync.Mutex.into_inner(move streams)) { move s => close(move s) }
 }
 
-priv fn page(id: str) -> http.Response {
+priv fn page(id: str, mode: str) -> http.Response {
     let markup = try { html.strict"""
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${id} · Slidev Live</title><link rel="stylesheet" href="/editor.css"></head>
-<body data-deck="${id}"><header>
+<body data-deck="${id}" data-mode="${mode}"><header>
   <div class="row"><strong class="brand">Slidev Live</strong><small id="slug">${id}</small>
     <input id="title" aria-label="Presentation title" maxlength="300"><button id="saveTitle" hidden>Save title</button>
     <label>Theme <select id="theme"></select></label><label>Default <select id="layout"></select></label>
-    <button id="share" class="primary">Copy link</button></div>
+    <button id="share" class="primary">Copy link</button>
+    <button id="user" aria-haspopup="dialog" hidden></button><span id="identity" class="tag good" hidden></span></div>
+  <dialog id="picker" aria-labelledby="pickerTitle">
+    <div class="row"><h2 id="pickerTitle">Select or create user</h2><button id="closePicker" aria-label="Close">×</button></div>
+    <p>Choose a display name for this tab. Anyone can use any name.</p>
+    <div id="users" class="row"></div>
+    <form id="join">
+      <label for="newUser">New user name</label>
+      <div class="row"><input id="newUser" maxlength="40" required autocomplete="off"><button class="primary">Join as user</button></div>
+    </form>
+    <div id="pickerError" role="alert"></div>
+  </dialog>
   <div class="row" id="status">Opening presentation…</div>
+  <div id="rosterWarning" class="banner" role="status" hidden>Display names are unavailable. You can edit anonymously. Your saved name will be retried on reload.</div>
   <div id="compare" class="banner" hidden></div><div id="divergence" class="banner" hidden></div>
   <div id="message" role="status" hidden></div>
 </header>
@@ -110,7 +123,7 @@ priv fn page(id: str) -> http.Response {
     http.Response.text(200, markup.as_str().to_owned()).with_content_type("text/html; charset=utf-8")
 }
 
-priv fn route(rt: actor.Runtime, state: std.sync.Mutex<App>, cfg: Config, req: http.Request) -> http.Outcome
+priv fn route(rt: actor.Runtime, state: std.sync.Mutex<App>, users: std.sync.Mutex<Roster>, cfg: Config, req: http.Request) -> http.Outcome
 needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events }
 fails { actor.Error, http.Answered } {
     if http.unmatched_response(req) is .Some(answer) { return .Reply(answer.clone()) }
@@ -133,13 +146,22 @@ fails { actor.Error, http.Answered } {
         }
         3 => {
             if domain.PresentationId.parse(name) is .None { fail actor.Error.InvalidId }
-            return .Reply(page(name))
+            return .Reply(page(name, if cfg.proxy == "" { "adhoc" } else { "proxy" }))
         }
         4 => return .Reply(http.Response.text(200, cfg.css.clone()).with_content_type("text/css")),
         5 => return .Reply(http.Response.text(200, cfg.js.clone()).with_content_type("text/javascript")),
         6 => {
             let bytes = std.sys.Random.bytes(40) catch { std.os.Errno { .. } => return .Reply(http.Response.status(503)) }
-            return .Reply(state.with { mut app => issue(mut app.sessions, identity, bytes) })
+            let requested: Option<str> = if cfg.proxy != "" { .Some("") } else { session_name(req.body_bytes()) }
+            let .Some(chosen) = requested else {
+                return .Reply(http.Response.error_json(400, "name", "Use 1–40 characters without commas or control characters."))
+            }
+            return .Reply(users.with { mut roster => issue(state, mut roster, cfg.data_dir, identity, chosen, bytes) })
+        }
+        14 => {
+            if cfg.proxy != "" { return .Reply(http.Response.json(200, ProxyUser { mode: "proxy", user: identity.clone() })) }
+            let names = users.with { mut roster => roster.names.clone() }
+            return .Reply(http.Response.json(200, AdhocUsers { mode: "adhoc", users: names }))
         }
         _ => (),
     }
@@ -167,10 +189,10 @@ fails { actor.Error, http.Answered } {
     }
 }
 
-priv layer Requests(rt: actor.Runtime, cfg: Config, state: std.sync.Mutex<App>): http.WorkerHandler
+priv layer Requests(rt: actor.Runtime, cfg: Config, state: std.sync.Mutex<App>, users: std.sync.Mutex<Roster>): http.WorkerHandler
 needs { std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Random, actor.Events } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        route(rt, state, cfg, req) catch {
+        route(rt, state, users, cfg, req) catch {
             http.Answered(answer) => .Reply(answer.clone()),
             e => failure(e),
         }
@@ -189,6 +211,7 @@ needs { http.WorkerHandler, actor.Subscriptions, std.sys.Clock } {
         b.add(.Get, "/p/{id}", 3)?
         b.add(.Get, "/editor.css", 4)?
         b.add(.Get, "/editor.js", 5)?
+        b.add(.Get, "/api/users", 14, http.RoutePolicy { body_plan: .Worker {} })?
         b.add(.Post, "/api/sessions", 6, http.RoutePolicy { body_plan: .Worker {} })?
         b.add(.Post, "/api/decks", 7, http.RoutePolicy { body_plan: .Worker {} })?
         b.add(.Get, "/api/p/{id}/snapshot", 8, http.RoutePolicy { body_plan: .Worker {} })?
@@ -242,7 +265,7 @@ needs { http.WorkerHandler, actor.Subscriptions, std.sys.Clock } {
 }
 
 pub fn serve(config: Config, rt: actor.Runtime, signals: std.sys.SignalWatcher)
-needs { std.tasks.Tasks, actor.Subscriptions, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Fs, std.sys.Random, actor.Events, preview.runner.PreviewHost, std.sys.Net, std.sys.Poll, std.sys.Signals }
+needs { std.sys.Stdio, std.tasks.Tasks, actor.Subscriptions, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Fs, std.sys.Random, actor.Events, preview.runner.PreviewHost, std.sys.Net, std.sys.Poll, std.sys.Signals }
 fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 64 } })?
     defer pool.release()
@@ -250,17 +273,21 @@ fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     defer viewers.release()
     let state = std.sync.Mutex.new<App>(App { sessions: [], pending: Set.new(), statuses: Map.new() })
     defer { let _ = std.sync.Mutex.into_inner(move state) }
-    run(config, rt, signals, state, pool, viewers)?
+    // Keep roster file I/O off the reactor and its preview/status lock.
+    let names = if config.proxy == "" { load_users(config.data_dir) } else { Roster { names: [] } }
+    let users = std.sync.Mutex.new<Roster>(move names)
+    defer { let _ = std.sync.Mutex.into_inner(move users) }
+    run(config, rt, signals, state, users, pool, viewers)?
 }
 
-priv fn run(config: Config, rt: actor.Runtime, signals: std.sys.SignalWatcher, state: std.sync.Mutex<App>, pool: http.WorkerPool, viewers: http.WorkerPool)
+priv fn run(config: Config, rt: actor.Runtime, signals: std.sys.SignalWatcher, state: std.sync.Mutex<App>, users: std.sync.Mutex<Roster>, pool: http.WorkerPool, viewers: http.WorkerPool)
 needs { std.tasks.Tasks, actor.Subscriptions, storage.LocalStore, storage.RemoteStore, std.sys.Clock, std.sys.Fs, std.sys.Random, actor.Events, preview.runner.PreviewHost, std.sys.Net, std.sys.Poll, std.sys.Signals }
 fails { std.sys.IoError, http.RouteConflict } {
     let stop = std.sync.Channel.new<u8>(1)
     defer std.sync.Channel.release(move stop)
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: config.port, addr: config.addr, tick_ms: .Some(100), drain_ms: 500, max_conns: 512 })?
     defer handle.release()
-    provide { Requests(rt, config, state), http.SseHub.None, http.PipeLane.None } {
+    provide { Requests(rt, config, state, users), http.SseHub.None, http.PipeLane.None } {
         scope {
             let jobs = fork { pool.run() }
             let reads = fork { viewers.run() }

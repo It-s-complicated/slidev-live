@@ -37,13 +37,26 @@ test('only canonical, bounded routes and safe identity headers', () => {
     assert.throws(() => config({ ...local, PREVIEW_PROXY_LISTEN: addr }))
 })
 
+test('public preview needs one explicit mode, never both', () => {
+  const exposed = { ...local, PREVIEW_PROXY_LISTEN: '0.0.0.0:3041' }
+  for (const ADHOC_USERS of [undefined, '0', 'true'])
+    assert.throws(() => config({ ...exposed, ADHOC_USERS }), /TRUST_PROXY_HEADER/)
+  assert.equal(config({ ...exposed, ADHOC_USERS: '1' }).identity, '')
+  for (const base of [local, exposed])
+    assert.throws(() => config({ ...base, ADHOC_USERS: '1', TRUST_PROXY_HEADER: 'X-User' }), /mutually exclusive/)
+})
+
 async function listen(server) {
   server.listen(0, host)
   await once(server, 'listening')
   return server.address().port
 }
 
-test('HTTP and WebSocket routing, authentication, upstream loss and shutdown', { timeout: 15000 }, async t => {
+for (const mode of ['proxy', 'adhoc'])
+  test(mode + ' HTTP and WebSocket routing, upstream loss and shutdown', { timeout: 15000 }, t => exercise(t, mode))
+
+async function exercise(t, mode) {
+  const adhoc = mode === 'adhoc'
   const upstream = createServer((req, res) => {
     res.writeHead(200, {
       connection: 'keep-alive, X-Private, X-Other', 'keep-alive': 'timeout=777', 'x-private': 'secret',
@@ -57,8 +70,8 @@ test('HTTP and WebSocket routing, authentication, upstream loss and shutdown', {
   const reservation = createServer(), proxy = await listen(reservation)
   await new Promise(resolve => reservation.close(resolve))
   const child = spawn(process.execPath, ['preview-proxy.mjs'], { cwd: import.meta.dirname, env: {
-    PREVIEW_PROXY_LISTEN: host + ':' + proxy, PREVIEW_PORT_START: String(port), PREVIEW_PORT_END: String(port),
-    TRUST_PROXY_HEADER: 'X-User', PREVIEW_ORIGIN: origin,
+    PREVIEW_PROXY_LISTEN: (adhoc ? '0.0.0.0' : host) + ':' + proxy, PREVIEW_PORT_START: String(port), PREVIEW_PORT_END: String(port),
+    ...(adhoc ? { ADHOC_USERS: '1' } : { TRUST_PROXY_HEADER: 'X-User' }), PREVIEW_ORIGIN: origin,
   }, stdio: 'inherit' })
   const exit = once(child, 'exit')
   t.after(async () => {
@@ -67,7 +80,7 @@ test('HTTP and WebSocket routing, authentication, upstream loss and shutdown', {
     upstream.closeAllConnections()
     upstream.close()
   })
-  const auth = { 'X-User': 'tester' }
+  const auth = adhoc ? {} : { 'X-User': 'tester' }
   function get(path, headers = auth, method = 'GET') {
     return new Promise((resolve, reject) => {
       request({ host, port: proxy, method, path, headers, agent: false }, res => {
@@ -81,12 +94,14 @@ test('HTTP and WebSocket routing, authentication, upstream loss and shutdown', {
     if (await get(route, {}).catch(() => null)) break
     await sleep(20)
   }
-  for (const headers of [{}, { 'X-User': ' ' }, { 'X-User': ['one', 'two'] }, { 'X-User': 'alice, bob' },
+  if (!adhoc) for (const headers of [{}, { 'X-User': ' ' }, { 'X-User': ['one', 'two'] }, { 'X-User': 'alice, bob' },
     { 'X-User': 'alice\tbob' }])
     assert.equal((await get(route, headers)).status, 401)
   assert.equal((await get(route, auth, 'POST')).status, 405)
   assert.equal((await get('/' + (port + 1))).status, 404)
   assert.equal((await get('/' + port + '/%2e./file')).status, 404)
+  const hop = await get(route, { ...auth, connection: 'close, Range', range: 'bytes=0-9' })
+  assert.equal(JSON.parse(hop.body).headers.range, undefined)
   const head = await get(route, auth, 'HEAD')
   assert.equal(head.status, 200)
   assert.equal(head.body, '')
@@ -108,7 +123,7 @@ test('HTTP and WebSocket routing, authentication, upstream loss and shutdown', {
 
   const ws = { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
     'sec-websocket-version': '13', 'sec-websocket-protocol': 'vite-hmr', 'sec-websocket-extensions': 'permessage-deflate' }
-  async function upgrade(path, identity = 'X-User: tester\r\n', origins = [origin]) {
+  async function upgrade(path, identity = adhoc ? '' : 'X-User: tester\r\n', origins = [origin]) {
     const socket = connect(proxy, host)
     t.after(() => socket.destroy())
     const fields = Object.entries({ ...ws, ...privateHeaders }).map(([k, v]) => k + ': ' + v)
@@ -118,10 +133,12 @@ test('HTTP and WebSocket routing, authentication, upstream loss and shutdown', {
     while (!data.includes('\r\n\r\n')) data += (await once(socket, 'data'))[0]
     return { socket, status: Number(data.split(' ')[1]), data }
   }
-  assert.equal((await upgrade(route, '')).status, 401)
-  assert.equal((await upgrade(route, 'X-User:  \r\n')).status, 401)
-  assert.equal((await upgrade(route, 'X-User: alice, bob\r\n')).status, 401)
-  assert.equal((await upgrade(route, 'X-User: alice\u0085bob\r\n')).status, 401)
+  if (!adhoc) {
+    assert.equal((await upgrade(route, '')).status, 401)
+    assert.equal((await upgrade(route, 'X-User:  \r\n')).status, 401)
+    assert.equal((await upgrade(route, 'X-User: alice, bob\r\n')).status, 401)
+    assert.equal((await upgrade(route, 'X-User: alice\u0085bob\r\n')).status, 401)
+  }
   for (const origins of [[], ['https://wrong.example'], [origin, origin], [origin, editor], [editor]])
     assert.equal((await upgrade(route, undefined, origins)).status, 403, JSON.stringify(origins))
   assert.equal((await upgrade('/' + (port + 1))).status, 404)
@@ -150,4 +167,4 @@ test('HTTP and WebSocket routing, authentication, upstream loss and shutdown', {
   child.kill('SIGTERM')
   assert.deepEqual(await exit, [0, null])
   await closed
-})
+}
