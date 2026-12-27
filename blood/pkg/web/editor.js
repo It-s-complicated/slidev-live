@@ -33,7 +33,8 @@ function el(tag, text = '', className = '') {
   node.textContent = text
   return node
 }
-function message(text) {
+function message(text, kind = 'action') {
+  $('message').dataset.kind = kind
   $('message').hidden = !text
   $('message').replaceChildren(button('×', () => message('')), text)
 }
@@ -479,6 +480,7 @@ function retain(key, fields) {
 }
 function recovery() {
   $('recovery').hidden = !retained.size
+  if (!retained.size && $('message').dataset.kind === 'recovery') message('')
   $('retained').replaceChildren(...Array.from(retained, ([key, value]) => {
     const row = el('article', key)
     row.append(el('pre', pretty(value)))
@@ -776,7 +778,8 @@ function accept(frame) {
   render()
   if (reset) {
     presence()
-    if (retained.size) message('This tab has retained input. Acquire a lease to compare it.')
+    if (retained.size && $('message').hidden)
+      message('This tab has retained input. Acquire a lease to compare it.', 'recovery')
   }
   if (tab === 'source' && changed) attempt(refresh)()
 }
