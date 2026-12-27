@@ -232,6 +232,13 @@ async function namedEditors(browser) {
   await reload()
   await first.frame.getByText('New heading', { exact: true }).first().waitFor()
   await a.locator('#status').getByText('Preview · Ready').waitFor()
+  // Navigating inside the frame leaves its src attribute pointing at slide 2.
+  await first.frame.locator('body').evaluate(() => {
+    history.replaceState(history.state, '', '1')
+    location.reload()
+  })
+  await first.frame.getByText('Shared revision', { exact: true }).first().waitFor()
+  await a.locator('#status').getByText('Preview · Ready').waitFor({ timeout: 5000 })
   await a.route('http://' + listen + '/39732/shared/2', route =>
     route.fulfill({ contentType: 'text/html', body: '<p>Reload failed</p>' }), { times: 1 })
   await reload()
