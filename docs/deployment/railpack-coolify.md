@@ -4,7 +4,7 @@
 
 Create a single-replica application from the repository root. Select the Railpack build pack and leave the install, build and start overrides empty. The [Railpack configuration](../../railpack.json) installs the frozen pnpm dependencies with lifecycle scripts disabled. The builder verifies Blood 0.0.24 against both the release checksums and a pinned Linux x86_64 or arm64 digest. Only Node, the native server, runtime scripts, editor assets and Slidev dependencies enter the runtime. The publisher checks the copy of the original lockfile shipped alongside its script.
 
-The Linux x86_64 compiler requires x86-64-v3. If the builder's loader reports that the CPU ISA level is too low, the installer runs the verified compiler under QEMU user mode with `BLOOD_CPU=generic`. This makes compilation slower and produces a native baseline x86-64 server. QEMU stays in the build stage. Builders that support v3 and arm64 builders use the compiler directly.
+Every Railpack build targets the baseline CPU for its architecture with `BLOOD_CPU=generic`, including builds on a newer machine. The Linux x86_64 compiler itself requires x86-64-v3. If the loader reports that the builder's CPU ISA level is too low, the build runs the verified compiler under QEMU user mode with three workers and runs Clang natively. QEMU stays in the build stage. Allow extra time and several GiB of free memory for a cold build on these hosts. Arm64 and v3-capable builders run the compiler directly.
 
 | Setting | Value |
 | --- | --- |
