@@ -1,0 +1,23 @@
+# Only send the build inputs, excluding local state even inside included trees.
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!apps/source-poc/preview-policy.mjs
+!apps/structured-poc/package.json
+!apps/structured-poc/fixtures/**
+!blood/**
+
+**/.git
+**/.celld
+**/.agents
+**/.env*
+**/.dev.vars
+**/.npmrc
+**/node_modules
+**/.nuxt
+**/.output
+**/.svelte-kit
+**/.blood
+**/target
+**/*.log
