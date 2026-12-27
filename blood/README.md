@@ -11,7 +11,7 @@ blood check
 blood lint
 mkdir -p target
 blood build server.main -o target/live
-node --test scripts/s3-helper.test.mjs scripts/preview-proxy.test.mjs scripts/supervise.test.mjs
+node --test scripts/*.test.mjs
 # Only the smoke suite needs Playwright and Chromium.
 # When run as root, the permission test uses Linux setpriv to drop read overrides.
 npm install --prefix "$PWD" --no-save --no-package-lock playwright-core@1.66.1

@@ -49,7 +49,7 @@ export function sample(serverPid, root = '/sys/fs/cgroup', proc = '/proc') {
   }
 }
 
-export function logResources(serverPid, seconds) {
+export function logResources(serverPid, seconds, readSample = sample) {
   if (!seconds || seconds === '0' || !serverPid) return
   const interval = Number(seconds)
   if (!Number.isInteger(interval) || interval < 5 || interval > 3600) {
@@ -57,12 +57,15 @@ export function logResources(serverPid, seconds) {
     return
   }
   const timer = setInterval(() => {
-    const stats = sample(serverPid)
-    if (stats) console.error('live-resources', JSON.stringify({ uptime_ms: Math.round(performance.now()), ...stats }))
-    else {
-      console.error('Resource logging disabled. A private cgroup v2 mount is required.')
-      clearInterval(timer)
-    }
+    try {
+      const stats = readSample(serverPid)
+      if (stats) {
+        console.error('live-resources', JSON.stringify({ uptime_ms: Math.round(performance.now()), ...stats }))
+        return
+      }
+    } catch { /* Diagnostics must not interrupt the supervised services. */ }
+    clearInterval(timer)
+    console.error('Resource logging disabled. Check the private cgroup v2 mount and server process.')
   }, interval * 1000)
   timer.unref()
 }

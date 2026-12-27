@@ -61,3 +61,32 @@ test('sampling defaults off, rejects unsafe intervals and never keeps the servic
   assert.deepEqual(schedule.mock.calls.map(c => c.arguments[1]), [5000, 3600000])
   assert.equal(unref.mock.callCount(), 2)
 })
+
+test('timer logs a timed sample then stops safely when counters are unavailable', t => {
+  const timer = { unref() {} }
+  const schedule = t.mock.method(globalThis, 'setInterval', () => timer)
+  const cancel = t.mock.method(globalThis, 'clearInterval', () => {})
+  const log = t.mock.method(console, 'error', () => {})
+  let reading = { cpu_usec: 432, previews: 1 }
+  logResources(100, '5', pid => {
+    assert.equal(pid, 100)
+    return reading
+  })
+  const tick = schedule.mock.calls[0].arguments[0]
+  tick()
+  assert.equal(cancel.mock.callCount(), 0)
+  const [label, json] = log.mock.calls[0].arguments
+  assert.equal(label, 'live-resources')
+  const { uptime_ms, ...stats } = JSON.parse(json)
+  assert(Number.isInteger(uptime_ms) && uptime_ms >= 0)
+  assert.deepEqual(stats, reading)
+  reading = null
+  tick()
+  assert.deepEqual(cancel.mock.calls[0].arguments, [timer])
+  assert.match(log.mock.calls[1].arguments[0], /logging disabled/)
+  logResources(100, '10', () => { throw Error('private data') })
+  schedule.mock.calls[1].arguments[0]()
+  assert.equal(cancel.mock.callCount(), 2)
+  assert.equal(log.mock.callCount(), 3)
+  assert(!JSON.stringify(log.mock.calls.map(c => c.arguments)).includes('private data'))
+})
