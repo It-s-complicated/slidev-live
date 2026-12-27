@@ -51,7 +51,10 @@ priv fn each_piece(d: Document, emit: (str) -> () from { emit }) {
             let title = std.json.encode(d.deck.title).replace("-", "\\u002d")
             emit("theme: ${d.deck.theme.name()}\ntitle: ${title}\n")
         }
-        emit("layout: ${layout.name()}\nbackground: none\n---\n\n")
+        // Both cover themes interpret a nonempty string like "none" as an
+        // image URL. A quoted empty string also overrides Seriph's remote default.
+        let background = if layout == .Cover { "''" } else { "none" }
+        emit("layout: ${layout.name()}\nbackground: $background\n---\n\n")
         let slots: Vec<Slot> = [.Default, .Right]
         for slot in slots {
             if !layout.has_slot(slot) { continue }

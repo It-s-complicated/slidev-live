@@ -74,6 +74,17 @@ test "render matches the Node proof of concept byte for byte" {
     assert domain.render(review()) == POC_OUTPUT
 }
 
+test "cover layouts explicitly disable image backgrounds for both themes" {
+    for theme in [domain.Theme.Default, domain.Theme.Seriph] {
+        let d = domain.starter_document("Cover")
+        d.deck.theme = theme
+        assert domain.render(d).contains("layout: cover\nbackground: ''\n")
+        d.deck.default_layout = .Cover
+        d.slides[0].layout = .None
+        assert domain.render(d).contains("layout: cover\nbackground: ''\n")
+    }
+}
+
 test "render ignores versions and is stable across an encode round trip" {
     let state = domain.State.create(review())?
     let again = std.json.decode<domain.State>(std.json.encode(state))?
