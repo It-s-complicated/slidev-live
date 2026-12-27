@@ -1,7 +1,7 @@
 namespace preview
 
 @derive(std.Json, Eq, Show, Copy)
-pub enum State { Stopped, Starting, Ready, Error, PortInUse }
+pub enum State { Stopped, Waiting, Starting, Ready, Error, PortInUse }
 
 @derive(std.Json, Eq, Show)
 pub struct Status {
@@ -49,6 +49,12 @@ priv fn allocate(s: Supervisor) -> Option<u64> {
     s.retiring.for_each { _, port => let _ = used.insert(port) }
     for p in s.config.first..=s.config.last { if !used.contains(p) && !s.occupied.contains(p) { return .Some(p) } }
     .None
+}
+
+/// Unassigned decks can wait for capacity without retaining a queue of deck IDs.
+pub fn Supervisor.full(s: Supervisor) -> bool {
+    s.config.enabled && s.active.len() + s.retiring.len() + s.occupied.len() >= s.config.last - s.config.first + 1
+        && allocate(s).is_none()
 }
 
 priv fn transition(mut c: Child, state: State, mut serial: u64, now: u64) {
@@ -117,7 +123,7 @@ needs { preview.runner.PreviewHost, std.sys.Fs, storage.LocalStore, storage.Remo
     let c = match move s.active.remove(name) {
         .Some(old) => move old,
         .None => {
-            let .Some(port) = allocate(s) else { return Status { preview_state: .Error } }
+            let .Some(port) = allocate(s) else { return Status { preview_state: .Waiting } }
             let url = s.config.template.replace("{port}", "$port").replace("{id}", name)
             Child { port, status: Status { url } }
         }
