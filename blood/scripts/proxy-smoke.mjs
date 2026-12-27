@@ -61,6 +61,19 @@ async function namedEditors(browser) {
   const open = async () => {
     const page = await context.newPage()
     page.on('pageerror', e => errors.push(e))
+    // Drop only the editor stream. The bearer, server and second editor stay live.
+    await page.addInitScript(() => {
+      if (window !== top) return
+      const request = window.fetch
+      window.fetch = (url, options) => {
+        if (typeof url === 'string' && url.endsWith('/events')) {
+          const connection = new AbortController()
+          window.interruptEvents = () => connection.abort()
+          options = { ...options, signal: AbortSignal.any([connection.signal, options.signal]) }
+        }
+        return request(url, options)
+      }
+    })
     const messages = []
     page.on('websocket', ws => {
       if (ws.url().startsWith('ws://' + listen + '/39732/'))
@@ -127,6 +140,54 @@ async function namedEditors(browser) {
   await b.locator('#people').getByText('Fabian').waitFor({ state: 'hidden', timeout: 3000 })
   assert.deepEqual(errors, [])
   console.log('PASS dirty title preserved and clean switch released lease and removed old presence')
+
+  // Both tabs now have the same display name, but different capabilities.
+  await b.locator('#notes').getByText('Acquire lease').click()
+  await b.locator('#notes textarea:not([readonly])').waitFor()
+  await a.locator('#entry').getByText('Acquire lease').click()
+  await a.locator('#entry textarea:not([readonly])').waitFor()
+  await a.evaluate(() => {
+    const field = document.querySelector('#entry textarea')
+    field.value = '# Interrupted draft'
+    field.dispatchEvent(new Event('input'))
+    window.interruptEvents()
+  })
+  await a.locator('#status').getByText('Reconnecting…').waitFor()
+  await a.locator('#entry').getByText('Acquire lease').click({ timeout: 6000 })
+  await a.locator('#entry pre').filter({ hasText: 'Interrupted draft' }).waitFor()
+  assert.equal(await a.locator('#entry textarea').inputValue(), '# Shared revision')
+  await a.getByText('Use accepted content').click()
+  await b.locator('#entry .tag').getByText('Alex').waitFor()
+  let renewalStatus
+  const dropRenewal = async route => {
+    if (!route.request().postDataJSON()?.renew) return route.continue()
+    // The server extended the lease but the client never received the response.
+    const response = await route.fetch()
+    renewalStatus = response.status()
+    await route.abort()
+  }
+  await a.route('**/commands', dropRenewal)
+  await b.locator('#entry').getByText('Available').waitFor({ timeout: 8000 })
+  await a.unroute('**/commands', dropRenewal)
+  assert.equal(renewalStatus, 200)
+  await a.locator('#entry').getByText('Acquire lease').click()
+  await a.locator('#entry textarea:not([readonly])').waitFor()
+  await a.reload({ waitUntil: 'domcontentloaded' })
+  await a.locator('#user:enabled').waitFor()
+  await b.locator('#entry').getByText('Available').waitFor({ timeout: 3000 })
+  await a.locator('#people').getByText('Alex').waitFor()
+  await b.locator('#people').getByText('Alex').waitFor()
+  for (const page of [a, b]) assert.equal(await page.locator('#people .tag').count(), 2)
+  await a.close()
+  await b.locator('#people').getByText('Alex').waitFor({ state: 'hidden', timeout: 3000 })
+  assert(await b.locator('#notes textarea').isEditable())
+  await b.locator('#notes textarea').fill('Still my lease')
+  await b.locator('#notes').getByText('Save & finish').click()
+  await b.locator('#notes').getByText('Available').waitFor()
+  assert.equal(await b.locator('#notes textarea').inputValue(), 'Still my lease')
+  assert.deepEqual(errors, [])
+  await context.close()
+  console.log('PASS reconnect retained input, reload and close cleared only the departed session')
 }
 
 async function exercise(stall, adhoc = false) {
