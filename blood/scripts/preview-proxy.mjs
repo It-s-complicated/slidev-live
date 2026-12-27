@@ -22,7 +22,7 @@ export function previewOrigin(template, editorOrigin) {
   return origin
 }
 
-// Keep in sync with web.valid_proxy. Require exactly one identity on both paths.
+// Keep in sync with web.valid_proxy. Proxy mode requires one identity on both paths.
 const unsafe = new Set(['host', 'origin', 'cookie', 'authorization', 'referer', 'user-agent', 'accept',
   'content-type', 'content-length', 'connection', 'transfer-encoding', 'accept-language', 'accept-encoding',
   'upgrade', 'sec-websocket-key', 'sec-fetch-site', 'forwarded', 'x-forwarded-for'])
@@ -32,10 +32,12 @@ export function config(env) {
   if (extra !== undefined || !isIPv4(host) || first > last || (listen >= first && listen <= last))
     throw Error('Invalid preview listener or port range')
   const identity = (env.TRUST_PROXY_HEADER ?? '').toLowerCase()
+  const adhoc = env.ADHOC_USERS === '1'
+  if (identity && adhoc) throw Error('ADHOC_USERS=1 and TRUST_PROXY_HEADER are mutually exclusive')
   if (identity) {
     validateHeaderName(env.TRUST_PROXY_HEADER)
     if (unsafe.has(identity)) throw Error('Unsafe identity header')
-  } else if (host !== '127.0.0.1') throw Error('Public preview listener requires a trusted identity header')
+  } else if (host !== '127.0.0.1' && !adhoc) throw Error('Public preview listener requires TRUST_PROXY_HEADER or ADHOC_USERS=1')
   const origin = env.PREVIEW_ORIGIN
   if (!canonicalOrigin(origin)) throw Error('Invalid PREVIEW_ORIGIN')
   return { host, listen, first, last, identity, origin }
@@ -58,7 +60,7 @@ function reject(socket, status) {
   socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
 }
 
-function responseHeaders(headers) {
+function endToEndHeaders(headers) {
   const omit = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
     'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade'])
   for (const name of (headers.connection ?? '').split(',')) omit.add(name.trim().toLowerCase())
@@ -96,7 +98,8 @@ function forward(cfg, req, res, head) {
   const headers = { host: '127.0.0.1:' + port }
   const names = ws ? ['origin', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol', 'sec-websocket-extensions']
     : ['accept', 'accept-encoding', 'if-none-match', 'if-modified-since', 'range', 'sec-fetch-dest']
-  for (const name of names) if (req.headers[name] && name !== cfg.identity) headers[name] = req.headers[name]
+  const incoming = endToEndHeaders(req.headers)
+  for (const name of names) if (incoming[name] && name !== cfg.identity) headers[name] = incoming[name]
   if (ws) Object.assign(headers, { connection: 'Upgrade', upgrade: 'websocket' })
   const upstream = request({ host: '127.0.0.1', port, path: req.url, method: req.method, headers, agent: false })
   upstream.setTimeout(30000, () => upstream.destroy())
@@ -108,7 +111,7 @@ function forward(cfg, req, res, head) {
       return fail(502)
     }
     reply.on('error', () => res.destroy())
-    res.writeHead(reply.statusCode, responseHeaders(reply.headers))
+    res.writeHead(reply.statusCode, endToEndHeaders(reply.headers))
     reply.pipe(res)
   })
   upstream.once('upgrade', (reply, peer, pending) => {
@@ -122,7 +125,7 @@ function forward(cfg, req, res, head) {
     peer.setTimeout(0)
     res.setTimeout(300000, () => res.destroy())
     res.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n')
-    const headers = responseHeaders(reply.headers)
+    const headers = endToEndHeaders(reply.headers)
     for (const name of ['sec-websocket-accept', 'sec-websocket-protocol', 'sec-websocket-extensions'])
       if (headers[name]) res.write(name + ': ' + headers[name] + '\r\n')
     res.write('\r\n')

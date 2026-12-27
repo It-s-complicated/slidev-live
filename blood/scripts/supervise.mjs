@@ -3,13 +3,45 @@ import { spawn } from 'node:child_process'
 import { readdirSync, readFileSync } from 'node:fs'
 import { config, previewOrigin } from './preview-proxy.mjs'
 
-const { PREVIEW_PROXY_LISTEN, PREVIEW_PORT_START, PREVIEW_PORT_END, TRUST_PROXY_HEADER,
+const { PREVIEW_PROXY_LISTEN, PREVIEW_PORT_START, PREVIEW_PORT_END, TRUST_PROXY_HEADER, ADHOC_USERS,
   PREVIEW_URL_TEMPLATE, PUBLIC_ORIGIN } = process.env
+const args = process.argv.slice(2)
+
+function invalid(message) {
+  console.error(message)
+  process.exit(2)
+}
+
+// Match the native CLI's argument boundaries, including values that look like flags.
+function checkAccess(args) {
+  const flags = new Map()
+  for (let i = 0; i < args.length; i++) {
+    const key = args[i]
+    if (!key.startsWith('--') || key.includes('=') || flags.has(key)) invalid('Invalid or duplicate Blood option: ' + key)
+    if (['--allow-adhoc-users', '--public-viewers', '--no-preview'].includes(key)) flags.set(key, true)
+    else {
+      if (++i === args.length) invalid('Missing value for ' + key)
+      flags.set(key, args[i])
+    }
+  }
+  const header = flags.get('--trust-proxy-header')
+  const adhoc = flags.has('--allow-adhoc-users')
+  if ((TRUST_PROXY_HEADER && ADHOC_USERS === '1') || (adhoc && header !== undefined))
+    invalid('ADHOC_USERS=1 and TRUST_PROXY_HEADER are mutually exclusive')
+  if (adhoc !== (ADHOC_USERS === '1') || header === '' || header?.toLowerCase() !== (TRUST_PROXY_HEADER || undefined)?.toLowerCase())
+    invalid('Blood --allow-adhoc-users and --trust-proxy-header must match ADHOC_USERS and TRUST_PROXY_HEADER')
+  if (flags.get('--listen')?.startsWith('0.0.0.0:')) {
+    if (!header && !adhoc) invalid('Public Blood listener requires TRUST_PROXY_HEADER or ADHOC_USERS=1')
+    if (!(flags.get('--public-origin') ?? PUBLIC_ORIGIN)) invalid('Public Blood listener requires PUBLIC_ORIGIN')
+  }
+}
+
+checkAccess(args)
 const proxyEnv = {
-  PREVIEW_PROXY_LISTEN, PREVIEW_PORT_START, PREVIEW_PORT_END, TRUST_PROXY_HEADER,
+  PREVIEW_PROXY_LISTEN, PREVIEW_PORT_START, PREVIEW_PORT_END, TRUST_PROXY_HEADER, ADHOC_USERS,
   PREVIEW_ORIGIN: previewOrigin(PREVIEW_URL_TEMPLATE, PUBLIC_ORIGIN),
 }
-config(proxyEnv) // Reject bad public configuration before either listener starts.
+try { config(proxyEnv) } catch (error) { invalid(error.message) }
 const timeout = Number(process.env.SUPERVISOR_SHUTDOWN_MS ?? 15000)
 if (!Number.isInteger(timeout) || timeout < 1 || timeout > 45000) throw Error('Invalid SUPERVISOR_SHUTDOWN_MS')
 
@@ -67,4 +99,4 @@ function launch(command, args, env) {
 }
 
 launch(process.execPath, ['scripts/preview-proxy.mjs'], proxyEnv)
-launch('target/live', process.argv.slice(2), process.env)
+launch('target/live', args, process.env)

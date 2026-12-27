@@ -106,3 +106,16 @@ iframe { width: 100%; height: 100%; border: 0 }
 #revisions .row { padding: 8px 0; border-top: 1px solid var(--line); margin: 0 }
 #revisions a { margin-left: auto }
 #revisions button { padding: 4px 8px }
+#user, #identity { max-width: min(22rem, 100%); overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+#user { color: var(--accent); background: var(--wash); border-color: #9accc1; border-radius: 20px; padding-inline: 14px }
+#picker { width: min(390px, 92vw); color: inherit; border: 1px solid var(--line); border-radius: 14px; padding: 20px; box-shadow: 0 15px 50px #102e4226 }
+#picker::backdrop { background: #102e4240 }
+#picker h2 { font-size: 17px }
+#closePicker { border: 0; font-size: 20px; padding: 0 6px }
+#users { max-height: 32vh; overflow: auto }
+#users button { overflow-wrap: anywhere }
+#users [aria-current] { opacity: 1; border-color: var(--accent) }
+#join { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 16px }
+#join label { display: block; margin: 0 0 5px }
+#newUser { flex: 1 }
+#pickerError:not(:empty) { margin-top: 12px; color: #983522 }

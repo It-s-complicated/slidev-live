@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { createServer } from 'node:http'
 import { buffer } from 'node:stream/consumers'
@@ -60,7 +60,8 @@ const env = { PATH: process.env.PATH, TMPDIR: tmp, S3_ENDPOINT: 'http://127.0.0.
   AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test', AWS_REGION: 'test', CELLD_BUCKET: 's3://mock' }
 let child
 const localEnv = { PATH: env.PATH, TMPDIR: tmp }
-async function start({ data = 'data', runner, builder, publicViewers, proxy = false, remote = true, disposable = false } = {}) {
+async function start({ data = 'data', runner, builder, publicViewers, proxy = false, remote = true, disposable = false,
+  publicOrigin, dropReadOverride, stderr } = {}) {
   const args = ['--listen', '127.0.0.1:39720', '--data-dir', tmp + '/' + data,
     '--preview-port-start', '39721', '--preview-port-end', '39722']
   args.push('--artifacts-dir', tmp + '/' + data + '-artifacts')
@@ -70,7 +71,14 @@ async function start({ data = 'data', runner, builder, publicViewers, proxy = fa
   if (runner === 'off') args.push('--no-preview')
   else if (runner) args.push('--slidev-runner', runner)
   if (proxy) args.push('--trust-proxy-header', 'X-User', '--public-origin', origin)
-  child = spawn(binary, args, { env: remote ? env : localEnv, stdio: 'inherit' })
+  if (publicOrigin) args.push('--public-origin', publicOrigin)
+  // Root otherwise bypasses mode 000. Keep the same UID and access to the test workspace.
+  const command = dropReadOverride && process.getuid() === 0
+    ? ['setpriv', '--bounding-set=-dac_override,-dac_read_search', '--', binary] : [binary]
+  child = spawn(command[0], [...command.slice(1), ...args], {
+    env: remote ? env : localEnv, stdio: ['inherit', 'inherit', stderr ? 'pipe' : 'inherit'],
+  })
+  if (stderr) child.stderr.setEncoding('utf8').on('data', chunk => stderr.push(chunk))
   for (let i = 0; i < 80; i++) {
     await sleep(50)
     assert.equal(child.exitCode, null)
@@ -129,6 +137,10 @@ try {
     ['--data-dir', tmp + '/work', '--workspace-dir', tmp + '/alias'],
     ['--workspace-dir', tmp + '/work', '--artifacts-dir', tmp + '/alias/build'],
     ['--data-dir', tmp + '/db', '--artifacts-dir', tmp + '/db/r'],
+    ['--listen', '0.0.0.0:39720', '--allow-adhoc-users'],
+    ['--listen', '0.0.0.0:39720', '--public-origin', origin],
+    ['--listen', '0.0.0.0:39720', '--allow-adhoc-users', '--public-origin', origin + '/'],
+    ['--allow-adhoc-users', '--trust-proxy-header', 'X-User', '--public-origin', origin],
     ['--listen', '127.0.0.1:3045'], ['--trust-proxy-header', 'Host', '--public-origin', origin],
     ['--trust-proxy-header', 'X User', '--public-origin', origin], ['--public-origin', 'https://bad.example/path'],
   ]) assert.equal(spawnSync(binary, flags, { env, timeout: 2000 }).status, 2, flags.join(' '))
@@ -140,7 +152,29 @@ try {
   await writeFile(tmp + '/pnpm-workspace.yaml', 'packages: [work/*]\n')
   occupied.listen(39721, '127.0.0.1')
   await once(occupied, 'listening')
+  await start({ runner: 'off' })
+  const users = async () => (await api('users')).json()
+  assert.deepEqual(await users(), { mode: 'adhoc', users: [] })
+  const anonymous = await fetch(origin + '/api/sessions', { method: 'POST', headers: { origin } })
+  assert.equal(anonymous.status, 201)
+  assert.match((await anonymous.json()).owner, /^Editor [a-f0-9]{5}$/)
+  for (const name of ['', ' ', 'a,b', 'a\nb', 'a\tb', 'a'.repeat(41), null, 1, {}])
+    await api('sessions', null, { name }, 400)
+  assert.deepEqual(await users(), { mode: 'adhoc', users: [] })
+  const named = async name => (await api('sessions', null, { name }, 201)).json()
+  assert.equal((await named('  Zoë  ')).owner, 'Zoë')
+  const [same, other] = await Promise.all([named('ZOË'), named('Alex')])
+  assert.equal(same.owner, 'Zoë')
+  assert.notEqual(same.token, other.token)
+  const roster = await users()
+  assert.deepEqual(roster.users.toSorted(), ['Alex', 'Zoë'])
+  assert.deepEqual(await readdir(tmp + '/data'), ['users.json'])
+  assert.deepEqual(JSON.parse(await readFile(tmp + '/data/users.json', 'utf8')), roster.users)
+  assert.equal((await stat(tmp + '/data/users.json')).mode & 0o777, 0o600)
+  await stop('SIGTERM')
   await start()
+  assert.deepEqual(await users(), roster)
+  console.log('PASS loopback anonymous and named users, validation, concurrent writes and restart without any deck or remote access')
   assert.equal(calls.length, 0)
   assert.deepEqual(await (await fetch(origin + '/healthz')).json(), { ok: true })
   assert.match(await (await fetch(origin + '/p/demo?slide=1&tab=edit')).text(), /Acquire lease|Content library/)
@@ -209,7 +243,12 @@ try {
   await start({ data: 'cold', runner: 'off', proxy: true })
   await api('sessions', null, {}, 401)
   const headers = { 'X-User': 'Ada' }
-  const user = await (await api('sessions', null, {}, 201, headers)).json()
+  await api('users', null, null, 401)
+  assert.deepEqual(await (await api('users', null, null, 200, headers)).json(), { mode: 'proxy', user: 'Ada' })
+  const user = await (await api('sessions', null, { name: 'Spoof' }, 201, headers)).json()
+  assert.equal(user.owner, 'Ada')
+  const malformed = await fetch(origin + '/api/sessions', { method: 'POST', headers: { ...headers, origin }, body: '{' })
+  assert.equal((await malformed.json()).owner, 'Ada')
   await api('p/demo/snapshot', user, null, 401, { 'X-User': 'Other' })
   const cold = await (await api('p/demo/snapshot', user, null, 200, headers)).json()
   assert.equal(cold.view.state.rev, 3)
@@ -266,14 +305,100 @@ try {
   await largeDeck(await session())
   await stop('SIGTERM')
   assert.deepEqual(await workspaces(), [])
+  await plainHttpEditor()
   await slowPreview()
   await publications()
+  await damagedRosters()
   await publicationFaults()
 } finally {
   occupied.close()
   if (child?.exitCode === null) await stop('SIGTERM')
   store.close()
   await rm(tmp, { recursive: true, force: true })
+}
+
+async function plainHttpEditor() {
+  const { chromium } = await import('playwright-core')
+  const publicOrigin = 'http://editor.test:39720'
+  await start({ data: 'plain', runner: 'off', remote: false, publicOrigin })
+  // A directory cannot be atomically replaced by a file, even as root.
+  const path = tmp + '/plain/users.json'
+  await mkdir(path, { recursive: true })
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH,
+    args: ['--no-proxy-server', '--host-resolver-rules=MAP editor.test 127.0.0.1'] })
+  try {
+    const page = await browser.newPage({ storageState: { cookies: [], origins: [
+      { origin: publicOrigin, localStorage: [{ name: 'slidev:displayName', value: 'Ada' }] },
+    ] } })
+    page.setDefaultTimeout(10000)
+    const sessions = [], ids = [], errors = []
+    page.on('pageerror', e => errors.push(e))
+    page.on('response', res => {
+      if (res.request().method() !== 'POST') return
+      const body = res.request().postDataJSON()
+      if (res.url().endsWith('/api/sessions')) sessions.push([body, res.status()])
+      if (body.op_id || body.submit) ids.push(body.op_id ?? body.submit.op_id)
+    })
+    await page.goto(publicOrigin + '/p/plain')
+    assert.deepEqual(await page.evaluate(() => [isSecureContext, typeof crypto.randomUUID]), [false, 'undefined'])
+    await page.locator('#user:enabled').filter({ hasText: /Editor [a-f0-9]{5}/ }).waitFor()
+    await page.locator('#rosterWarning').filter({ hasText: /edit anonymously/ }).waitFor()
+    assert.equal(await page.evaluate(() => localStorage.getItem('slidev:displayName')), 'Ada')
+    await page.locator('#title').fill('Edited anonymously')
+    await page.locator('#saveTitle').click()
+    await page.locator('#status').getByText('Accepted rev 2').waitFor()
+    assert.deepEqual(sessions, [[{ name: 'Ada' }, 503], [{}, 201]])
+    assert.equal(new Set(ids).size, 2)
+    for (const id of ids) assert.match(id, /^x[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    await rm(path, { recursive: true })
+    // A generic outage must retry the same name, never silently change identity.
+    await page.route('**/api/sessions', route => route.fulfill({ status: 503 }), { times: 1 })
+    await page.reload()
+    await page.locator('#user:enabled').filter({ hasText: 'Ada' }).waitFor()
+    assert.deepEqual(sessions.slice(2), [[{ name: 'Ada' }, 503], [{ name: 'Ada' }, 201]])
+    assert(await page.locator('#rosterWarning').isHidden())
+    assert.equal(await page.locator('#title').inputValue(), 'Edited anonymously')
+    assert.deepEqual(errors, [])
+    console.log('PASS plain HTTP Chromium UUIDv4 creation and editing, anonymous fallback, warning and saved name recovery')
+  } finally { await browser.close() }
+  await stop('SIGTERM')
+}
+
+async function damagedRosters() {
+  const path = tmp + '/publishing/users.json'
+  const backup = path + '.corrupt'
+  for (const [contents, fault] of [['["truncated"', 'invalid'], ['["a","A"]', 'invalid'], ['[""]', 'invalid'],
+    ['[null]', 'existing backup'], ['["Private"]', 'denied']]) {
+    await writeFile(path, contents)
+    if (fault === 'existing backup') await writeFile(backup, 'previous')
+    if (fault === 'denied') await chmod(path, 0)
+    const stderr = []
+    await start({ data: 'publishing', runner: 'off', stderr, dropReadOverride: fault === 'denied' })
+    assert.deepEqual(await (await fetch(origin + '/healthz')).json(), { ok: true })
+    assert.deepEqual(await (await api('users')).json(), { mode: 'adhoc', users: [] })
+    const user = await (await api('sessions', null, {}, 201)).json()
+    assert.match(user.owner, /^Editor /)
+    assert((await (await api('p/show/snapshot', user)).json()).view.state.rev >= 2)
+    assert.match(await (await fetch(origin + '/v/show/1')).text(), /slidev:version/)
+    if (fault === 'invalid') {
+      await api('sessions', null, { name: 'Lin' }, 201)
+      assert.equal(await readFile(backup, 'utf8'), contents)
+      assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), ['Lin'])
+    } else {
+      const error = await (await api('sessions', null, { name: 'Lin' }, 503)).json()
+      assert.equal(error.code, 'roster')
+      if (fault === 'denied') {
+        assert.equal((await stat(path)).mode & 0o777, 0)
+        await chmod(path, 0o600)
+        await assert.rejects(stat(backup), { code: 'ENOENT' })
+      } else assert.equal(await readFile(backup, 'utf8'), 'previous')
+      assert.equal(await readFile(path, 'utf8'), contents)
+    }
+    await stop('SIGTERM')
+    assert.match(stderr.join(''), fault === 'denied' ? /Cannot read .*users\.json.*Permission denied/ : /Invalid roster .*users\.json/)
+    await rm(backup, { force: true })
+  }
+  console.log('PASS damaged and permission-denied rosters preserve files, health, anonymous deck access and published viewer')
 }
 
 async function largeDeck(session) {
@@ -366,8 +491,21 @@ async function browserChecks(moved) {
         assert.equal(await field.inputValue(), text)
       }
     }
-    assert.deepEqual(errors, [])
     console.log('PASS Chromium canonical links, active lease acceptance, dirty compare and retained save')
+    await page.locator('#add').click()
+    await page.locator('#index').getByText('2 / 2').waitFor()
+    const roster = Promise.withResolvers()
+    await page.route('**/api/users', async route => { await roster.promise; await route.continue() })
+    await Promise.all([
+      page.waitForRequest('**/api/users'),
+      page.goto(origin + '/p/lease?slide=2', { waitUntil: 'domcontentloaded' }),
+    ])
+    await page.locator('#index').getByText('2 / 2').waitFor()
+    await page.locator('#user:enabled').waitFor()
+    assert(await page.locator('#picker').isHidden())
+    roster.resolve()
+    assert.deepEqual(errors, [])
+    console.log('PASS Chromium opens slide 2 without waiting for roster or user selection')
   } finally { await browser.close() }
 }
 

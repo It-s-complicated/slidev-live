@@ -34,7 +34,7 @@ needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net,
 priv fn overlap(a: str, b: str) -> bool { a == "/" || b == "/" || a == b || a.starts_with("$b/") || b.starts_with("$a/") }
 
 priv fn invalid() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Check --listen 127.0.0.1:3040, --data-dir, --workspace-dir, --artifacts-dir, --slidev-build, --public-viewers, --preview-port-start/end, --preview-url-template, --slidev-runner, --s3-helper, --default-deck, --trust-proxy-header and --public-origin")
+    std.sys.Stdio.eprintln("Check --listen 127.0.0.1:3040, --data-dir, --workspace-dir, --artifacts-dir, --slidev-build, --public-viewers, --preview-port-start/end, --preview-url-template, --slidev-runner, --s3-helper, --default-deck, --trust-proxy-header or --allow-adhoc-users, and --public-origin")
     2
 }
 
@@ -45,6 +45,7 @@ pub fn main() -> u8 {
         let names: Vec<str> = ["listen", "data-dir", "artifacts-dir", "slidev-build", "workspace-dir", "preview-port-start", "preview-port-end", "preview-url-template", "slidev-runner", "s3-helper", "trust-proxy-header", "default-deck", "public-origin"]
         let i: u64 = 0
         while i < args.len() {
+            if args[i] == "--allow-adhoc-users" { opts.insert("allow-adhoc-users", "yes"); i += 1; continue }
             if args[i] == "--public-viewers" { opts.insert("public-viewers", "yes"); i += 1; continue }
             if args[i] == "--no-preview" { opts.insert("slidev-runner", "off"); i += 1; continue }
             if !args[i].starts_with("--") || i + 1 >= args.len() { return invalid() }
@@ -52,6 +53,11 @@ pub fn main() -> u8 {
             if !names.contains(key) { return invalid() }
             opts.insert(key, args[i + 1].clone())
             i += 2
+        }
+        let adhoc = opts.contains("allow-adhoc-users")
+        if adhoc && opts.contains("trust-proxy-header") {
+            std.sys.Stdio.eprintln("--allow-adhoc-users and --trust-proxy-header are mutually exclusive")
+            return 2
         }
         let data = std.sys.Fs.resolve(opts.get_cloned("data-dir") ?? "target/authority") catch { std.sys.IoError { .. } => return invalid() }
         let disposable = !opts.contains("workspace-dir")
@@ -86,7 +92,7 @@ pub fn main() -> u8 {
         if listen.len() != 2 || domain.PresentationId.parse(deck) is .None { return invalid() }
         let addr: u32 = match listen[0] {
             "127.0.0.1" | "localhost" => 2130706433,
-            "0.0.0.0" if proxy != "" => 0,
+            "0.0.0.0" if origin != "" && (proxy != "" || adhoc) => 0,
             _ => return invalid(),
         }
         if (opts.contains("trust-proxy-header") && proxy == "") || (opts.contains("public-origin") && origin == "") || !web.valid_proxy(proxy, origin) { return invalid() }
@@ -103,7 +109,7 @@ pub fn main() -> u8 {
             }
         }
         let cfg = web.Config {
-            port: port.to_u16(), addr, proxy, origin, default_deck: deck, remote,
+            port: port.to_u16(), addr, proxy, origin, data_dir: data.clone(), default_deck: deck, remote,
             artifacts: publish.Config { dir: dir.clone(), remote }, public_viewers: opts.contains("public-viewers"),
             preview: preview.Config { first, last, template, enabled: runner != "off" },
             actor: actor.Config { workspace_dir: workspace.clone(), artifacts_dir: dir },

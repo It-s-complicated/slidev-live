@@ -590,6 +590,22 @@ priv fn release_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, target: 
     s.emit(.LeasesChanged)
 }
 
+/// Drop only this session's ephemeral state on a user switch. Never wake a cold deck.
+pub fn Runtime.leave(rt: Runtime, id: str, session: str) needs { Events } fails { Error } {
+    let e = enter(rt, id)?
+    defer put_back(rt, move e)
+    e.slot.with_mutex { mut s =>
+        if !s.is_hot() { return }
+        let leases = s.cells[0].kernel.leases.held.len()
+        let people = s.cells[0].kernel.presence.len()
+        s.cells[0].kernel.leases.held.retain { l => l.session != session }
+        s.cells[0].kernel.presence.retain { p => p.session != session }
+        if leases != s.cells[0].kernel.leases.held.len() { s.emit(.LeasesChanged) }
+        if people != s.cells[0].kernel.presence.len() { s.emit(.PresenceChanged) }
+    }
+    deliver(e)
+}
+
 /// A presence heartbeat. It also keeps the presentation in memory.
 pub fn Runtime.touch(rt: Runtime, id: str, session: str, name: str, slide: Option<str>) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
     let e = enter(rt, id)?
