@@ -42,7 +42,7 @@ test "ports stay exclusive until idle teardown, crashes restart with a higher ve
         rt.create("two", "Two", "new")?
         let first = see(mut s, rt, "one")?
         assert first.preview_state == .Starting && first.url == "https://one-3041.example/{slide}"
-        assert see(mut s, rt, "two")?.preview_state == .Error
+        assert s.full() && see(mut s, rt, "two")?.preview_state == .Waiting
         s.tick()
         assert see(mut s, rt, "one")?.preview_state == .Ready
         Probe.crash()
@@ -52,7 +52,7 @@ test "ports stay exclusive until idle teardown, crashes restart with a higher ve
         assert see(mut s, rt, "one")?.preview_version > first.preview_version
         std.sys.Clock.Test.advance(std.time.seconds(121))
         s.tick()
-        assert Probe.running() == 0
+        assert Probe.running() == 0 && !s.full()
         assert see(mut s, rt, "two")?.preview_state == .Starting
     }
 }
@@ -133,7 +133,7 @@ test "an expired preview keeps its port until the host reaps the old group" {
         s.tick()
         let blocked = see(mut s, rt, "two")?
         Probe.delay_reap(false)
-        assert blocked.preview_state == .Error && Probe.running() == 0
+        assert blocked.preview_state == .Waiting && s.full() && Probe.running() == 0
         s.tick()
         assert see(mut s, rt, "two")?.url == first.url && Probe.running() == 1
     }
