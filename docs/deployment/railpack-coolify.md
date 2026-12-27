@@ -110,7 +110,9 @@ The Node helper uses path-style GET and conditional PUT under `blood-live/presen
 
 After restoring access, save a new revision in a test deck. Check that **Remote · Synced** reaches that revision, publish it and open its pinned link. This checks new writes. A healthy `/healthz` response alone does not establish that replication or publishing works.
 
-**Verify existing data separately.** The server stores its last confirmed revision locally. An unedited deck can still show **Synced** if the bucket was lost, emptied or changed. Keep both volumes and their backups. Verify each deck’s `latest` pointer, matching snapshot and published objects in RustFS. For a recovery drill, use a separate copy of the objects with empty local volumes in isolation. Open old pinned links and compare the restored content, including notes, against known revisions. Never attach a second writer to the live data.
+**Verify existing data separately.** The server stores its last confirmed revision locally. An unedited deck can still show **Synced** if the bucket was lost, emptied or changed. Keep both volumes and their backups. Verify each deck’s `latest` pointer, matching snapshot and published objects in RustFS.
+
+For a recovery drill, use a separate copy of the objects with empty local volumes in isolation. Open each deck in the editor and compare the restored draft and presenter notes with a known revision. Open older pinned links separately to check the published slides and their assets. Never attach a second writer to the live data.
 
 ## Verify
 
