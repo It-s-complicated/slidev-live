@@ -23,6 +23,7 @@ priv struct App {
     sessions: Vec<Session>,
     pending: Set<str>,
     statuses: Map<str, preview.Status>,
+    previews_full: bool = false,
 }
 
 priv fn preview_status(state: std.sync.Mutex<App>, id: domain.PresentationId, enabled: bool, watch: bool) -> preview.Status {
@@ -30,8 +31,24 @@ priv fn preview_status(state: std.sync.Mutex<App>, id: domain.PresentationId, en
     let name = id.text().to_owned()
     state.with { mut app =>
         if watch && app.pending.len() < 512 { let _ = app.pending.insert(name.clone()) }
-        app.statuses.get_cloned(name) ?? preview.Status {}
+        app.statuses.get_cloned(name) ?? preview.Status { preview_state: if app.previews_full { .Waiting } else { .Stopped } }
     }
+}
+
+test "a full preview pool reports waiting only for enabled, unassigned decks" {
+    let .Some(id) = domain.PresentationId.parse("another") else { fail std.NotFound {} }
+    let state = std.sync.Mutex.new<App>(App { sessions: [], pending: Set.new(), statuses: Map.new(), previews_full: true })
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    assert preview_status(state, id, true, true).preview_state == .Waiting
+    assert preview_status(state, id, false, false).preview_state == .Stopped
+    assert state.with { mut app => app.pending.contains("another") }
+    state.with { mut app => app.statuses.insert("another", preview.Status { preview_state: .Ready }) }
+    assert preview_status(state, id, true, false).preview_state == .Ready
+    state.with { mut app =>
+        app.previews_full = false
+        let _ = app.statuses.remove("another")
+    }
+    assert preview_status(state, id, true, false).preview_state == .Stopped
 }
 
 /// One owner handles file checks, child I/O and lifecycle. The reactor only
@@ -52,7 +69,11 @@ needs { preview.runner.PreviewHost, storage.LocalStore, storage.RemoteStore, std
             }
         }
         let statuses = sup.statuses()
-        state.with { mut app => app.statuses = move statuses }
+        let full = sup.full()
+        state.with { mut app =>
+            app.statuses = move statuses
+            app.previews_full = full
+        }
     }
 }
 

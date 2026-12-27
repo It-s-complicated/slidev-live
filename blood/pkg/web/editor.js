@@ -310,7 +310,7 @@ function renderHeader() {
     tag('Accepted rev ' + s.accepted_rev, 'good'),
     tag('Materialized rev ' + s.materialized_rev + (s.materialization_error ? ' · ' + s.materialization_error : s.ready ? '' : ' · Writing'), s.ready ? 'good' : 'warn'),
     tag('Remote · ' + sync + ' · rev ' + s.remote_synced_rev, remote && sync !== 'Synced' ? 'warn' : ''),
-    tag('Preview · ' + preview.preview_state, preview.preview_state === 'Ready' ? 'good' : preview.preview_state === 'Error' ? 'warn' : ''))
+    tag('Preview · ' + preview.preview_state, preview.preview_state === 'Ready' ? 'good' : ['Waiting', 'Error'].includes(preview.preview_state) ? 'warn' : ''))
   renderDivergence(diverged)
 }
 
@@ -699,7 +699,9 @@ function renderPreview() {
   const ready = preview.preview_state === 'Ready'
   $('open').hidden = !ready
   if (!ready) {
-    $('placeholder').textContent = 'Preview · ' + preview.preview_state
+    $('placeholder').textContent = preview.preview_state === 'Waiting'
+      ? 'Waiting for a preview slot. You can keep editing.'
+      : 'Preview · ' + preview.preview_state
     $('stage').querySelector('iframe')?.remove()
     $('placeholder').hidden = false
     mounted = null

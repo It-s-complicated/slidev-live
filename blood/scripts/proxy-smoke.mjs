@@ -2,12 +2,13 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { request } from 'node:http'
 import { chromium } from 'playwright-core'
 
 const tmp = await mkdtemp((process.env.TMPDIR || '/var/tmp') + '/proxy-smoke-')
+const checkIdle = process.argv.includes('--idle')
 const origin = 'http://127.0.0.1:39730'
 const listen = '127.0.0.1:39731'
 const headers = { 'X-User': 'tester' }
@@ -76,7 +77,7 @@ async function namedEditors(browser) {
     })
     const messages = []
     page.on('websocket', ws => {
-      if (ws.url().startsWith('ws://' + listen + '/39732/'))
+      if (ws.url().startsWith('ws://' + listen + '/39732/shared/'))
         ws.on('framereceived', ({ payload }) => messages.push(JSON.parse(payload).type))
     })
     await page.goto(origin + '/p/shared?slide=2', { waitUntil: 'domcontentloaded' })
@@ -190,8 +191,39 @@ async function namedEditors(browser) {
   console.log('PASS reconnect retained input, reload and close cleared only the departed session')
 }
 
+async function handoff(browser, original, second) {
+  const standby = await browser.newPage({ extraHTTPHeaders: headers })
+  await standby.goto(origin + '/p/standby', { waitUntil: 'domcontentloaded' })
+  await standby.locator('#placeholder').getByText(/Waiting for a preview slot/).waitFor()
+  await standby.locator('#entry').getByText('Acquire lease').click()
+  await standby.locator('#entry textarea:not([readonly])').fill('# Edited while waiting')
+  await standby.locator('#entry').getByText('Save & finish').click()
+  await standby.locator('#status').getByText('Accepted rev 2').waitFor()
+  console.log('PASS full preview pool reports waiting and still accepts edits')
+  if (!checkIdle) return standby.close()
+
+  const modules = tmp + '/work/one/node_modules'
+  const caches = async () => (await readdir(modules)).filter(name => name.startsWith('.live-vite-'))
+  assert.equal((await caches()).length, 1)
+  await mkdir(modules + '/.vite', { recursive: true })
+  await writeFile(modules + '/.vite/keep', 'untouched')
+  const old = await original.locator('#open').getAttribute('href')
+  const ready = await original.getByText('Open Ready ↗').getAttribute('href')
+  await original.close()
+  await standby.frameLocator('#stage iframe').getByText('Edited while waiting', { exact: true })
+    .first().waitFor({ timeout: 175000 })
+  assert.equal(await standby.locator('#open').getAttribute('href'), old.replace('/one/', '/standby/'))
+  assert.equal((await fetch(old, { headers })).status, 404)
+  assert.deepEqual(await caches(), [])
+  assert.equal(await readFile(modules + '/.vite/keep', 'utf8'), 'untouched')
+  assert.equal((await fetch(new URL(ready, origin), { headers })).status, 200)
+  await second.frame.getByText('New presentation', { exact: true }).first().waitFor()
+  console.log('PASS idle port reassignment, old URL rejection, private cache cleanup and independent ready viewer')
+}
+
 async function exercise(stall, adhoc = false) {
   const settings = { ...env }
+  if (checkIdle && !stall && !adhoc) settings.WORKSPACE_DIR = tmp + '/work'
   if (stall) settings.SUPERVISOR_SHUTDOWN_MS = '300'
   if (adhoc) {
     delete settings.TRUST_PROXY_HEADER
@@ -240,7 +272,7 @@ async function exercise(stall, adhoc = false) {
       const messages = []
       page.on('websocket', ws => {
         const url = new URL(ws.url())
-        if (url.host === listen && url.pathname === '/' + port + '/')
+        if (url.host === listen && url.pathname === '/' + port + '/' + id + '/')
           ws.on('framereceived', ({ payload }) => messages.push(JSON.parse(payload).type))
       })
       await page.goto(origin + '/p/' + id, { waitUntil: 'domcontentloaded' })
@@ -248,8 +280,14 @@ async function exercise(stall, adhoc = false) {
       await frame.getByText('New presentation', { exact: true }).first().waitFor()
       assert.equal(await page.locator('#identity').textContent(), 'User: tester')
       assert(await page.locator('#user').isHidden())
-      const base = 'http://' + listen + '/' + port + '/'
+      const prefix = 'http://' + listen + '/' + port + '/'
+      const base = prefix + id + '/'
       assert.equal(await page.locator('#stage iframe').getAttribute('src'), base + '1')
+      for (const stale of ['1', 'shared/1', 'shared/@vite/client']) {
+        const response = await fetch(prefix + stale, { headers })
+        assert.equal(response.status, 404, stale)
+        assert.equal(response.headers.get('cache-control'), 'no-store')
+      }
       assert.equal((await fetch(base + '__mcp', { headers })).status, 403)
       assert(messages.includes('connected'), 'missing Vite WebSocket connection')
       pages.push({ page, frame, messages })
@@ -279,6 +317,7 @@ async function exercise(stall, adhoc = false) {
     await page.locator('#publish:enabled').click()
     await page.getByText('Open Ready ↗').waitFor({ timeout: 125000 })
     console.log('PASS published through the container entrypoint')
+    await handoff(browser, page, second)
     tree = descendants(child.pid)
     assert(tree.length >= 5)
   } finally {
