@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { prepare, modules, scope } from './slidev-workspace.mjs'
+import { prepare, modules, scope, slidevAliases } from './slidev-workspace.mjs'
 import { readOnlySourcePreview, restrictPreview } from '../../apps/source-poc/preview-policy.mjs'
 
 const send = process.stdout.write.bind(process.stdout)
@@ -36,6 +36,7 @@ options.data.config.download = false
 if (options.data.config.theme !== pin.theme) throw Error('Theme mismatch')
 await build(options, {
   base, configFile: false, envFile: false, logLevel: 'error',
+  resolve: { alias: slidevAliases },
   server: { fs: { strict: true, allow: [...allow], deny } },
   plugins: [readOnlySourcePreview(), isolation, {
     name: 'live:offline-assets',

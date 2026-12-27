@@ -179,6 +179,16 @@ async function namedEditors(browser) {
   await a.locator('#people').getByText('Alex').waitFor()
   await b.locator('#people').getByText('Alex').waitFor()
   for (const page of [a, b]) assert.equal(await page.locator('#people .tag').count(), 2)
+  await a.locator('#add').click()
+  await a.locator('#index').getByText('2 / 2').waitFor()
+  await b.locator('#index').getByText('1 / 2').waitFor()
+  await a.locator('#create').click()
+  await a.locator('#library .active').getByText('New heading').waitFor()
+  await a.getByText('Reuse in default').click()
+  await first.frame.getByText('New heading', { exact: true }).first().waitFor()
+  await second.frame.getByText('Shared revision', { exact: true }).first().waitFor()
+  assert(await b.locator('#notes textarea').isEditable())
+  console.log('PASS two collaborators follow different slides while editing the same deck')
   await a.close()
   await b.locator('#people').getByText('Alex').waitFor({ state: 'hidden', timeout: 3000 })
   assert(await b.locator('#notes textarea').isEditable())
@@ -266,9 +276,22 @@ async function exercise(stall, adhoc = false) {
     console.log('PASS rejected combined identities and editor-origin WebSocket upgrade')
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
     const pages = []
+    const clientErrors = []
+    function checkClient(page) {
+      page.on('request', request => {
+        const url = new URL(request.url())
+        if (url.host === listen && !['GET', 'HEAD'].includes(request.method()))
+          clientErrors.push(request.method() + ' ' + url.pathname)
+      })
+      page.on('console', message => {
+        if (message.type() === 'error' && message.text().includes('FloatingVue')) clientErrors.push(message.text())
+      })
+      page.on('pageerror', error => clientErrors.push(error.message))
+    }
     const decks = stall ? [['stall', 39732]] : [['one', 39732], ['two', 39733]]
     for (const [id, port] of decks) {
       const page = await browser.newPage({ extraHTTPHeaders: headers })
+      checkClient(page)
       const messages = []
       page.on('websocket', ws => {
         const url = new URL(ws.url())
@@ -316,7 +339,13 @@ async function exercise(stall, adhoc = false) {
     console.log('PASS two authenticated Slidev previews and isolated WebSocket HMR')
     await page.locator('#publish:enabled').click()
     await page.getByText('Open Ready ↗').waitFor({ timeout: 125000 })
-    console.log('PASS published through the container entrypoint')
+    const viewer = await browser.newPage({ extraHTTPHeaders: headers })
+    checkClient(viewer)
+    await viewer.goto(new URL(await page.getByText('Open Ready ↗').getAttribute('href'), origin).href)
+    await viewer.getByText('Proxied revision', { exact: true }).first().waitFor()
+    await viewer.close()
+    assert.deepEqual(clientErrors, [])
+    console.log('PASS published viewer, read-only browser traffic and Slidev client startup')
     await handoff(browser, page, second)
     tree = descendants(child.pid)
     assert(tree.length >= 5)

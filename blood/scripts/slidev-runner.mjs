@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises'
-import { prepare, modules, scope } from './slidev-workspace.mjs'
+import { prepare, modules, scope, slidevAliases } from './slidev-workspace.mjs'
 import { basename, dirname, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { readOnlySourcePreview, restrictPreview } from '../../apps/source-poc/preview-policy.mjs'
@@ -12,6 +12,19 @@ const entry = resolve(process.argv[2]), root = dirname(entry), port = Number(pro
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid port')
 const base = process.env.PREVIEW_BASE_PREFIX_PORT === '1' ? `/${port}/${basename(root)}/` : '/'
 const { allow, deny, isolation } = scope(root)
+// Each editor selects its own slide. Keep Slidev's reactive state and Vite
+// HMR, but never send navigation writes through the read-only preview proxy.
+const localNavigation = {
+  name: 'live:local-navigation',
+  enforce: 'pre',
+  resolveId(id) {
+    if (id === 'server-reactive:nav') return '\0live:local-navigation'
+  },
+  load(id) {
+    if (id === '\0live:local-navigation')
+      return "import nav from '/@server-reactive/nav'; nav.$syncUp = false; export default nav"
+  },
+}
 // The source policy runs before Vite strips the base from incoming URLs.
 const basePolicy = {
   name: 'live:prefixed-preview',
@@ -40,11 +53,12 @@ function start() {
     const options = await load()
     server = await createServer(options, {
       base, cacheDir: process.env.SLIDEV_PREVIEW_CACHE,
+      resolve: { alias: slidevAliases },
       server: {
         host: '127.0.0.1', port, strictPort: true, cors: false,
         fs: { strict: true, allow: [...allow], deny },
       },
-      plugins: [readOnlySourcePreview(), base !== '/' && basePolicy, isolation],
+      plugins: [readOnlySourcePreview(), base !== '/' && basePolicy, localNavigation, isolation],
     }, {
       async loadData() {
         const next = await load()
