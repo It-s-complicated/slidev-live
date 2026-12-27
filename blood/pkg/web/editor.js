@@ -16,6 +16,7 @@ const uid = () => 'x' + uuid()
 const pretty = value => JSON.stringify(value, null, 2)
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 let session, view, doc, preview, remote, online = false, pinned, titleBase, sourceRequest = 0
+let reconnectLabel = 'Reconnecting…'
 let tab = tabs.includes(params.get('tab')) ? params.get('tab') : 'edit'
 let slideId = params.get('slide'), entryId = params.get('entry')
 let current, entry, index, mounted, waitingFor
@@ -306,7 +307,7 @@ function renderHeader() {
     button('Use accepted title', () => { titleBase = null; renderHeader() }))
   const s = view.status, diverged = s.diverged
   const sync = !remote ? 'Local only' : diverged ? 'Diverged' : s.remote_error ? 'Offline' : s.remote_synced_rev < s.accepted_rev ? 'Pending' : 'Synced'
-  $('status').replaceChildren(...(online ? [] : [tag('Reconnecting…', 'warn')]),
+  $('status').replaceChildren(...(online ? [] : [tag(reconnectLabel, 'warn')]),
     tag('Accepted rev ' + s.accepted_rev, 'good'),
     tag('Materialized rev ' + s.materialized_rev + (s.materialization_error ? ' · ' + s.materialization_error : s.ready ? '' : ' · Writing'), s.ready ? 'good' : 'warn'),
     tag('Remote · ' + sync + ' · rev ' + s.remote_synced_rev, remote && sync !== 'Synced' ? 'warn' : ''),
@@ -784,6 +785,7 @@ async function start() {
   let interrupted
   while (true) {
     connection = new AbortController()
+    let reason
     try {
       // We discarded the grants on disconnect. Settle earlier acquisitions
       // before releasing them, and never leave under a replacement bearer.
@@ -797,19 +799,25 @@ async function start() {
       if (connection.signal.aborted) continue
     } catch (error) {
       if (connection.signal.aborted) continue
-      if (error.status === 401) { online = false; if (view && session) renderHeader(); session = null }
-      if (error.status === 404 && session && !view) {
+      if (error.status === 401 && session) {
+        // Bearers expire on restart. The next attempt opens a new session.
+        online = false
+        session = null
+      } else if (error.status === 404 && session && !view) {
         try {
           await api('/api/decks', { id: slug, title: slug, op_id: uid() })
           continue
-        } catch (createError) { if (createError.status !== 409) message(createError.message) }
-      } else message(error.message)
+        } catch (createError) { if (createError.status !== 409) reason = createError.message }
+      } else reason = error.message
     }
+    // Transport failures belong to the offline status. A fresh snapshot
+    // replaces it without discarding unrelated messages about user actions.
+    reconnectLabel = reason ? 'Reconnecting… ' + reason : 'Reconnecting…'
     if (online) interrupted = session
     online = false
     for (const form of edits.values()) lose(form)
     if (view) render()
-    else $('status').textContent = 'Reconnecting…'
+    else $('status').textContent = reconnectLabel
     await pause(1500)
   }
 }
