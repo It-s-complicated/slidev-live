@@ -3,8 +3,15 @@ name: Build Slidev Live image
 on:
   push:
     branches: [main]
+    paths: &build-inputs
+      - '**'
+      - '!docs/**'
+      - '!**/*.md'
+      # The image includes Slidev fixtures, including Markdown decks.
+      - 'apps/structured-poc/fixtures/**'
   pull_request:
     branches: [main]
+    paths: *build-inputs
   workflow_dispatch:
 
 permissions:
