@@ -7,7 +7,7 @@ Slidev Live is a collaborative presentation editor. Open the same deck in two ta
 The [Blood server and editor](blood/README.md) run on Coolify. Start with the [deployment guide](docs/deployment/railpack-coolify.md) for image selection, volumes, authentication, separate editor and preview origins, and RustFS configuration.
 
 - **Collaboration.** Each tab gets its own session. An exclusive lease protects a whole entry or a slide’s notes. An interrupted tab retains unsaved input for comparison when it reconnects.
-- **Persistence.** A single writer commits accepted revisions to SQLite on the authority volume. The server regenerates the Slidev workspace and replicates snapshots to RustFS. **Remote · Synced** shows the last confirmed draft revision recorded locally. Opening a local deck does not recheck the bucket. Test a restore in isolation before relying on remote recovery.
+- **Persistence.** A single writer commits accepted revisions to SQLite on the authority volume. The server replaces `slides.md` when the rendered source changes and replicates snapshots to RustFS. The preview runner sets up components and dependency links at launch. **Remote · Synced** shows the last confirmed draft revision recorded locally. Opening a local deck does not recheck the bucket. Test a restore in isolation before relying on remote recovery.
 - **Preview lifecycle.** Editors on the same deck share one preview process. After about two minutes without an editor, the preview stops. Reopening the deck starts a new preview from the saved state.
 - **Publishing.** The share link follows the latest successful build. A pinned link stays on its original revision. Both use static artifacts and work while the preview is asleep.
 
@@ -28,7 +28,7 @@ The earlier celld prototypes run locally. The root `pnpm dev` command starts the
 | `@slidev-live/sveltekit-poc` | `apps/sveltekit-poc/` | [SvelteKit version of the structured PoC](apps/sveltekit-poc/README.md), using experimental `query.live` and remote commands instead of TanStack DB, with isolated state and preview. |
 | `@slidev-live/celld-smoke` | `apps/celld-smoke/` | Historical diagnostic Worker. The homelab service has been retired. |
 
-The three prototypes have separate state and workspaces. The Nuxt prototype and the Blood editor both default to port 3040. Run one at a time on that port.
+The three prototypes have separate state and workspaces. Blood listens on 3040 and uses 3041–3050 for previews by default. These overlap with the Nuxt editor, preview and gateway (3040–3042) and the SvelteKit editor (3050). Run the prototypes separately from Blood or change Blood’s listen port and preview range.
 
 ```sh
 mise exec -- pnpm install --frozen-lockfile             # install every workspace package

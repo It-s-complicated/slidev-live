@@ -113,6 +113,14 @@ test "only fields Slidev reads at startup need a preview restart" {
     assert domain.preview_impact(.Some(with_math), before) is .HotReload
 }
 
+test "only a pair of dollar signs on the same line starts math support" {
+    let separate = "---\ntheme: default\n---\n$5\n$6"
+    let paired = "---\ntheme: default\n---\n$5\n$6 and $7"
+    assert domain.preview_impact(.Some("---\ntheme: default\n---\nPrices"), separate) is .HotReload
+    assert domain.preview_impact(.Some(separate.clone()), paired) is .Restart
+    assert domain.preview_impact(.Some(paired.clone()), paired.replace("and", "or")) is .HotReload
+}
+
 test "nested header fields are compared with their indented lines" {
     let a = "---\ntheme: default\nfonts:\n  sans: Inter\ntitle: x\n---\n\n# Hi\n"
     let b = "---\ntheme: default\nfonts:\n  sans: Roboto\ntitle: x\n---\n\n# Hi\n"
