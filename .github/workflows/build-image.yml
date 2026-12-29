@@ -36,7 +36,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 26
-      - name: Install pnpm and Blood 0.0.25
+      - name: Install pnpm and Blood 0.0.26
         run: |
           npm install --global --ignore-scripts pnpm@12.15.0
           sh blood/scripts/install-blood.sh "$RUNNER_TEMP/blood"
