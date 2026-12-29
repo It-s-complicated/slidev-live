@@ -104,14 +104,18 @@ pub enum PreviewImpact {
 /// Header fields Slidev 53 restarts for (`CONFIG_RESTART_FIELDS` in `@slidev/cli`).
 priv fn restart_fields() -> Vec<str> { ["theme", "monaco", "routerMode", "fonts", "css", "mdc", "editor", "seoMeta"] }
 
+/// The header ends at the first line starting with `---` after the opener.
+priv fn header_lines(source: str) -> Vec<str> {
+    let end = source.find("\n---") ?? source.len()
+    source[0..end].clone().split("\n")
+}
+
 /// The value of a top-level header field with any indented lines under it, or `""`.
-priv fn header_field(source: str, name: str) -> str {
+priv fn header_field(lines: Vec<str>, name: str) -> str {
     let out: str = ""
     let inside = false
-    let lines = source.split("\n")
     for i in 1..lines.len() {
         let line = lines[i]
-        if line.starts_with("---") { break }
         if line.starts_with(" ") || line.starts_with("\t") {
             if inside { out.push("\n${line}") }
         } else {
@@ -122,11 +126,16 @@ priv fn header_field(source: str, name: str) -> str {
     out
 }
 
-/// Whether Slidev would load its math support for `source`.
+/// Slidev's math check looks for two dollar signs on the same line.
 priv fn uses_math(source: str) -> bool {
-    for line in source.split("\n") {
-        let first = line.find("$") ?? line.len()
-        if first < line.len() && line[first + 1..].contains("$") { return true }
+    let dollar = false
+    for i in 0..source.len() {
+        let c = source.byte(i)
+        if c == '\n' { dollar = false }
+        if c == '$' {
+            if dollar { return true }
+            dollar = true
+        }
     }
     false
 }
@@ -136,7 +145,9 @@ priv fn uses_math(source: str) -> bool {
 pub fn preview_impact(before: Option<str>, after: str) -> PreviewImpact {
     let .Some(old) = before else { return .Restart }
     if old == after { return .Unchanged }
-    for name in restart_fields() { if header_field(old, name) != header_field(after, name) { return .Restart } }
+    let previous = header_lines(old)
+    let current = header_lines(after)
+    for name in restart_fields() { if header_field(previous, name) != header_field(current, name) { return .Restart } }
     if uses_math(after) && !uses_math(old) { return .Restart }
     .HotReload
 }
