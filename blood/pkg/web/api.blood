@@ -186,7 +186,12 @@ priv fn issue(state: std.sync.Mutex<App>, mut roster: Roster, dir: str, identity
 needs { std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.now()
     let full = state.with { mut app =>
-        app.sessions.retain { s => s.expires > now }
+        if app.sessions.len() >= 4096 {
+            for k in std.slice.to_vec(app.sessions.keys_view()) {
+                let expired = if app.sessions.get_view(k) is .Some(s) { s.expires <= now } else { false }
+                if expired { let _ = app.sessions.remove(k) }
+            }
+        }
         app.sessions.len() >= 4096
     }
     if full { return http.Response.status(503) }
@@ -202,15 +207,13 @@ needs { std.sys.Clock, std.sys.Fs } {
     std.enc.push_hex_in(mut token, bytes[8..40], 32, .Lower)
     let owner = if name == "" { "Editor ${id[1..6]}" } else { move name }
     let s = Session { id, owner, token, expires: now + 28_800_000_000_000 }
-    state.with { mut app => app.sessions.push(s.clone()) }
+    state.with { mut app => app.sessions.insert(s.token.clone(), s.clone()) }
     http.Response.json(201, s)
 }
 
-priv fn authenticate(sessions: Vec<Session>, identity: str, token: str) -> Option<Session> needs { std.sys.Clock } {
-    for s in sessions {
-        if token == s.token && (identity == "" || identity == s.owner) && s.expires > std.sys.Clock.now() { return .Some(s.clone()) }
-    }
-    .None
+priv fn authenticate(sessions: Map<str, Session>, identity: str, token: str) -> Option<Session> needs { std.sys.Clock } {
+    let .Some(s) = sessions.get_view(token) else { return .None }
+    if (identity == "" || identity == s.owner) && s.expires > std.sys.Clock.now() { .Some(s.to_owned()) } else { .None }
 }
 
 // Host, Origin and the trusted identity are single values, never lists.
@@ -221,16 +224,27 @@ priv fn single_value(value: str) -> bool {
     !value.trim().is_empty()
 }
 
+priv fn header_matches(line: str, lower_key: str) -> bool {
+    let n = lower_key.len()
+    if line.len() <= n || line.byte(n) != ':' { return false }
+    for i in 0..n {
+        let c = line.byte(i)
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lower != lower_key.byte(i) { return false }
+    }
+    true
+}
+
 priv fn unique(req: http.Request, key: str) -> str {
+    let value = req.header(key) ?? ""
+    if !single_value(value) { return "" }
     let span = req.head.headers
     let start = span.off.to_u64()
     let raw = std.text.from_utf8_slice(req.rx.view_of()[start..start + span.len.to_u64()]) ?? ""
-    let header = "${std.text.ascii_lower_str(key)}:"
+    let lower_key = std.text.ascii_lower_str(key)
     let n: u64 = 0
-    for line in raw.split("\r\n") { if std.text.ascii_lower_str(line).starts_with(header) { n += 1 } }
-    if n != 1 { return "" }
-    let value = req.header(key) ?? ""
-    if single_value(value) { value } else { "" }
+    for line in raw.split("\r\n") { if header_matches(line, lower_key) { n += 1 } }
+    if n == 1 { value } else { "" }
 }
 
 priv fn allowed(req: http.Request, cfg: Config) -> bool {
@@ -255,8 +269,10 @@ priv fn failure(e: actor.Error) -> http.Outcome {
 
 test "full sessions reject names before roster mutation and expired sessions free capacity" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
-        let session = Session { id: "s", owner: "Ada", token: "", expires: std.sys.Clock.now() + 1 }
-        let state = std.sync.Mutex.new<App>(App { sessions: Vec.filled<Session>(4096, move session), pending: Set.new(), statuses: Map.new() })
+        let filled: Map<str, Session> = Map.new()
+        let expires = std.sys.Clock.now() + 1
+        for i in 0..4096 { filled.insert("t$i", Session { id: "s", owner: "Ada", token: "t$i", expires }) }
+        let state = std.sync.Mutex.new<App>(App { sessions: move filled, pending: Set.new(), statuses: Map.new() })
         defer { let _ = std.sync.Mutex.into_inner(move state) }
         let names: Vec<str> = []
         for i in 0..MAX_USERS { names.push("User $i") }
@@ -274,12 +290,14 @@ test "full sessions reject names before roster mutation and expired sessions fre
 
 test "sessions require their own secret, proxy identity and an unexpired clock" {
     provide { std.sys.Random.Fixed, std.sys.Clock.Test, std.sys.MemFs } {
-        let state = std.sync.Mutex.new<App>(App { sessions: [], pending: Set.new(), statuses: Map.new() })
+        let state = std.sync.Mutex.new<App>(App { sessions: Map.new(), pending: Set.new(), statuses: Map.new() })
         defer { let _ = std.sync.Mutex.into_inner(move state) }
         let roster = Roster { names: [] }
         let _ = issue(state, mut roster, "/data", "Ada", "", std.sys.Random.bytes(40)?)
         let sessions = state.with { mut app => app.sessions.clone() }
-        let s = sessions[0]
+        let keys = std.slice.to_vec(sessions.keys_view())
+        assert keys.len() == 1
+        let .Some(s) = sessions.get_cloned(keys[0]) else { fail std.NotFound {} }
         assert authenticate(sessions, "Ada", s.id) is .None
         assert authenticate(sessions, "Eve", s.token) is .None
         assert authenticate(sessions, "Ada", s.token) is .Some(_)

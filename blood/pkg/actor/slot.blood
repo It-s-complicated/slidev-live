@@ -192,23 +192,23 @@ pub fn Slot.can_hibernate(s: Slot, now_ns: u64, remote_down: bool, config: Confi
     if !s.is_hot() || s.file_running || s.build_running || s.remote_running { return false }
     let c = s.cells[0]
     let written = c.background || !c.file.is_behind(c.rev()) || c.file.failures > 0
-    let uploaded = !c.wants_upload() || c.remote.failures > 0 || remote_down
+    let uploaded = !config.remote_enabled || !c.wants_upload() || c.remote.failures > 0 || remote_down
     c.is_idle(now_ns, config) && written && uploaded
 }
 
 /// Drops a cell that [[Slot.can_hibernate]].
 pub fn Slot.hibernate(mut s: Slot, now_ns: u64, remote_down: bool, config: Config) -> Rest {
-    if s.can_hibernate(now_ns, remote_down, config) { s.leave() } else { .Stays }
+    if s.can_hibernate(now_ns, remote_down, config) { s.leave(config.remote_enabled) } else { .Stays }
 }
 
 /// Drops the cell to make room, unless somebody needs it. It may leave work behind.
 pub fn Slot.evict(mut s: Slot, now_ns: u64) -> Rest {
     if !s.is_hot() || s.file_running || s.build_running || s.remote_running || s.cells[0].is_attended(now_ns) { return .Stays }
-    s.leave()
+    s.leave(true)
 }
 
-priv fn Slot.leave(mut s: Slot) -> Rest {
-    let rest: Rest = if s.cells[0].wants_upload() { .Behind } else { .Clean }
+priv fn Slot.leave(mut s: Slot, remote_enabled: bool) -> Rest {
+    let rest: Rest = if remote_enabled && s.cells[0].wants_upload() { .Behind } else { .Clean }
     s.cells = []
     s.emit(.Hibernated)
     rest
@@ -219,7 +219,7 @@ pub fn Slot.expedite(mut s: Slot, now_ns: u64, config: Config) {
     for c in mut s.cells {
         if c.is_idle(now_ns, config) {
             if c.file.failures == 0 && c.file.due_ns > now_ns { c.file.due_ns = now_ns }
-            if c.remote.failures == 0 && c.remote.due_ns > now_ns { c.remote.due_ns = now_ns }
+            if config.remote_enabled && c.remote.failures == 0 && c.remote.due_ns > now_ns { c.remote.due_ns = now_ns }
         }
     }
 }

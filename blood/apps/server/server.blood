@@ -122,7 +122,7 @@ pub fn main() -> u8 {
             port: port.to_u16(), addr, proxy, origin, data_dir: data.clone(), default_deck: deck, remote,
             artifacts: publish.Config { dir: dir.clone(), remote }, public_viewers: opts.contains("public-viewers"),
             preview: preview.Config { first, last, template, enabled: runner != "off" },
-            actor: actor.Config { workspace_dir: workspace.clone(), artifacts_dir: dir },
+            actor: actor.Config { workspace_dir: workspace.clone(), artifacts_dir: dir, remote_enabled: remote },
             css: std.sys.Fs.read_text("pkg/web/editor.css") catch { std.sys.IoError { .. } | std.Malformed { .. } => return invalid() },
             js: std.sys.Fs.read_text("pkg/web/editor.js") catch { std.sys.IoError { .. } | std.Malformed { .. } => return invalid() },
         }

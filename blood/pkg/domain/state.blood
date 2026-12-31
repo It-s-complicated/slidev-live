@@ -253,7 +253,7 @@ pub fn State.apply(s: State, history: str, leases: Leases, now_ns: u64, r: Reque
                 .None => (),
             }
             check_guard(s, guard, edit)?
-            for t in destroyed_targets(s.document, edit) { leases.check_free(t, session, now_ns)? }
+            for t in destroyed_targets(edit) { leases.check_free(t, session, now_ns)? }
             commit_edit(s, edit)?
         }
         .Propose { generation, draft } => {
@@ -274,7 +274,7 @@ pub fn State.apply(s: State, history: str, leases: Leases, now_ns: u64, r: Reque
             let p = reviewed(s, history, proposal)?
             if s.is_stale(p.draft) { fail Reject.ProposalStale { id: p.draft.id.clone() } }
             if p.draft.edit.content_target() is .Some(target) { leases.check_free(target, session, now_ns)? }
-            for t in destroyed_targets(s.document, p.draft.edit) { leases.check_free(t, session, now_ns)? }
+            for t in destroyed_targets(p.draft.edit) { leases.check_free(t, session, now_ns)? }
             let (after, done) = commit_edit(s, p.draft.edit)?
             after.proposals.retain { x => x.generation != p.generation }
             (move after, move done)

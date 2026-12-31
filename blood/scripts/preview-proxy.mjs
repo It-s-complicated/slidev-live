@@ -60,10 +60,18 @@ function reject(socket, status) {
   socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
 }
 
+const hopByHop = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade'])
+
+function connectionOmit(connection) {
+  if (!connection) return hopByHop
+  const omit = new Set(hopByHop)
+  for (const name of connection.split(',')) omit.add(name.trim().toLowerCase())
+  return omit
+}
+
 function endToEndHeaders(headers) {
-  const omit = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
-    'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade'])
-  for (const name of (headers.connection ?? '').split(',')) omit.add(name.trim().toLowerCase())
+  const omit = connectionOmit(headers.connection)
   return Object.fromEntries(Object.entries(headers).filter(([name]) => !omit.has(name)))
 }
 
@@ -98,8 +106,11 @@ function forward(cfg, req, res, head) {
   const headers = { host: '127.0.0.1:' + port }
   const names = ws ? ['origin', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol', 'sec-websocket-extensions']
     : ['accept', 'accept-encoding', 'if-none-match', 'if-modified-since', 'range', 'sec-fetch-dest']
-  const incoming = endToEndHeaders(req.headers)
-  for (const name of names) if (incoming[name] && name !== cfg.identity) headers[name] = incoming[name]
+  const omit = connectionOmit(req.headers.connection)
+  for (const name of names) {
+    const value = req.headers[name]
+    if (value && name !== cfg.identity && !omit.has(name)) headers[name] = value
+  }
   if (ws) Object.assign(headers, { connection: 'Upgrade', upgrade: 'websocket' })
   const upstream = request({ host: '127.0.0.1', port, path: req.url, method: req.method, headers, agent: false })
   upstream.setTimeout(30000, () => upstream.destroy())

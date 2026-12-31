@@ -243,7 +243,8 @@ function resolveSelection() {
   index = doc.slides.indexOf(current)
   entry = byId(doc.entries, entryId) || byId(doc.entries, current.placements[0]?.entry_id) || doc.entries[0]
   entryId = entry?.id
-  history.replaceState(null, '', shareUrl())
+  const nextUrl = shareUrl()
+  if (nextUrl !== location.href) history.replaceState(null, '', nextUrl)
 }
 function shareUrl() {
   const url = new URL('/p/' + encodeURIComponent(slug), location.origin)

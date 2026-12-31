@@ -54,7 +54,7 @@ needs { BuildHost, std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.
     // verify its exact manifest and finish sealing without rebuilding or writing
     // the pointer again, even if the snapshot still says Pending or Building.
     let target: Option<domain.BundlePointer> = if p.status is .Promoting { target_pointer, .. } { .Some(target_pointer.clone()) } else { landed.clone() }
-    let m = if target is .Some(target_pointer) {
+    let (m, total) = if target is .Some(target_pointer) {
         // Never rebuild or fail on a transient manifest check after dispatch.
         let key = storage.Artifact.File { publication: p.pub_id.clone(), path: "manifest.json" }
         let bytes = if c.remote {
@@ -65,10 +65,10 @@ needs { BuildHost, std.sys.Fs, storage.LocalStore, storage.RemoteStore, std.sys.
             data.clone()
         }
         let .Ok(saved) = (try decode<storage.Manifest>(bytes)) else { return .None }
-        if saved.pointer != target_pointer || (try check(saved, p.pub_id)) is .Err(_) { return .None }
-        saved.clone()
+        if saved.pointer != target_pointer { return .None }
+        let .Ok(saved_total) = (try check(saved, p.pub_id)) else { return .None }
+        (saved.clone(), saved_total)
     } else { bundle(c, job)? }
-    let total = check(m, p.pub_id)?
     if conflict {
         // Only a changed precondition can settle an outstanding dispatch.
         if p.status is .Promoting { expected_etag, .. } && (!c.remote || expected_etag == expected) { return .None }

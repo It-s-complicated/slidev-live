@@ -228,9 +228,9 @@ test "visible local pointer survives post-rename sync failure and retries to dur
             rt.create("deck", "Deck", "create")?
             let pid = rt.publish("deck", "publish", 1, rt.view("deck")?.generation)?
             let .Some(job) = rt.claim_build() else { fail std.NotFound {} }
-            let m = bundle(c, job)?
+            let (m, total) = bundle(c, job)?
             let intent = domain.BuildStatus.Promoting { expected_etag: .None, target_pointer: m.pointer.clone(),
-                serial: 1, file_count: m.files.len(), total_bytes: check(m, pid)?, built_at_ms: m.built_at_ms }
+                serial: 1, file_count: m.files.len(), total_bytes: total, built_at_ms: m.built_at_ms }
             let status = rt.promote(job, intent) {
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
                 dispatch(c, job.id, intent, false)

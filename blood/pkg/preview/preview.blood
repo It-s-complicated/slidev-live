@@ -109,8 +109,11 @@ needs { preview.runner.PreviewHost, std.sys.Fs, storage.LocalStore, storage.Remo
         if state != .Stopped { retire(mut s, name, c.port) }
         c.status.preview_state = .Stopped
         launch(mut s, mut c, id, now)
-    } else if c.last_loaded_source != .Some(source.clone()) && !preview.runner.PreviewHost.materialized(name) {
-        transition(mut c, .Error, mut s.serial, now)
+    } else {
+        let same = if c.last_loaded_source is .Some(prev) { prev == source } else { false }
+        if !same && !preview.runner.PreviewHost.materialized(name) {
+            transition(mut c, .Error, mut s.serial, now)
+        }
     }
     c.last_loaded_source = .Some(move source)
 }

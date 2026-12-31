@@ -76,7 +76,7 @@ The editor listens on `0.0.0.0:$PORT` (default 3040). A full `LISTEN` overrides 
 
 The proxy uses `0.0.0.0:$PREVIEW_PROXY_PORT` or an explicit `PREVIEW_PROXY_LISTEN`. The template must be a canonical HTTP or HTTPS origin distinct from `PUBLIC_ORIGIN`, followed by exactly `/{port}/{slide}`. The supervisor validates it before launching either service. It enables `PREVIEW_BASE_PREFIX_PORT=1` for the loopback Slidev children. Keep `PREVIEW_PORT_START=3100` through `PREVIEW_PORT_END=3119` reserved exclusively for those children. Never expose the range.
 
-If either service exits unexpectedly the supervisor stops the other and exits with an error. On failure, SIGTERM or SIGINT it allows 15 seconds for shutdown before sending SIGKILL to remaining service process groups.
+If either service exits unexpectedly the supervisor stops the other and exits with an error. On failure, SIGTERM or SIGINT it sends SIGTERM to both service leaders and waits up to 15 seconds (default, configurable via `SUPERVISOR_SHUTDOWN_MS`) for services still running before sending SIGKILL to their remaining process groups; once a service leader exits, any remaining process groups in its session are reaped with SIGKILL immediately.
 
 ### Measuring an idle deck
 
