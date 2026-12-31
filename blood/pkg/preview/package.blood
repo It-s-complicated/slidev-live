@@ -4,7 +4,7 @@ Package {
     caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "domain" }
-        Dep { name: "storage", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "actor", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
     ]
 }

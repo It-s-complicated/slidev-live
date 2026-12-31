@@ -1,9 +1,9 @@
 Package {
     name: "s3"
     src: "."
-    caps: [.Clock, .Fs, .Process, .Stdio]
+    caps: [.Clock, .Fs, .Process, .Random, .Stdio]
     deps: [
         Dep { name: "domain" }
-        Dep { name: "storage", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

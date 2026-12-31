@@ -5,9 +5,9 @@ Package {
     entry: "server.main"
     deps: [
         Dep { name: "domain" }
-        Dep { name: "storage", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "actor", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
-        Dep { name: "s3", caps: [.Clock, .Fs, .Process, .Stdio] }
+        Dep { name: "s3", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "preview", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "publish", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
