@@ -226,7 +226,7 @@ priv fn left(rt: Runtime, w: Waiting, purpose: Purpose, rest: Rest) -> bool need
     if rest is .Stays { return false }
     storage.LocalStore.close(w.id)
     vacate(rt, purpose)
-    if rest is .Behind { let _ = rt.backlog.with { mut b => b.add(w, rt.config) } }
+    if rt.config.remote_enabled && rest is .Behind { let _ = rt.backlog.with { mut b => b.add(w, rt.config) } }
     true
 }
 
@@ -268,14 +268,21 @@ priv fn hand_out(e: Entry, wait: bool) needs { Events } {
     while true {
         let (_, mine) = e.delivering.with { d => d.compare_exchange(false, true, .SeqCst, .SeqCst) }
         if !mine { return }
-        while true {
-            let notices = visit(e, wait) { mut s => s.take_notices(e.id) } ?? []
-            if notices.len() == 0 { break }
+        let contended = loop {
+            let taken = visit(e, wait) { mut s =>
+                let notices = s.take_notices(e.id)
+                // Clearing under the slot lock rules out a concurrent emit before release.
+                if notices.len() == 0 { e.delivering.with { d => d.store(false, .SeqCst) } }
+                notices
+            }
+            let .Some(notices) = taken else { break true }
+            if notices.len() == 0 { break false }
             for n in notices { Events.publish(n) }
         }
+        if !contended { return }
         e.delivering.with { d => d.store(false, .SeqCst) }
-        // Somebody may have left an event to this task after its last look.
-        let more = visit(e, wait) { mut s => s.outbox.len() > 0 }
+        // Only non-blocking callers reach here; re-check once if the slot just opened.
+        let more = visit(e, false) { mut s => s.outbox.len() > 0 }
         if more != .Some(true) { return }
     }
 }
@@ -432,7 +439,10 @@ priv fn allowed<T>(move r: Result<T, domain.Reject>) -> T fails { Error } {
 /// presentation when it wakes.
 priv fn signal(wake: std.sync.Channel<u8>) { let _ = wake.try_send(1) }
 
-priv fn signal_work(rt: Runtime) { signal(rt.file_wake); signal(rt.remote_wake) }
+priv fn signal_work(rt: Runtime) {
+    signal(rt.file_wake)
+    if rt.config.remote_enabled { signal(rt.remote_wake) }
+}
 
 /// Random hexadecimal digits. The counter in front keeps two names from one process distinct even
 /// if the random source repeats itself.
@@ -594,24 +604,25 @@ priv fn release_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, target: 
 pub fn Runtime.leave(rt: Runtime, id: str, session: str) needs { Events } fails { Error } {
     let e = enter(rt, id)?
     defer put_back(rt, move e)
-    e.slot.with_mutex { mut s =>
-        if !s.is_hot() { return }
+    let pending = e.slot.with_mutex { mut s =>
+        if !s.is_hot() { return s.outbox.len() > 0 }
         let leases = s.cells[0].kernel.leases.held.len()
         let people = s.cells[0].kernel.presence.len()
         s.cells[0].kernel.leases.held.retain { l => l.session != session }
         s.cells[0].kernel.presence.retain { p => p.session != session }
         if leases != s.cells[0].kernel.leases.held.len() { s.emit(.LeasesChanged) }
         if people != s.cells[0].kernel.presence.len() { s.emit(.PresenceChanged) }
+        s.outbox.len() > 0
     }
-    deliver(e)
+    if pending { deliver(e) }
 }
 
 /// A presence heartbeat. It also keeps the presentation in memory.
 pub fn Runtime.touch(rt: Runtime, id: str, session: str, name: str, slide: Option<str>) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
     let e = enter(rt, id)?
     defer put_back(rt, move e)
-    let answer = e.slot.with_mutex { mut s => try touch_in(rt, mut s, e.id, session, name, slide) }
-    deliver(e)
+    let (answer, pending) = e.slot.with_mutex { mut s => (try touch_in(rt, mut s, e.id, session, name, slide), s.outbox.len() > 0) }
+    if pending { deliver(e) }
     answer?
 }
 
@@ -620,12 +631,35 @@ priv fn touch_in(rt: Runtime, mut s: Slot, id: domain.PresentationId, session: s
     if allowed(try s.cells[0].kernel.touch(session, name, slide, now))? { s.emit(.PresenceChanged) }
 }
 
+/// Wakes the presentation without projecting a full view.
+pub fn Runtime.activate(rt: Runtime, id: str) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+    let e = enter(rt, id)?
+    defer put_back(rt, move e)
+    let (answer, pending) = e.slot.with_mutex { mut s => (try wake(rt, mut s, e.id), s.outbox.len() > 0) }
+    if pending { deliver(e) }
+    let _ = answer?
+}
+
+/// Renders the current `slides.md` source, waking the presentation if needed.
+pub fn Runtime.source(rt: Runtime, id: str) -> str needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
+    let e = enter(rt, id)?
+    defer put_back(rt, move e)
+    let (answer, pending) = e.slot.with_mutex { mut s => (try source_in(rt, mut s, e.id), s.outbox.len() > 0) }
+    if pending { deliver(e) }
+    answer?
+}
+
+priv fn source_in(rt: Runtime, mut s: Slot, id: domain.PresentationId) -> str needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock } fails { Error } {
+    let _ = wake(rt, mut s, id)?
+    domain.render(s.cells[0].kernel.state.document)
+}
+
 /// The current state, waking the presentation if needed.
 pub fn Runtime.view(rt: Runtime, id: str) -> View needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } fails { Error } {
     let e = enter(rt, id)?
     defer put_back(rt, move e)
-    let answer = e.slot.with_mutex { mut s => try view_in(rt, mut s, e.id) }
-    deliver(e)
+    let (answer, pending) = e.slot.with_mutex { mut s => (try view_in(rt, mut s, e.id), s.outbox.len() > 0) }
+    if pending { deliver(e) }
     answer?
 }
 

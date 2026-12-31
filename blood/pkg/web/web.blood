@@ -20,7 +20,7 @@ pub struct Config {
 priv struct Health { ok: bool }
 
 priv struct App {
-    sessions: Vec<Session>,
+    sessions: Map<str, Session>,
     pending: Set<str>,
     statuses: Map<str, preview.Status>,
     previews_full: bool = false,
@@ -37,7 +37,7 @@ priv fn preview_status(state: std.sync.Mutex<App>, id: domain.PresentationId, en
 
 test "a full preview pool reports waiting only for enabled, unassigned decks" {
     let .Some(id) = domain.PresentationId.parse("another") else { fail std.NotFound {} }
-    let state = std.sync.Mutex.new<App>(App { sessions: [], pending: Set.new(), statuses: Map.new(), previews_full: true })
+    let state = std.sync.Mutex.new<App>(App { sessions: Map.new(), pending: Set.new(), statuses: Map.new(), previews_full: true })
     defer { let _ = std.sync.Mutex.into_inner(move state) }
     assert preview_status(state, id, true, true).preview_state == .Waiting
     assert preview_status(state, id, false, false).preview_state == .Stopped
@@ -199,10 +199,10 @@ fails { actor.Error, http.Answered } {
             let status = preview_status(state, id, cfg.preview.enabled, true)
             .Reply(http.Response.json(200, Snapshot { view: v, preview: status, remote_enabled: cfg.remote }))
         }
-        9 => .Reply(http.Response.text(200, domain.render(rt.view(name)?.state.document))),
+        9 => .Reply(http.Response.text(200, rt.source(name)?)),
         10 => .Reply(command(rt, name, user, req.json<Command>()?)?),
         11 => {
-            let _ = rt.view(name)?
+            rt.activate(name)?
             stream_head(name, user.expires)
         }
         12 => .Reply(http.Response.json(200, rt.inspect(name)?)),
@@ -292,7 +292,7 @@ fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     defer pool.release()
     let viewers = http.WorkerPool.new(http.WorkerConfig { workers: 4, offload: http.OffloadOptions { max_in_flight: 32 } })?
     defer viewers.release()
-    let state = std.sync.Mutex.new<App>(App { sessions: [], pending: Set.new(), statuses: Map.new() })
+    let state = std.sync.Mutex.new<App>(App { sessions: Map.new(), pending: Set.new(), statuses: Map.new() })
     defer { let _ = std.sync.Mutex.into_inner(move state) }
     // Keep roster file I/O off the reactor and its preview/status lock.
     let names = if config.proxy == "" { load_users(config.data_dir) } else { Roster { names: [] } }

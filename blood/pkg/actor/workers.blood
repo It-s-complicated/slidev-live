@@ -99,7 +99,10 @@ priv fn replace_file(dir: str, path: str, source: str) needs { std.sys.Fs } fail
 
 /// Uploads the newest snapshot of every presentation where that is due, then of some that were
 /// hibernated with edits to upload. Returns how many it tried.
-pub fn Runtime.replicate_once(rt: Runtime) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } { upload_due(rt) + catch_up(rt) }
+pub fn Runtime.replicate_once(rt: Runtime) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } {
+    if !rt.config.remote_enabled { return 0 }
+    upload_due(rt) + catch_up(rt)
+}
 
 priv fn upload_due(rt: Runtime) -> u64 needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } {
     let done: u64 = 0
@@ -274,17 +277,17 @@ pub fn Runtime.resume(rt: Runtime) -> Vec<domain.PresentationId> needs { storage
         for id in ids {
             match (look(rt, id)) {
                 .Ok(false) => (),
-                .Ok(true) => { let _ = rt.backlog.with { mut b => b.add(Waiting { id: id.clone() }, rt.config) } }
+                .Ok(true) => if rt.config.remote_enabled { let _ = rt.backlog.with { mut b => b.add(Waiting { id: id.clone() }, rt.config) } }
                 .Err(why) => {
                     failed.push(id.clone())
-                    if why is .Unavailable(_) { let _ = rt.backlog.with { mut b => b.add(Waiting { id: id.clone() }, rt.config) } }
+                    if rt.config.remote_enabled && why is .Unavailable(_) { let _ = rt.backlog.with { mut b => b.add(Waiting { id: id.clone() }, rt.config) } }
                 }
             }
         }
         if ids.len() < PAGE { break }
         after = ids[PAGE - 1].text().to_owned()
     }
-    signal(rt.remote_wake)
+    if rt.config.remote_enabled { signal(rt.remote_wake) }
     failed
 }
 
@@ -364,6 +367,7 @@ pub fn Runtime.run_materializer(rt: Runtime) needs { std.sys.Fs, std.sys.Clock, 
 /// Keeps the remote store current until [[Runtime.stop]]. Uploads run one after another; run this
 /// in several tasks to upload several presentations at once.
 pub fn Runtime.run_replicator(rt: Runtime) needs { storage.LocalStore, storage.RemoteStore, std.sys.Clock, Events } {
+    if !rt.config.remote_enabled { return }
     while pause(rt.remote_wake, next_wait(rt, .Upload)) { let _ = rt.replicate_once() }
 }
 
@@ -386,7 +390,7 @@ pub fn Runtime.shutdown(move rt: Runtime) needs { std.sys.Fs, storage.LocalStore
         e.slot.with_mutex { mut s => for c in mut s.cells { c.file.due_ns = 0; c.remote.due_ns = 0 } }
     }
     let _ = rt.materialize_once()
-    let _ = upload_due(rt)
+    if rt.config.remote_enabled { let _ = upload_due(rt) }
     Runtime.abandon(move rt)
 }
 

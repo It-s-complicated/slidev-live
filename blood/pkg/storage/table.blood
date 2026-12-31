@@ -2,8 +2,8 @@ namespace storage
 
 /// Things found by name that have to be given back one by one, such as open files.
 ///
-/// Lookup takes the same time however many there are. The names are presentation IDs, which only a
-/// presentation that exists keeps in a table for longer than one request.
+/// Lookup takes the same time however many there are. Callers key tables by presentation IDs,
+/// connection IDs or remote object keys according to their own lifetime bounds.
 pub struct Table<T> { priv index: Map<str, u64>, priv names: Vec<str>, priv items: Vec<T> }
 
 pub fn Table.new<T: ?Discard>() -> Table<T> { Table<T> { index: Map.new(), names: [], items: Vec.new_linear<T>() } }

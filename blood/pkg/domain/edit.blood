@@ -31,11 +31,11 @@ pub fn Edit.content_target(e: Edit) -> Option<Target> {
 }
 
 /// Targets a structural edit would pull out from under somebody editing them.
-priv fn destroyed_targets(d: Document, e: Edit) -> Vec<Target> {
+priv fn destroyed_targets(e: Edit) -> Vec<Target> {
     match e {
         .DeleteSlide { id } => [.Notes(id.clone())],
         .DeleteEntry { id } => [.Entry(id.clone())],
-        _ => { let _ = d; [] }
+        _ => [],
     }
 }
 

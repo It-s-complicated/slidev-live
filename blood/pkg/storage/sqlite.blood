@@ -113,11 +113,11 @@ pub layer LocalStore.Sqlite(dir: str): LocalStore needs { std.sys.Fs, std.sys.Cl
         let known = std.sys.Fs.exists(path) catch { e => fail unreadable(e) }
         if !known { return .None }
         let db = Db.open(path, id)?
-        match (try db.load()) {
+        match move (try db.load()) {
             .Ok(.Some(loaded)) => {
                 let listed = loaded.remote.behind_state(loaded.state)
                 settle(files, id, move File { db: move db, listed }, if listed { try enlist(dir, id) } else { .Ok(()) })?
-                .Some(loaded.clone())
+                .Some(move loaded)
             }
             // Created, but never filled. Nobody would ever close it.
             .Ok(.None) => { Db.close(move db); .None }

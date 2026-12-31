@@ -49,7 +49,7 @@ needs { std.sys.Fs, storage.RemoteStore } fails { publish.Failure } {
     }
     let .Some(bytes) = publish.asset(c, id, pid, path)? else { return missing() }
     let policy = if private_cache { "private, no-store" } else if path.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "public, max-age=60" }
-    http.Response.bytes(200, bytes.clone()).with_content_type(mime(path)).with_header("Cache-Control", policy)
+    http.Response.bytes(200, move bytes).with_content_type(mime(path)).with_header("Cache-Control", policy)
 }
 
 priv layer Built: publish.BuildHost {

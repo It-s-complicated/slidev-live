@@ -1695,3 +1695,62 @@ test "inspection binds both choices to the observed local revision and remote sn
         assert rt.view("deck")?.state.document.deck.title == "Theirs"
     }
 }
+
+test "local-only runtime skips remote uploads, hibernates cleanly, resumes builds and uploads once S3 is enabled" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Draws, storage.LocalStore.Memory, storage.RemoteStore.Memory, actor.Events.Record } {
+        let local_cfg = actor.Config { remote_enabled: false, ..config() }
+        {
+            let rt = actor.Runtime.new(local_cfg.clone())
+            defer actor.Runtime.shutdown(move rt)
+            rt.create("deck", "Local draft", "new")?
+            let _ = rt.submit("deck", retitle("op1", 1, "Updated local"), .None)?
+            let _ = rt.publish("deck", "pub1", 2, rt.view("deck")?.generation)?
+            let before = storage.RemoteControl.counts()
+            pass(5)
+            assert rt.materialize_once() == 1
+            assert rt.replicate_once() == 0
+            pass(130)
+            assert rt.reap_once() == 1 && rt.resident() == 0 && rt.waiting() == 0
+            let after = storage.RemoteControl.counts()
+            assert after.put_snapshot == before.put_snapshot && after.put_latest == before.put_latest
+            let events = actor.EventLog.take("deck")
+            for e in events { assert !(e is .ReplicateFailed(_)) }
+        }
+        // Restarting local-only still discovers pending builds without queuing uploads.
+        {
+            let rt = actor.Runtime.new(local_cfg)
+            defer actor.Runtime.abandon(move rt)
+            assert rt.resume()?.is_empty()
+            assert rt.waiting() == 0 && rt.replicate_once() == 0
+            assert rt.claim_build() is .Some(_)
+            assert rt.view("deck")?.status.remote_error is .None
+        }
+        // Enabling S3 later on the same local volume uploads the unconfirmed local state.
+        {
+            let rt = actor.Runtime.new(config())
+            defer actor.Runtime.shutdown(move rt)
+            assert rt.resume()?.is_empty()
+            assert rt.waiting() == 1 && rt.replicate_once() == 1
+            assert rt.view("deck")?.status.remote_synced_rev == 2
+        }
+    }
+}
+
+test "activate and source match view for cold and missing decks" {
+    provide { Machine } {
+        let rt = actor.Runtime.new(config())
+        defer actor.Runtime.abandon(move rt)
+        assert (try rt.activate("missing")) is .Err(.NotFound)
+        assert (try rt.source("missing")) is .Err(.NotFound)
+        rt.create("deck", "Hello", "new")?
+        let expected = domain.render(rt.view("deck")?.state.document)
+        pass(5)
+        let _ = rt.materialize_once()
+        let _ = rt.replicate_once()
+        pass(130)
+        assert rt.reap_once() == 1 && rt.resident() == 0
+        rt.activate("deck")?
+        assert rt.resident() == 1
+        assert rt.source("deck")? == expected
+    }
+}
