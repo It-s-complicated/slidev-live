@@ -4,7 +4,7 @@
 
 ### Prebuilt GHCR image (`BLOOD_CPU=generic`)
 
-Use this path on **x86-64-v2** hosts such as the Intel Celeron J4105. The Linux x86_64 Blood 0.0.26 compiler requires x86-64-v3. The [image workflow](../../.github/workflows/build-image.yml) runs the compiler on GitHub Actions and the [Dockerfile](../../Dockerfile) targets a generic CPU for the native server. The runtime image excludes the compiler. Building the Dockerfile on the J4105 itself would still require running the compiler there.
+Use this path on **x86-64-v2** hosts such as the Intel Celeron J4105. The Linux x86_64 Blood 0.0.28 compiler requires x86-64-v3. The [image workflow](../../.github/workflows/build-image.yml) runs the compiler on GitHub Actions and the [Dockerfile](../../Dockerfile) targets a generic CPU for the native server. The runtime image excludes the compiler. Building the Dockerfile on the J4105 itself would still require running the compiler there.
 
 1. In Coolify, create a **Docker Image** application and enter `ghcr.io/it-s-complicated/slidev-live:main` (Linux amd64). Leave the start command empty. The workflow skips pushes and pull requests that change only `docs/**` or Markdown files. Markdown decks in `apps/structured-poc/fixtures/` still trigger a build. Other pushes to `main` and manual runs on `main` publish the tested image as `main`, `latest` and `sha-<short>`. Manual runs on other refs publish only the SHA tag. Pull requests only build and test. Use the SHA tag to select a specific build.
 2. For a private package, open **Servers → your server → Registries → Log in**, select **GHCR** (`ghcr.io`) and use a GitHub username with package access and a classic personal access token scoped to `read:packages`. Check the login before deploying. Alternatively, make the GHCR package public for anonymous pulls. See [Coolify registry logins](https://coolify.io/docs/applications/builds/docker-registries) and [GitHub Container Registry authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
@@ -12,7 +12,7 @@ Use this path on **x86-64-v2** hosts such as the Intel Celeron J4105. The Linux 
 
 ### Railpack
 
-On x86-64-v3 or supported arm64 builders, create an application from the repository root. Select the **Railpack** build pack and leave the install, build and start overrides empty. The [Railpack configuration](../../railpack.json) installs the frozen pnpm dependencies with lifecycle scripts disabled. The builder verifies Blood 0.0.26 against both the release checksums and a pinned Linux x86_64 or arm64 digest. Only Node, the native server, runtime scripts, editor assets and Slidev dependencies enter the runtime. The publisher checks the copy of the original lockfile shipped alongside its script.
+On x86-64-v3 or supported arm64 builders, create an application from the repository root. Select the **Railpack** build pack and leave the install, build and start overrides empty. The [Railpack configuration](../../railpack.json) installs the frozen pnpm dependencies with lifecycle scripts disabled. The builder verifies Blood 0.0.28 against both the release checksums and a pinned Linux x86_64 or arm64 digest. Only Node, the native server, runtime scripts, editor assets and Slidev dependencies enter the runtime. The publisher checks the copy of the original lockfile shipped alongside its script.
 
 ## Application
 
