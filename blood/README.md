@@ -1,6 +1,6 @@
 # Slidev Live in Blood
 
-Run from this directory. Use Blood 0.0.29, Clang 16+ and Node 22.12+ (tested with Node 26). For preview and publishing, install the repository's pinned pnpm workspace dependencies first. The runner imports Slidev 53, both themes, the read-only preview policy and the two Vue fixtures from the existing PoCs. The editor has no JS build step.
+Run from this directory. Use Blood 0.0.30, Clang 16+ and Node 22.12+ (tested with Node 26). Non-Windows arm64 targets require Clang 18+ or Apple Clang 17+. For preview and publishing, install the repository's pinned pnpm workspace dependencies first. The runner imports Slidev 53, both themes, the read-only preview policy and the two Vue fixtures from the existing PoCs. The editor has no JS build step.
 
 ```sh
 export TMPDIR="$(mktemp -d /var/tmp/slidev-live.XXXXXX)"

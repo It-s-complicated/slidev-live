@@ -5,14 +5,14 @@ umask 077
 export LC_ALL=C
 dest=${1:?expected a new absolute toolchain directory}
 case "$dest" in /*) ;; *) exit 2 ;; esac
-version=0.0.29
+version=0.0.30
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)
     arch=x86_64
-    pin=9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083 ;;
+    pin=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab ;;
   Linux-aarch64|Linux-arm64)
     arch=arm64
-    pin=7d89c373b932ae318c022644e7101fa9a2cd792ff293e76012c19abcc5b51025 ;;
+    pin=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387 ;;
   *) echo 'Unsupported Blood toolchain platform' >&2; exit 1 ;;
 esac
 archive=blood-$version-linux-$arch.tar.gz
