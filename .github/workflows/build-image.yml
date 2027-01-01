@@ -36,7 +36,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 26
-      - name: Install pnpm and Blood 0.0.29
+      - name: Install pnpm and Blood 0.0.30
         run: |
           npm install --global --ignore-scripts pnpm@12.15.0
           sh blood/scripts/install-blood.sh "$RUNNER_TEMP/blood"
@@ -47,10 +47,10 @@ jobs:
         working-directory: blood
         run: |
           # All external packages in this workspace come from the Blood release.
-          awk -v sha='"e81cbcb1b714fe58b5f7105029795fb684385674"' '
+          awk -v sha='"c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"' '
             $1 == "commit:" { seen++; if ($2 != sha) exit 1 }
             END { if (!seen) exit 1 }
-          ' package.lock || { echo 'Expected all dependencies at the Blood v0.0.29 commit' >&2; exit 1; }
+          ' package.lock || { echo 'Expected all dependencies at the Blood v0.0.30 commit' >&2; exit 1; }
           blood pkg fetch
           blood test
           blood check
